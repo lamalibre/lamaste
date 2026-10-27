@@ -1060,6 +1060,67 @@ FIXTURE_EOF
 FIXTURE_EOF
 }
 
+# write_oidc_consent_fixture_plugin dir
+# Writes the plugin package of spec 45 (remembered consent) into <dir>:
+# @lamalibre/e2e-rcoidc-server, a server plugin declaring two public
+# authorization-code clients with PKCE and the same redirect URI nothing
+# listens on — e2e-rcoidc-remember (rememberConsentDays 30) and
+# e2e-rcoidc-ask (no option: every sign-in asks).
+write_oidc_consent_fixture_plugin() {
+  local dir="$1"
+  mkdir -p "$dir"
+  cat > "${dir}/package.json" <<'FIXTURE_EOF'
+{
+  "name": "@lamalibre/e2e-rcoidc-server",
+  "version": "0.1.0",
+  "description": "Lamaste e2e fixture: an OIDC sign-in client that remembers consent",
+  "type": "module",
+  "main": "index.js",
+  "files": ["index.js", "lamaste-plugin.json"],
+  "license": "PolyForm-Noncommercial-1.0.0"
+}
+FIXTURE_EOF
+  cat > "${dir}/index.js" <<'FIXTURE_EOF'
+export default async function e2eRcOidcPlugin(fastify) {
+  fastify.get('/ping', async () => ({ ok: true, plugin: 'e2e-rcoidc' }));
+}
+FIXTURE_EOF
+  cat > "${dir}/lamaste-plugin.json" <<'FIXTURE_EOF'
+{
+  "name": "e2e-rcoidc",
+  "displayName": "E2E remembered-consent OIDC fixture",
+  "version": "0.1.0",
+  "description": "Declares an authorization-code client that remembers consent and one that asks",
+  "modes": ["server", "agent"],
+  "packages": { "server": "@lamalibre/e2e-rcoidc-server", "agent": "@lamalibre/e2e-rcoidc-server" },
+  "capabilities": [],
+  "panel": {},
+  "config": {},
+  "oidcClients": [
+    {
+      "id": "e2e-rcoidc-remember",
+      "name": "E2E remembered consent",
+      "grantTypes": ["authorization_code"],
+      "scopes": ["openid", "profile"],
+      "redirectUris": ["https://e2e-rcoidc.example.test/callback"],
+      "requirePkce": true,
+      "authorizationPolicy": "two_factor",
+      "rememberConsentDays": 30
+    },
+    {
+      "id": "e2e-rcoidc-ask",
+      "name": "E2E explicit consent",
+      "grantTypes": ["authorization_code"],
+      "scopes": ["openid", "profile"],
+      "redirectUris": ["https://e2e-rcoidc.example.test/callback"],
+      "requirePkce": true,
+      "authorizationPolicy": "two_factor"
+    }
+  ]
+}
+FIXTURE_EOF
+}
+
 # write_oidc_grant_fixture_plugin dir
 # Writes the plugin package of spec 36 (OIDC sign-in of external members by
 # grant) into <dir>: @lamalibre/e2e-emoidc-server, a server plugin declaring

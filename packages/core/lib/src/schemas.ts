@@ -196,6 +196,9 @@ export const OIDC_ACCESS_TOKEN_CLAIMS = Object.keys(OIDC_ACCESS_TOKEN_CLAIM_SCOP
 
 export type OidcAccessTokenClaim = keyof typeof OIDC_ACCESS_TOKEN_CLAIM_SCOPES;
 
+/** The longest a user's remembered consent to a plugin's sign-in client lasts. */
+const OIDC_REMEMBER_CONSENT_MAX_DAYS = 90;
+
 /** Scopes a client whose only grant is `client_credentials` may not carry (Authelia refuses them). */
 const OIDC_USER_ONLY_SCOPES: readonly string[] = ['openid'];
 
@@ -258,6 +261,15 @@ export const OidcClientSchema = z
      */
     authorizationPolicy: z.enum(OIDC_USER_FACTORS).optional(),
     requirePkce: z.boolean().default(false),
+    /**
+     * Let a user remember their consent for this many days (Authelia's
+     * `pre-configured` consent mode). Only for a client whose one grant is
+     * `authorization_code` — a web application signing its own users in;
+     * a device approval always asks. A remembered consent never admits
+     * anyone the client's policy refuses: Authelia evaluates the domain's
+     * membership before it looks for one.
+     */
+    rememberConsentDays: z.number().int().min(1).max(OIDC_REMEMBER_CONSENT_MAX_DAYS).optional(),
     /** A confidential client authenticates to the token endpoint with a Lamaste-generated secret. */
     confidential: z.boolean().default(false),
   })
@@ -310,6 +322,17 @@ export const OidcClientSchema = z
             'A client with the client_credentials grant has no end user: its authorizationPolicy must be one_factor (the default for such a client)',
         });
       }
+    }
+    if (
+      client.rememberConsentDays !== undefined &&
+      !(client.grantTypes.length === 1 && client.grantTypes[0] === 'authorization_code')
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['rememberConsentDays'],
+        message:
+          'rememberConsentDays is only for a client whose one grant is authorization_code (a device approval always asks)',
+      });
     }
     if (new Set(client.accessTokenClaims).size !== client.accessTokenClaims.length) {
       ctx.addIssue({

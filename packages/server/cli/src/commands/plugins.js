@@ -1553,6 +1553,9 @@ async function oidcClientsCmd(name, rest, { json }) {
     if (c.accessTokenClaims.length > 0) {
       console.log(`    claims:   ${c.accessTokenClaims.join(', ')} (in access tokens)`);
     }
+    if (c.rememberConsentDays) {
+      console.log(`    consent:  remembered for ${c.rememberConsentDays} days`);
+    }
     if (c.confidential) {
       console.log(
         `    secret:   created ${c.secretCreatedAt ?? d('(not yet)')}${
