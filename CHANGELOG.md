@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.16.0] - 2026-12-02
+
+Run on rodeo 2026-12-02 on fresh VMs, the candidate on a development Feria only: upgrade `01` from the released 4.15.0 tarballs 122 of 122; three-VM 70 of 71 (spec 20's old skip), spec 62 failing its first assertion because the development Feria was 0.4.0, which has no hosted scopes (the spec needs Feria 0.5) — on Feria 0.5.0 it passed 60 of 60 on its rerun, 3980 assertions with the rerun; single-VM 44 of 44 (2155, the 5 old one-VM skips). New spec: single-VM 45 (22).
 
 ### Added
 
