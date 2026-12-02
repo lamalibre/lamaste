@@ -285,6 +285,7 @@ export async function listPluginOidcClients(pluginName) {
       scopes: client.scopes,
       audience: client.audience,
       accessTokenClaims: client.accessTokenClaims,
+      rememberConsentDays: client.rememberConsentDays ?? null,
       enabled: client.enabled,
       secretCreatedAt: secret?.createdAt ?? null,
       secretRotatedAt: secret?.rotatedAt ?? null,

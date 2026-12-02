@@ -1,0 +1,800 @@
+{
+  "version": 1,
+  "meta": {
+    "number": 45,
+    "name": "OIDC: remembered consent for a sign-in client",
+    "suite": "e2e",
+    "description": "45 — OIDC: remembered consent for a sign-in client (Single-VM)",
+    "deps": [],
+    "requires": ["curl", "jq", "node", "openssl", "oathtool", "python3"]
+  },
+  "env": {},
+  "constants": {},
+  "cleanup": [
+    {
+      "id": "cleanup-0",
+      "label": "POST plugins/${PLUGIN_NAME}/disable",
+      "target": "host",
+      "continueOnError": true,
+      "op": {
+        "type": "api",
+        "method": "POST",
+        "path": "plugins/${PLUGIN_NAME}/disable"
+      }
+    },
+    {
+      "id": "cleanup-1",
+      "label": "DELETE plugins/${PLUGIN_NAME}",
+      "target": "host",
+      "continueOnError": true,
+      "op": {
+        "type": "api",
+        "method": "DELETE",
+        "path": "plugins/${PLUGIN_NAME}"
+      }
+    },
+    {
+      "id": "cleanup-2",
+      "label": "DELETE users/${MEM}?erase=true",
+      "target": "host",
+      "continueOnError": true,
+      "op": {
+        "type": "api",
+        "method": "DELETE",
+        "path": "users/${MEM}?erase=true"
+      }
+    }
+  ],
+  "sections": [
+    {
+      "id": "pre-flight-check-onboarding-is-complete",
+      "label": "Pre-flight: check onboarding is complete",
+      "steps": [
+        {
+          "id": "step-0",
+          "label": "GET /api/onboarding/status",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "GET",
+            "path": "onboarding/status"
+          },
+          "capture": [
+            {
+              "variable": "ONBOARDING",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-1",
+          "label": "Extract DOMAIN",
+          "target": "local",
+          "op": {
+            "type": "set",
+            "variable": "DOMAIN",
+            "from": {
+              "kind": "jq",
+              "input": {
+                "kind": "var",
+                "name": "ONBOARDING"
+              },
+              "expression": ".domain // empty"
+            }
+          }
+        },
+        {
+          "id": "step-2",
+          "label": "Onboarding is complete: A = ${DOMAIN}",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "Onboarding is complete: A = ${DOMAIN}"
+          }
+        },
+        {
+          "id": "step-19",
+          "label": "Sleep 3s",
+          "target": "local",
+          "op": {
+            "type": "sleep",
+            "seconds": 3
+          }
+        }
+      ],
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"Pre-flight: check onboarding is complete\"\n# ---------------------------------------------------------------------------\n\nONBOARDING=$(api_get \"onboarding/status\" 2>/dev/null || echo '{}')\nif [ \"$(echo \"$ONBOARDING\" | jq -r '.status' 2>/dev/null || echo unknown)\" != \"COMPLETED\" ]; then\n  log_skip \"Onboarding not completed — skipping\"\n  end_test\n  exit $?\nfi\nDOMAIN=$(echo \"$ONBOARDING\" | jq -r '.domain // empty')\nlog_pass \"Onboarding is complete: A = ${DOMAIN}\"\n\nSTATE_DIR=\"/etc/lamalibre/lamaste\"\nWORK_DIR=\"/tmp/lamalibre-lamaste-e2e-45\"\nSTUB_PORT=4874\nSTUB_URL=\"http://127.0.0.1:${STUB_PORT}\"\nSTUB_ADMIN_TOKEN=\"feria_e2eadmin_rcoidc_00000000000000000\"\nPLUGIN_PACKAGE=\"@lamalibre/e2e-rcoidc-server\"\nPLUGIN_NAME=\"e2e-rcoidc\"\nREMEMBER_ID=\"e2e-rcoidc-remember\"\nASK_ID=\"e2e-rcoidc-ask\"\nREDIRECT_URI=\"https://e2e-rcoidc.example.test/callback\"\nMEM=\"e2e45-member\"\n# Test credentials for this run only, never printed\nMEM_PASSWORD=\"E2e-$(openssl rand -hex 12)\"\n\ncleanup() {\n  log_info \"Cleaning up test resources...\"\n  api_post \"plugins/${PLUGIN_NAME}/disable\" > /dev/null 2>&1 || true\n  api_delete \"plugins/${PLUGIN_NAME}\" > /dev/null 2>&1 || true\n  api_delete \"users/${MEM}?erase=true\" > /dev/null 2>&1 || true\n  sudo rm -f \"${STATE_DIR}/.npmrc\"\n  pkill -f '[s]tub-registry.mjs' 2>/dev/null || true\n  rm -rf \"${WORK_DIR}\"\n}\ntrap cleanup EXIT\n\n# wait_for <seconds> <command...> — until the command succeeds (every 3 s)\nwait_for() {\n  local deadline=$((SECONDS + $1))\n  shift\n  while [ \"$SECONDS\" -lt \"$deadline\" ]; do\n    if \"$@\"; then return 0; fi\n    sleep 3\n  done\n  return 1\n}\n\n# portal — curl's --resolve for auth.<A> on this VM\nportal() { echo \"--resolve auth.${DOMAIN}:443:127.0.0.1\"; }\n\n# authorize <client id> — an authorization request for the client with the\n# member's session; prints Authelia's Location\nauthorize() {\n  local verifier challenge state\n  verifier=$(openssl rand -hex 32)\n  challenge=$(printf '%s' \"$verifier\" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')\n  state=$(openssl rand -hex 16)\n  # shellcheck disable=SC2046\n  curl -sk --max-time 15 $(portal) -b \"${WORK_DIR}/mem.jar\" -o /dev/null -w '%{redirect_url}' -G \\\n    --data-urlencode \"client_id=$1\" --data-urlencode \"redirect_uri=${REDIRECT_URI}\" \\\n    --data-urlencode 'response_type=code' --data-urlencode 'scope=openid profile' \\\n    --data-urlencode \"state=${state}\" --data-urlencode \"code_challenge=${challenge}\" \\\n    --data-urlencode 'code_challenge_method=S256' \\\n    \"https://auth.${DOMAIN}/api/oidc/authorization\" 2>/dev/null || echo \"\"\n}\n\n# flow_id_of <location> — the consent flow id Authelia's consent page is sent with (\"\" when none)\nflow_id_of() { sed -n 's/.*[?&]flow_id=\\([0-9a-fA-F-]*\\).*/\\1/p' <<< \"$1\"; }\n\n# returns_code <location> — sent back to the client's redirect URI with a code\nreturns_code() { [[ \"$1\" == \"${REDIRECT_URI}?\"* && \"$1\" == *\"code=\"* && \"$1\" != *\"error=\"* ]]; }\n\n# consent <client id> <flow id> — the member consents, asking to remember it;\n# follows the redirect Authelia answers with and prints its Location\nconsent() {\n  local body redirect\n  body=$(jq -c -n --arg f \"$2\" --arg c \"$1\" '{flow_id: $f, client_id: $c, consent: true, pre_configure: true, claims: []}')\n  # shellcheck disable=SC2046\n  redirect=$(curl -sk --max-time 15 $(portal) -b \"${WORK_DIR}/mem.jar\" -X POST -H 'Content-Type: application/json' \\\n    -d \"$body\" \"https://auth.${DOMAIN}/api/oidc/consent\" 2>/dev/null | jq -r '.data.redirect_uri // empty' 2>/dev/null || echo \"\")\n  if [ -z \"$redirect\" ]; then\n    echo \"\"\n    return 0\n  fi\n  # shellcheck disable=SC2046\n  curl -sk --max-time 15 $(portal) -b \"${WORK_DIR}/mem.jar\" -o /dev/null -w '%{redirect_url}' \"$redirect\" 2>/dev/null || echo \"\"\n}\n\n# config_json — Authelia's configuration as JSON\nconfig_json() { sudo bash -c \"${AUTHELIA_CONFIG_JSON}\" 2>/dev/null || echo '{}'; }\n\n# client_field <client id> <field> — a field of the client as Authelia holds it\nclient_field() {\n  config_json | jq -r --arg c \"$1\" --arg f \"$2\" '(.identity_providers.oidc.clients // [])[] | select(.client_id == $c) | .[$f] // \"absent\"' 2>/dev/null || echo \"\"\n}\n\nrefused() { [[ \"$(authorize \"${REMEMBER_ID}\")\" == *\"error=access_denied\"* ]]; }\nremembered() { returns_code \"$(authorize \"${REMEMBER_ID}\")\"; }\n\n# ===========================================================================\n# 1. The user, the plugin, what Authelia holds\n# ==========================================================================="
+    },
+    {
+      "id": "a-member-of-a-and-the-plugin",
+      "label": "A member of A and the plugin",
+      "steps": [
+        {
+          "id": "step-47",
+          "label": "DELETE /api/users/${MEM}?erase=true",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "DELETE",
+            "path": "users/${MEM}?erase=true"
+          },
+          "continueOnError": true
+        },
+        {
+          "id": "step-48",
+          "label": "POST /api/users",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "POST",
+            "path": "users",
+            "body": "{\\"
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-49",
+          "label": "${MEM}: a member of A",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "json_field",
+              "source": {
+                "kind": "var",
+                "name": "RESP"
+              },
+              "path": "[.user.domains[] | \"\\(.name):\\(.kind)\"] | join(\",\")",
+              "expected": {
+                "kind": "expr",
+                "template": "${DOMAIN}:member"
+              },
+              "message": "${MEM}: a member of A"
+            }
+          }
+        },
+        {
+          "id": "step-53",
+          "label": "Stand-in registry is up on ${STUB_URL}",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "Stand-in registry is up on ${STUB_URL}"
+          }
+        },
+        {
+          "id": "step-54",
+          "label": "Stand-in registry did not start: $(cat \"${WORK_DIR}/stub.log\" 2>/dev/null)",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "Stand-in registry did not start: $(cat \"${WORK_DIR}/stub.log\" 2>/dev/null)"
+          }
+        },
+        {
+          "id": "step-57",
+          "label": "POST /api/plugins/install",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "POST",
+            "path": "plugins/install",
+            "body": "{\\"
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-58",
+          "label": "Fixture plugin installed",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "json_field",
+              "source": {
+                "kind": "var",
+                "name": "RESP"
+              },
+              "path": ".ok",
+              "expected": {
+                "kind": "literal",
+                "value": "true"
+              },
+              "message": "Fixture plugin installed"
+            }
+          }
+        },
+        {
+          "id": "step-59",
+          "label": "POST /api/plugins/${PLUGIN_NAME}/enable",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "POST",
+            "path": "plugins/${PLUGIN_NAME}/enable"
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-60",
+          "label": "Plugin enabled",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "json_field",
+              "source": {
+                "kind": "var",
+                "name": "RESP"
+              },
+              "path": ".status",
+              "expected": {
+                "kind": "literal",
+                "value": "enabled"
+              },
+              "message": "Plugin enabled"
+            }
+          }
+        },
+        {
+          "id": "step-62",
+          "label": "${REMEMBER_ID}: consent_mode pre-configured",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(client_field \"${REMEMBER_ID}\" consent_mode)"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "pre-configured"
+              },
+              "message": "${REMEMBER_ID}: consent_mode pre-configured"
+            }
+          }
+        },
+        {
+          "id": "step-63",
+          "label": "…remembered for 30d",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(client_field \"${REMEMBER_ID}\" pre_configured_consent_duration)"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "30d"
+              },
+              "message": "…remembered for 30d"
+            }
+          }
+        },
+        {
+          "id": "step-64",
+          "label": "…its policy is still its own (A's members)",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(client_field \"${REMEMBER_ID}\" authorization_policy)"
+              },
+              "expected": {
+                "kind": "expr",
+                "template": "lamaste_client_${REMEMBER_ID}"
+              },
+              "message": "…its policy is still its own (A's members)"
+            }
+          }
+        },
+        {
+          "id": "step-65",
+          "label": "${ASK_ID}: consent_mode explicit",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(client_field \"${ASK_ID}\" consent_mode)"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "explicit"
+              },
+              "message": "${ASK_ID}: consent_mode explicit"
+            }
+          }
+        },
+        {
+          "id": "step-66",
+          "label": "…no duration",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(client_field \"${ASK_ID}\" pre_configured_consent_duration)"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "absent"
+              },
+              "message": "…no duration"
+            }
+          }
+        },
+        {
+          "id": "step-67",
+          "label": "GET /api/plugins/${PLUGIN_NAME}/oidc-clients",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "GET",
+            "path": "plugins/${PLUGIN_NAME}/oidc-clients"
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-69",
+          "label": "Set SECRET_MEM",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "local_reset_totp \"${MEM}\""
+          },
+          "capture": [
+            {
+              "variable": "SECRET_MEM",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-72",
+          "label": "${MEM} signed in at auth.A (Authelia accepted the configuration)",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "var",
+                "name": "SIGN_IN_RESULT"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "OK OK"
+              },
+              "message": "${MEM} signed in at auth.A (Authelia accepted the configuration)"
+            }
+          }
+        }
+      ],
+      "bash": "log_section \"A member of A and the plugin\"\n\napi_delete \"users/${MEM}?erase=true\" > /dev/null 2>&1 || true\nRESP=$(api_post \"users\" \"{\\\"username\\\":\\\"${MEM}\\\",\\\"displayname\\\":\\\"E2E Member\\\",\\\"email\\\":\\\"${MEM}@example.test\\\",\\\"password\\\":\\\"${MEM_PASSWORD}\\\",\\\"groups\\\":[],\\\"domains\\\":[\\\"${DOMAIN}\\\"]}\")\nassert_json_field \"$RESP\" '[.user.domains[] | \"\\(.name):\\(.kind)\"] | join(\",\")' \"${DOMAIN}:member\" \"${MEM}: a member of A\" || true\n\nrm -rf \"${WORK_DIR}\"\nmkdir -p \"${WORK_DIR}\"\nwrite_oidc_consent_fixture_plugin \"${WORK_DIR}/fixture\"\nif start_stub_registry \"${WORK_DIR}\" \"${WORK_DIR}/fixture\"; then\n  log_pass \"Stand-in registry is up on ${STUB_URL}\"\nelse\n  log_fail \"Stand-in registry did not start: $(cat \"${WORK_DIR}/stub.log\" 2>/dev/null)\"\n  end_test\n  exit $?\nfi\nprintf '@lamalibre:registry=%s/\\n//127.0.0.1:%s/:_authToken=%s\\n' \"${STUB_URL}\" \"${STUB_PORT}\" \"${STUB_ADMIN_TOKEN}\" > \"${WORK_DIR}/npmrc\"\nsudo install -o lamaste -g lamaste -m 0600 \"${WORK_DIR}/npmrc\" \"${STATE_DIR}/.npmrc\"\nRESP=$(api_post \"plugins/install\" \"{\\\"packageName\\\":\\\"${PLUGIN_PACKAGE}\\\"}\")\nassert_json_field \"$RESP\" '.ok' 'true' \"Fixture plugin installed\" || true\nRESP=$(api_post \"plugins/${PLUGIN_NAME}/enable\")\nassert_json_field \"$RESP\" '.status' 'enabled' \"Plugin enabled\" || true\nlocal_wait_authelia \"${DOMAIN}\"\n\nassert_eq \"$(client_field \"${REMEMBER_ID}\" consent_mode)\" \"pre-configured\" \"${REMEMBER_ID}: consent_mode pre-configured\" || true\nassert_eq \"$(client_field \"${REMEMBER_ID}\" pre_configured_consent_duration)\" \"30d\" \"…remembered for 30d\" || true\nassert_eq \"$(client_field \"${REMEMBER_ID}\" authorization_policy)\" \"lamaste_client_${REMEMBER_ID}\" \"…its policy is still its own (A's members)\" || true\nassert_eq \"$(client_field \"${ASK_ID}\" consent_mode)\" \"explicit\" \"${ASK_ID}: consent_mode explicit\" || true\nassert_eq \"$(client_field \"${ASK_ID}\" pre_configured_consent_duration)\" \"absent\" \"…no duration\" || true\nRESP=$(api_get \"plugins/${PLUGIN_NAME}/oidc-clients\")\nassert_json_field \"$RESP\" \"[.clients[] | \\\"\\(.id):\\(.rememberConsentDays)\\\"] | sort | join(\\\",\\\")\" \"${ASK_ID}:null,${REMEMBER_ID}:30\" \"The client listing says which remembers consent\" || true\n\nSECRET_MEM=$(local_reset_totp \"${MEM}\")\nlocal_wait_authelia \"${DOMAIN}\"\nlocal_sign_in \"${MEM}\" \"${MEM_PASSWORD}\" \"${SECRET_MEM}\" \"${WORK_DIR}/mem.jar\" \"${DOMAIN}\"\nassert_eq \"${SIGN_IN_RESULT}\" \"OK OK\" \"${MEM} signed in at auth.A (Authelia accepted the configuration)\" || true\n\n# ===========================================================================\n# 2. The remembering client\n# ==========================================================================="
+    },
+    {
+      "id": "the-remembering-client-asked-once",
+      "label": "The remembering client: asked once",
+      "steps": [
+        {
+          "id": "step-73",
+          "label": "Set LOCATION",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "authorize \"${REMEMBER_ID}\""
+          },
+          "capture": [
+            {
+              "variable": "LOCATION",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-74",
+          "label": "Set FLOW",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "flow_id_of \"${LOCATION}\""
+          },
+          "capture": [
+            {
+              "variable": "FLOW",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-75",
+          "label": "The first authorization asks for consent (a consent flow)",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_eq",
+              "actual": {
+                "kind": "var",
+                "name": "FLOW"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": ""
+              },
+              "message": "The first authorization asks for consent (a consent flow)"
+            }
+          }
+        },
+        {
+          "id": "step-76",
+          "label": "Set LOCATION",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "consent \"${REMEMBER_ID}\" \"${FLOW}\""
+          },
+          "capture": [
+            {
+              "variable": "LOCATION",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-77",
+          "label": "Set LOCATION",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "authorize \"${REMEMBER_ID}\""
+          },
+          "capture": [
+            {
+              "variable": "LOCATION",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-78",
+          "label": "The next authorization returns a code with no consent",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "The next authorization returns a code with no consent"
+          }
+        },
+        {
+          "id": "step-79",
+          "label": "Next authorization: ${LOCATION}",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "Next authorization: ${LOCATION}"
+          }
+        }
+      ],
+      "bash": "log_section \"The remembering client: asked once\"\n\nLOCATION=$(authorize \"${REMEMBER_ID}\")\nFLOW=$(flow_id_of \"${LOCATION}\")\nassert_not_eq \"${FLOW}\" \"\" \"The first authorization asks for consent (a consent flow)\" || true\nLOCATION=$(consent \"${REMEMBER_ID}\" \"${FLOW}\")\nif returns_code \"${LOCATION}\"; then log_pass \"Consented with remember: a code for the client\"; else log_fail \"After consent: ${LOCATION}\"; fi\nLOCATION=$(authorize \"${REMEMBER_ID}\")\nif returns_code \"${LOCATION}\"; then\n  log_pass \"The next authorization returns a code with no consent\"\nelse\n  log_fail \"Next authorization: ${LOCATION}\"\nfi\n\n# ===========================================================================\n# 3. The asking client\n# ==========================================================================="
+    },
+    {
+      "id": "the-asking-client-asked-every-time",
+      "label": "The asking client: asked every time",
+      "steps": [
+        {
+          "id": "step-80",
+          "label": "Set LOCATION",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "authorize \"${ASK_ID}\""
+          },
+          "capture": [
+            {
+              "variable": "LOCATION",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-81",
+          "label": "Set FLOW",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "flow_id_of \"${LOCATION}\""
+          },
+          "capture": [
+            {
+              "variable": "FLOW",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-82",
+          "label": "The first authorization asks",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_eq",
+              "actual": {
+                "kind": "var",
+                "name": "FLOW"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": ""
+              },
+              "message": "The first authorization asks"
+            }
+          }
+        },
+        {
+          "id": "step-83",
+          "label": "Set LOCATION",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "consent \"${ASK_ID}\" \"${FLOW}\""
+          },
+          "capture": [
+            {
+              "variable": "LOCATION",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-84",
+          "label": "Set LOCATION",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "authorize \"${ASK_ID}\""
+          },
+          "capture": [
+            {
+              "variable": "LOCATION",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-85",
+          "label": "…asked again: the client does not remember consent",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(flow_id_of \"${LOCATION}\")"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": ""
+              },
+              "message": "…asked again: the client does not remember consent"
+            }
+          }
+        }
+      ],
+      "bash": "log_section \"The asking client: asked every time\"\n\nLOCATION=$(authorize \"${ASK_ID}\")\nFLOW=$(flow_id_of \"${LOCATION}\")\nassert_not_eq \"${FLOW}\" \"\" \"The first authorization asks\" || true\nLOCATION=$(consent \"${ASK_ID}\" \"${FLOW}\")\nif returns_code \"${LOCATION}\"; then log_pass \"Consented (remember asked for): a code\"; else log_fail \"After consent: ${LOCATION}\"; fi\nLOCATION=$(authorize \"${ASK_ID}\")\nassert_not_eq \"$(flow_id_of \"${LOCATION}\")\" \"\" \"…asked again: the client does not remember consent\" || true\n\n# ===========================================================================\n# 4. Membership ended\n# ==========================================================================="
+    },
+    {
+      "id": "membership-ended-a-remembered-consent-admits-nothing",
+      "label": "Membership ended: a remembered consent admits nothing",
+      "steps": [
+        {
+          "id": "step-86",
+          "label": "DELETE /api/domains/${DOMAIN}/members/${MEM}",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "DELETE",
+            "path": "domains/${DOMAIN}/members/${MEM}"
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-87",
+          "label": "${MEM} is no longer a member of A",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "json_field",
+              "source": {
+                "kind": "var",
+                "name": "RESP"
+              },
+              "path": ".removed",
+              "expected": {
+                "kind": "literal",
+                "value": "true"
+              },
+              "message": "${MEM} is no longer a member of A"
+            }
+          }
+        },
+        {
+          "id": "step-88",
+          "label": "${MEM}'s authorization is refused (access_denied), although the consent is remembered",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "${MEM}'s authorization is refused (access_denied), although the consent is remembered"
+          }
+        },
+        {
+          "id": "step-89",
+          "label": "Not a member: $(authorize \"${REMEMBER_ID}\")",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "Not a member: $(authorize \"${REMEMBER_ID}\")"
+          }
+        },
+        {
+          "id": "step-90",
+          "label": "PUT /api/domains/${DOMAIN}/members/${MEM}",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "PUT",
+            "path": "domains/${DOMAIN}/members/${MEM}",
+            "body": {
+              "kind": "member"
+            }
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-91",
+          "label": "${MEM} is a member of A again",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "json_field",
+              "source": {
+                "kind": "var",
+                "name": "RESP"
+              },
+              "path": ".added",
+              "expected": {
+                "kind": "literal",
+                "value": "true"
+              },
+              "message": "${MEM} is a member of A again"
+            }
+          }
+        },
+        {
+          "id": "step-92",
+          "label": "A member again: a code with no consent",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "A member again: a code with no consent"
+          }
+        },
+        {
+          "id": "step-93",
+          "label": "Member again: $(authorize \"${REMEMBER_ID}\")",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "Member again: $(authorize \"${REMEMBER_ID}\")"
+          }
+        }
+      ],
+      "bash": "log_section \"Membership ended: a remembered consent admits nothing\"\n\nRESP=$(api_delete \"domains/${DOMAIN}/members/${MEM}\")\nassert_json_field \"$RESP\" '.removed' 'true' \"${MEM} is no longer a member of A\" || true\nif wait_for 30 refused; then\n  log_pass \"${MEM}'s authorization is refused (access_denied), although the consent is remembered\"\nelse\n  log_fail \"Not a member: $(authorize \"${REMEMBER_ID}\")\"\nfi\nRESP=$(api_put \"domains/${DOMAIN}/members/${MEM}\" '{\"kind\":\"member\"}')\nassert_json_field \"$RESP\" '.added' 'true' \"${MEM} is a member of A again\" || true\nif wait_for 30 remembered; then\n  log_pass \"A member again: a code with no consent\"\nelse\n  log_fail \"Member again: $(authorize \"${REMEMBER_ID}\")\"\nfi"
+    }
+  ],
+  "apiHelpers": [],
+  "headerRaw": "# ============================================================================\n# 45 — OIDC: remembered consent for a sign-in client (Single-VM)\n# ============================================================================\n# A plugin's authorization-code client may declare rememberConsentDays: the\n# panel renders it with Authelia's consent_mode pre-configured and\n# pre_configured_consent_duration <days>d. A user who consents with\n# \"remember\" is sent straight back to the client at their next sign-in; a\n# client without the option asks every time. Authelia evaluates the\n# client's authorization policy — the domain's members — before it looks\n# for a remembered consent (4.39.28 handleOAuth2AuthorizationConsent), so a\n# user who stops being a member is refused although their consent is\n# remembered. A is the relay's primary domain.\n#\n# A server plugin with both clients (helpers.sh,\n# write_oidc_consent_fixture_plugin) is served by a stand-in registry, as in\n# spec 36. One member of A.\n#\n# 1. Authelia holds what the panel rendered and runs with it.\n# 2. The remembering client: the first authorization asks; consent with\n#    pre_configure; the next authorization returns a code with no consent.\n# 3. The asking client: the same user, consenting with pre_configure, is\n#    asked again (the option is the client's, not the user's).\n# 4. Membership ended: the remembered consent admits nothing\n#    (access_denied); a member again, admitted with no consent.\n# ============================================================================",
+  "preambleRaw": "\nset -euo pipefail\nSCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nsource \"${SCRIPT_DIR}/helpers.sh\"\n\nrequire_commands curl jq node openssl oathtool python3\n\nbegin_test \"45 — OIDC: remembered consent for a sign-in client\"\n",
+  "cleanupRaw": "",
+  "trailerRaw": "\nend_test\n"
+}

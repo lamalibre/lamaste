@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.16.0] - 2026-12-02
+
+Run on rodeo 2026-12-02 on fresh VMs, the candidate on a development Feria only: upgrade `01` from the released 4.15.0 tarballs 122 of 122; three-VM 70 of 71 (spec 20's old skip), spec 62 failing its first assertion because the development Feria was 0.4.0, which has no hosted scopes (the spec needs Feria 0.5) — on Feria 0.5.0 it passed 60 of 60 on its rerun, 3980 assertions with the rerun; single-VM 44 of 44 (2155, the 5 old one-VM skips). New spec: single-VM 45 (22).
+
+### Added
+
+- **Remembered consent for plugin sign-in clients.** An `oidcClients` entry whose one grant is `authorization_code` may declare `rememberConsentDays` (1–90): the panel renders it with Authelia's `consent_mode: pre-configured` and `pre_configured_consent_duration: <days>d`, so a web application that signs the relay's users in asks for consent once instead of at every sign-in. The client's policy — its domain's members and the external members granted it — is still evaluated on every authorization request, before Authelia looks for a remembered consent (Authelia 4.39.28 `handleOAuth2AuthorizationConsent`). Device-code clients, and clients that mix grants, are refused the option: a device approval always asks.
+
 ## [4.15.0] - 2026-11-18
 
 Run on rodeo 2026-11-18 on fresh VMs, the candidate on a development Feria only: upgrade `01` from the released 4.14.3 tarballs 122 of 122; three-VM 70 of 71 (spec 20's old skip), spec 71 failing four assertions of its own reading (Authelia's refusal page carries `error_status_code`, which the spec took for a delivered code — fixed) and passing 77 of 77 on its rerun, 3980 assertions with the rerun; single-VM 43 of 43 (2133, the 5 old one-VM skips). New and touched specs: three-VM 70 (56), 71 (77), 63 (117), 64 (70), 65 (52), 34 (217), 35 (100), 36 (83).
