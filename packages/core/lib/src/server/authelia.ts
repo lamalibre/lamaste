@@ -1592,11 +1592,17 @@ export function renderOidcClient(
   entry.authorization_policy = client.grantTypes.includes('client_credentials')
     ? 'one_factor'
     : oidcClientPolicyName(client.id);
-  // Every consent is asked for explicitly — a device-flow approval screen
-  // must say what is being granted. A pure service client has no user to
-  // ask.
+  // Consent is asked for explicitly — a device-flow approval screen must
+  // say what is being granted — unless an authorization-code client lets a
+  // user remember it (schemas.ts refuses that on any other client). A pure
+  // service client has no user to ask.
   if (isUserFacingClient(client)) {
-    entry.consent_mode = 'explicit';
+    if (client.rememberConsentDays !== undefined) {
+      entry.consent_mode = 'pre-configured';
+      entry.pre_configured_consent_duration = `${client.rememberConsentDays}d`;
+    } else {
+      entry.consent_mode = 'explicit';
+    }
     entry.lifespan = OIDC_USER_LIFESPAN;
   }
   entry.scopes = [...client.scopes];

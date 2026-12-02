@@ -219,6 +219,8 @@ export interface PluginOidcClientView {
   readonly scopes: readonly string[];
   readonly audience: readonly string[];
   readonly accessTokenClaims: readonly string[];
+  /** Days a user's consent is remembered; null when every sign-in asks. */
+  readonly rememberConsentDays: number | null;
   readonly enabled: boolean;
   readonly secretCreatedAt: string | null;
   readonly secretRotatedAt: string | null;

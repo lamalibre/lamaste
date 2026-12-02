@@ -240,6 +240,61 @@ test('renderOidcClient: public device-code client with the domain expanded and i
   );
 });
 
+test('manifest + renderOidcClient: an authorization-code client may let users remember consent', () => {
+  const webClient = {
+    id: 'feria-web',
+    name: 'Feria web',
+    grantTypes: ['authorization_code'],
+    scopes: ['openid', 'profile', 'groups'],
+    redirectUris: ['https://feria.{domain}/signin-oidc'],
+    requirePkce: true,
+    confidential: true,
+    rememberConsentDays: 30,
+  };
+  const withClient = (client) => ({ ...feriaManifest, oidcClients: [client] });
+  const [parsed] = validateManifest(withClient(webClient)).oidcClients;
+  assert.equal(parsed.rememberConsentDays, 30);
+  assert.equal(validateManifest(feriaManifest).oidcClients[0].rememberConsentDays, undefined);
+
+  const rendered = renderOidcClient(
+    { ...parsed, plugin: 'feria', domain: 'samplepark.tr' },
+    DIGEST,
+  );
+  assert.equal(rendered.consent_mode, 'pre-configured');
+  assert.equal(rendered.pre_configured_consent_duration, '30d');
+  // Membership is still the client's policy, evaluated before any remembered consent.
+  assert.equal(rendered.authorization_policy, 'lamaste_client_feria-web');
+  assert.equal(rendered.lifespan, 'lamaste_user');
+  assert.deepEqual(rendered.redirect_uris, ['https://feria.samplepark.tr/signin-oidc']);
+
+  // Without the option a sign-in client asks every time, as before.
+  const explicitClient = { ...webClient };
+  delete explicitClient.rememberConsentDays;
+  const [plain] = validateManifest(withClient(explicitClient)).oidcClients;
+  const plainRendered = renderOidcClient({ ...plain, plugin: 'feria', domain: 'd.test' }, DIGEST);
+  assert.equal(plainRendered.consent_mode, 'explicit');
+  assert.ok(!('pre_configured_consent_duration' in plainRendered));
+
+  // A device approval always asks; a mixed client is refused too.
+  for (const grantTypes of [
+    ['urn:ietf:params:oauth:grant-type:device_code'],
+    ['authorization_code', 'urn:ietf:params:oauth:grant-type:device_code'],
+  ]) {
+    assert.throws(
+      () => validateManifest(withClient({ ...webClient, grantTypes })),
+      /rememberConsentDays is only for a client whose one grant is authorization_code/,
+    );
+  }
+  for (const days of [0, 91, 1.5, '30']) {
+    assert.throws(() => validateManifest(withClient({ ...webClient, rememberConsentDays: days })));
+  }
+  assert.equal(
+    validateManifest(withClient({ ...webClient, rememberConsentDays: 90 })).oidcClients[0]
+      .rememberConsentDays,
+    90,
+  );
+});
+
 test('renderOidcClient: confidential client-credentials client carries the digest, no consent, basic auth', () => {
   const [client] = validateManifest({ ...feriaManifest, oidcClients: [serviceClient] }).oidcClients;
   const rendered = renderOidcClient(

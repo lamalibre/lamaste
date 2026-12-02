@@ -287,6 +287,11 @@ test('OIDC: an enabled agent-hosted plugin has its clients served, without being
       ['e2e-agent-hosted-service', true],
     ],
   );
+  // Neither declares remembered consent: every sign-in asks.
+  assert.deepEqual(
+    listed.map((c) => c.rememberConsentDays),
+    [null, null],
+  );
   assert.equal(globalThis.__agentHostedImported, undefined);
 });
 
