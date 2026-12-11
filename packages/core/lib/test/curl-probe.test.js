@@ -29,6 +29,8 @@ import {
   CURL_VERDICT_TTL_MS,
   CurlTlsRefusedError,
   assertCurlVerifiesInHandshake,
+  assertNoCurlCertificateOption,
+  curlCertificateOption,
   curlCommand,
   curlProbeVerdict,
   parseCurlVersion,
@@ -48,6 +50,25 @@ test('curlProbeVerdict: the shared cases', () => {
   for (const { name, outcomes, problem } of CASES) {
     assert.equal(curlProbeVerdict(outcomes), problem, name);
   }
+});
+
+const CERTIFICATE_ARGS_CASES = JSON.parse(
+  readFileSync(new URL('./fixtures/curl-certificate-args-cases.json', import.meta.url), 'utf8'),
+).cases;
+
+test('curlCertificateOption: the shared cases', () => {
+  assert.ok(CERTIFICATE_ARGS_CASES.length >= 20);
+  for (const { args, option } of CERTIFICATE_ARGS_CASES) {
+    assert.equal(curlCertificateOption(args), option, JSON.stringify(args));
+  }
+});
+
+test('assertNoCurlCertificateOption names the option, never its value', () => {
+  assert.doesNotThrow(() => assertNoCurlCertificateOption(['-s', 'http://127.0.0.1:1/']));
+  assert.throws(
+    () => assertNoCurlCertificateOption(['--cert=client.p12:hunter2']),
+    (error) => /--cert refused/.test(error.message) && !error.message.includes('hunter2'),
+  );
 });
 
 /** The listener's own lines in a test trace, marked with this nonce. */

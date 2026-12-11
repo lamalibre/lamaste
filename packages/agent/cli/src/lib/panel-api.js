@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { execa } from 'execa';
-import { isNpmScope } from '@lamalibre/lamaste';
+import { assertNoCurlCertificateOption, isNpmScope } from '@lamalibre/lamaste';
 import {
   LAMASTE_DIR,
   authenticatedPanelCurlTls,
@@ -917,12 +917,16 @@ export async function updateSessionStatus(config, sessionId, status) {
  * Do NOT use -f — it swallows the response body on 4xx/5xx errors, and the
  * caller needs the server's JSON error message.
  *
+ * `-q` first: no `.curlrc` applies (a `cert`, `insecure` or `proxy` line
+ * there would reach this call too).
+ *
  * @param {string} url - Full URL
  * @param {{ panelServerPubkeySha256?: string, panelUrl?: string } | null} [pinSource]
  * @returns {string[]}
  */
 export function unauthenticatedPostArgs(url, pinSource) {
   return [
+    '-q',
     '-s',
     '--max-time',
     '30',
@@ -955,8 +959,11 @@ export function unauthenticatedPostArgs(url, pinSource) {
  * @returns {Promise<object>}
  */
 export async function curlPostUnauthenticated(url, body, pinSource) {
+  const args = unauthenticatedPostArgs(url, pinSource);
+  // The curl on the PATH, not the verified one: it presents no certificate.
+  assertNoCurlCertificateOption(args);
   try {
-    const { stdout } = await execa('curl', unauthenticatedPostArgs(url, pinSource), {
+    const { stdout } = await execa('curl', args, {
       input: JSON.stringify(body),
     });
     // stdout ends with \n<status_code>

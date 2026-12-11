@@ -9,7 +9,7 @@ import {
   checkPluginUpdate,
   readPluginBundle,
 } from '@lamalibre/lamaste/agent';
-import { invalidatePluginHostCache } from '@lamalibre/lamaste';
+import { invalidatePluginHostCache } from '@lamalibre/lamaste/fastify';
 
 const PLUGIN_NAME_RE = /^[a-z0-9-]+$/;
 

@@ -290,11 +290,10 @@ import {
   createIdentityProjection,
   createPeerOutbox,
   createPeers,
-  peerRoute,
-  peerSurface,
   renewPeerOutboxStream,
   responderHeaderFor,
 } from '@lamalibre/lamaste/agent';
+import { peerRoute, peerSurface } from '@lamalibre/lamaste/peer-surface';
 import MANIFEST from './lamaste-plugin.json';
 
 const ROUTE = __E2E_ROUTE__;

@@ -938,14 +938,8 @@ export type {
   VerifyRelayAssertionOptions,
 } from './relay-assertion.js';
 
-// Plugin host
-export { pluginHostPlugin, invalidatePluginHostCache } from './plugin-host.js';
-
-export type { PluginHostAuthStrategy, PluginHostOptions } from './plugin-host.js';
-
-// Request logging without personal data (the panel, Gatekeeper)
-export { logRequestMetadata, UNMATCHED_ROUTE } from './request-log.js';
-export type { RequestMetadataLogOptions } from './request-log.js';
+// The plugin host and request logging are @lamalibre/lamaste/fastify:
+// their types are Fastify's, an optional peer dependency.
 
 // Static site upload limits and batching (the panel, its vhosts, every uploader)
 export {
@@ -1255,6 +1249,8 @@ export {
   CURL_VERDICT_TTL_MS,
   CurlTlsRefusedError,
   assertCurlVerifiesInHandshake,
+  assertNoCurlCertificateOption,
+  curlCertificateOption,
   curlCommand,
   curlProbeRefusal,
   curlProbeVerdict,

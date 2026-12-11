@@ -6,7 +6,7 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 
-import { pluginHostPlugin } from '@lamalibre/lamaste';
+import { pluginHostPlugin } from '@lamalibre/lamaste/fastify';
 import {
   localDir,
   localPluginsFile,

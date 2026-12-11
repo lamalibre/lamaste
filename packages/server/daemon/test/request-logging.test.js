@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 
-import { logRequestMetadata } from '@lamalibre/lamaste';
+import { logRequestMetadata } from '@lamalibre/lamaste/fastify';
 import { panelRequestLogOptions } from '../src/lib/request-logging.js';
 
 async function panel() {

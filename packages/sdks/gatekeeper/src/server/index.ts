@@ -10,13 +10,13 @@ import {
   createRelaySigner,
   DOMAINS_PROJECTION_FILE,
   indexDomainsProjection,
-  logRequestMetadata,
   NATIVE_APPS_PROJECTION_FILE,
   parseDomainsProjection,
   parseNativeAppsProjection,
   RELAY_SIGNING_KEY_FILE,
   userSurfaceHosts,
 } from '@lamalibre/lamaste';
+import { logRequestMetadata } from '@lamalibre/lamaste/fastify';
 import type {
   DomainsIndex,
   NativeAppsProjectionClient,

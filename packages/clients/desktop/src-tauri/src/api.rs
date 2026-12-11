@@ -152,6 +152,74 @@ fn reads_stdin(arg: &str) -> bool {
     arg.match_indices('=').any(|(i, _)| reads(&arg[i + 1..]))
 }
 
+/// Long options that give curl a client identity, or a config that could.
+const CERTIFICATE_LONG_OPTIONS: [&str; 5] = ["cert", "key", "config", "proxy-cert", "proxy-key"];
+/// curl's long options whose name is a shortening of one of those: an option
+/// of their own, matched exactly before any shortening is read.
+const OTHER_LONG_OPTIONS: [&str; 1] = ["proxy"];
+/// Short options that take a value: the rest of a cluster after one is that value.
+const SHORT_OPTIONS_WITH_VALUE: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
+
+/// The option in `args` that would make curl present a client certificate,
+/// or read a config that could name one — `--cert`, `--key`, `--config`,
+/// `--proxy-cert`, `--proxy-key` (also as `--name=value`, and any shortening
+/// of the name, as curl has accepted an unambiguous abbreviation — but not
+/// `--proxy`, an option of its own, matched exactly first), `-E`,
+/// `-K` (also in a cluster of short options before any that takes a value)
+/// — or None. It names the option only, never its value
+/// (`--cert=<file>:<password>`). Each argument is read alone, so a value
+/// that looks like one of these is refused too; a URL is never an option.
+/// The twin of core `curlCertificateOption`, tested against the same cases
+/// (`packages/core/lib/test/fixtures/curl-certificate-args-cases.json`).
+fn certificate_option(args: &[String]) -> Option<String> {
+    for arg in args {
+        if arg.starts_with("http://") || arg.starts_with("https://") {
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            if OTHER_LONG_OPTIONS.contains(&name) {
+                continue;
+            }
+            if let Some(full) = CERTIFICATE_LONG_OPTIONS
+                .iter()
+                .find(|full| full.starts_with(name))
+            {
+                return Some(format!("--{}", full));
+            }
+            continue;
+        }
+        let Some(cluster) = arg.strip_prefix('-') else {
+            continue;
+        };
+        for letter in cluster.chars() {
+            if letter == 'E' || letter == 'K' {
+                return Some(format!("-{}", letter));
+            }
+            if SHORT_OPTIONS_WITH_VALUE.contains(letter) {
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// Refuse caller arguments that would give curl a client identity: the
+/// curl on the PATH (`run_curl`) must present none, and a `CurlAuth` call
+/// presents only its own (`-K <its file>`, added before `args`).
+fn refuse_certificate_options(args: &[String]) -> Result<(), String> {
+    match certificate_option(args) {
+        Some(option) => Err(format!(
+            "curl arguments must not carry a client identity or config: {} refused",
+            option
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The arguments curl runs with: what makes it read `stdin`, then `args`.
 /// `args` must not make curl read stdin themselves (`reads_stdin`), since
 /// stdin carries the body or the config.
@@ -185,6 +253,7 @@ fn curl_argv(args: &[String], stdin: &CurlStdin) -> Result<Vec<String>, String> 
 /// plugin host): the curl on the PATH. A call presenting one goes through
 /// `CurlAuth::run`, which runs the verified curl.
 pub(crate) fn run_curl(args: &[String], stdin: CurlStdin) -> Result<std::process::Output, String> {
+    refuse_certificate_options(args)?;
     run_curl_program(std::path::Path::new("curl"), args, stdin)
 }
 
@@ -385,6 +454,7 @@ impl CurlAuth {
 
     /// `run_curl` with the verified curl and this authentication before `args`.
     pub(crate) fn run(&self, args: &[String], stdin: CurlStdin) -> Result<std::process::Output, String> {
+        refuse_certificate_options(args)?;
         let mut argv = self.auth_args();
         argv.extend(args.iter().cloned());
         run_curl_program(self.curl.path(), &argv, stdin)
@@ -1112,6 +1182,37 @@ mod tests {
         (base, handle)
     }
 
+    const CERTIFICATE_ARGS_CASES: &str =
+        include_str!("../../../../core/lib/test/fixtures/curl-certificate-args-cases.json");
+
+    #[test]
+    fn certificate_option_matches_the_shared_cases() {
+        let parsed: serde_json::Value = serde_json::from_str(CERTIFICATE_ARGS_CASES).unwrap();
+        let cases = parsed["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20);
+        for case in cases {
+            let args: Vec<String> = case["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_string())
+                .collect();
+            let expected = case["option"].as_str().map(str::to_string);
+            assert_eq!(certificate_option(&args), expected, "{:?}", args);
+        }
+    }
+
+    #[test]
+    fn run_curl_refuses_a_client_identity_without_naming_its_value() {
+        let args = strings(&["--cert=client.p12:hunter2", "http://127.0.0.1:9/"]);
+        let err = run_curl(&args, CurlStdin::Nothing).unwrap_err();
+        assert!(err.contains("--cert refused"), "{}", err);
+        assert!(!err.contains("hunter2"), "{}", err);
+        let args = strings(&["-sK", "auth.conf", "http://127.0.0.1:9/"]);
+        let err = run_curl(&args, CurlStdin::Nothing).unwrap_err();
+        assert!(err.contains("-K refused"), "{}", err);
+    }
+
     #[test]
     fn run_curl_sends_a_json_body_from_stdin() {
         let (url, server) = one_request_server();
@@ -1166,7 +1267,9 @@ mod tests {
             file.path.to_string_lossy().to_string(),
             url,
         ]);
-        let output = run_curl(&args, CurlStdin::Nothing).unwrap();
+        // What `CurlAuth::run` runs (with the verified curl): `run_curl`
+        // itself refuses a `-K` file.
+        let output = run_curl_program(std::path::Path::new("curl"), &args, CurlStdin::Nothing).unwrap();
         assert!(
             output.status.success(),
             "{}",

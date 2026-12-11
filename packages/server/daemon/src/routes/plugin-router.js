@@ -1,5 +1,5 @@
 /**
- * Server-side plugin router — delegates to pluginHostPlugin from @lamalibre/lamaste.
+ * Server-side plugin router — delegates to pluginHostPlugin from @lamalibre/lamaste/fastify.
  *
  * Configures the core plugin host with:
  *   - mTLS auth strategy (two-level encapsulation)
@@ -12,7 +12,7 @@
  *   - Storage config resolution per plugin
  *   - Onboarding guard (503 before onboarding completes)
  */
-import { pluginHostPlugin } from '@lamalibre/lamaste';
+import { pluginHostPlugin } from '@lamalibre/lamaste/fastify';
 import { readPlugins } from '../lib/plugins.js';
 import { getPluginStorageConfig } from '../lib/storage.js';
 import { getConfig } from '../lib/config.js';
