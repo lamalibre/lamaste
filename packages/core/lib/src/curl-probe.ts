@@ -333,88 +333,211 @@ function selfSigned(cn: string): ProbeIdentity {
 // Reading OpenSSL's protocol trace
 // ---------------------------------------------------------------------------
 
-/** The line the listener adds to its trace when a connection has ended. */
-const CONNECTION_ENDED = 'LAMASTE-PROBE: CONNECTION ENDED';
+/** The prefix of the listener's own lines in its trace: `LAMASTE-PROBE <nonce> `. */
+const MARK = 'LAMASTE-PROBE';
+
+/** A record header, a handshake message and a certificate list as OpenSSL prints them. */
+const RECORD_HEADER = /^(Sent|Received) TLS Record$/;
+const HANDSHAKE_MESSAGE = /^ {4}([A-Za-z]+), Length=\d+$/;
+const CERTIFICATE_LIST = /^ {6}certificate_list, length=(\d+)$/;
+const ALPN_EXTENSION =
+  /^ {8}extension_type=application_layer_protocol_negotiation\(16\), length=\d+$/;
+
+/** What a listener's trace shows. */
+export interface ProbeTrace {
+  /** At least one ClientHello was received. */
+  readonly handshakeSeen: boolean;
+  /** A non-empty certificate list was received: a client presented a certificate. */
+  readonly certificatePresented: boolean;
+  /**
+   * Every handshake's trace is whole: the listener sent its Certificate on
+   * that connection, and the listener's line that the connection ended
+   * follows. Only then may the trace show that no certificate was presented.
+   */
+  readonly complete: boolean;
+  /** A client offered an application protocol name that is not printable ASCII. */
+  readonly forged: boolean;
+}
 
 /**
  * What a listener's OpenSSL trace shows it received. Exported for tests.
  *
- * `complete`: the trace of the last connection reaches the client's last
- * word. The listener sent its Certificate, and after it came the client's
- * answer — an Alert (a curl that refuses the listener) or a Finished (a
- * curl that went on; any certificate of its comes before it) — or the
- * listener's own line that the connection ended (a client that closed
- * without a word). Only a complete trace may show that no certificate was
- * presented; a truncated one shows nothing.
+ * The trace is OpenSSL's, and part of it is the client's own text:
+ * OpenSSL prints the protocol names a ClientHello offers (ALPN) as they
+ * are, so a client can write lines of any shape into it. Hence:
+ * - Only the listener's own lines carry `nonce`, chosen by the parent for
+ *   this run and given to the listener on its stdin; no client knows it.
+ *   They say when a connection was accepted and when it ended, after
+ *   everything the listener read from it; and where the listener can
+ *   (Node 20.4 on, which it says first): that a ClientHello offering
+ *   protocols has been read, and whether a name it offered was not
+ *   printable ASCII.
+ * - A ClientHello's body is skipped. One that offers protocols, up to the
+ *   listener's line that it was read (OpenSSL prints their names after
+ *   its line for the extension, so that line is its own); on an older
+ *   Node, and for a ClientHello offering none, up to the next record
+ *   header.
+ * - Only lines of the exact shape OpenSSL prints are read.
+ * - Each handshake belongs to the connection the listener accepted last
+ *   that has none yet (a second ClientHello before the listener sent its
+ *   Certificate is the same handshake: a HelloRetryRequest). It is
+ *   complete when the listener sent its Certificate on it and that
+ *   connection ended; a handshake no connection accounts for never is.
+ *
+ * What a client could still write — before the end of a ClientHello's
+ * body on an older Node — only adds: a certificate presented, which
+ * refuses a curl, or a handshake no connection accounts for, which fails
+ * the run. It cannot take away what a connection's own records show.
  */
-export function readProbeTrace(trace: string): {
-  handshakeSeen: boolean;
-  certificatePresented: boolean;
-  complete: boolean;
-} {
-  let received = false;
-  let handshakeSeen = false;
+export function readProbeTrace(trace: string, nonce: string): ProbeTrace {
+  const prefix = `${MARK} ${nonce} `;
+  interface Handshake {
+    sentCertificate: boolean;
+    ended: boolean;
+  }
+  interface Connection {
+    open: boolean;
+    handshake: Handshake | null;
+  }
+  const connections = new Map<string, Connection>();
+  const handshakes: Handshake[] = [];
+  let current: Connection | null = null;
+  let received: boolean | null = null;
+  let inClientHello = false;
+  let untilHello = false;
+  let helloMarked = false;
   let certificatePresented = false;
-  let sentCertificate = false;
-  let complete = false;
+  let forged = false;
   for (const line of trace.split('\n')) {
-    if (/^Received\b.*Record/.test(line)) received = true;
-    else if (/^Sent\b.*Record/.test(line)) received = false;
-    else if (line === CONNECTION_ENDED) {
-      if (sentCertificate) complete = true;
-    } else if (received) {
-      if (/^\s+ClientHello\b/.test(line)) {
-        handshakeSeen = true;
-        sentCertificate = false;
-        complete = false;
+    if (line.startsWith(prefix)) {
+      const [what, id, ...rest] = line.slice(prefix.length).split(' ');
+      if (rest.length > 0) continue;
+      if (what === 'CONNECTION' && id !== undefined && !connections.has(id)) {
+        connections.set(id, { open: true, handshake: null });
+      } else if (what === 'ENDED' && id !== undefined) {
+        const connection = connections.get(id);
+        if (connection) {
+          connection.open = false;
+          if (connection.handshake) connection.handshake.ended = true;
+        }
+      } else if (what === 'ALPN-CALLBACK' && id === undefined) {
+        helloMarked = true;
+      } else if (what === 'HELLO' && id === undefined) {
+        inClientHello = false;
+        untilHello = false;
+      } else if (what === 'FORGED' && id === undefined) {
+        forged = true;
       }
-      const match = /certificate_list, length=(\d+)/.exec(line);
-      if (match && Number(match[1]) > 0) certificatePresented = true;
-      if (sentCertificate && /^\s+(Level=|Finished\b)/.test(line)) complete = true;
-    } else {
-      const match = /certificate_list, length=(\d+)/.exec(line);
-      if (match && Number(match[1]) > 0) sentCertificate = true;
+      continue;
+    }
+    if (untilHello) continue;
+    const header = RECORD_HEADER.exec(line);
+    if (header) {
+      received = header[1] === 'Received';
+      inClientHello = false;
+      continue;
+    }
+    if (inClientHello) {
+      if (helloMarked && ALPN_EXTENSION.test(line)) untilHello = true;
+      continue;
+    }
+    const message = HANDSHAKE_MESSAGE.exec(line);
+    if (message && received === true && message[1] === 'ClientHello') {
+      inClientHello = true;
+      const retry =
+        current !== null &&
+        current.open &&
+        current.handshake !== null &&
+        !current.handshake.sentCertificate;
+      if (retry) continue;
+      const handshake: Handshake = { sentCertificate: false, ended: false };
+      handshakes.push(handshake);
+      current = null;
+      for (const connection of connections.values()) {
+        if (connection.open && connection.handshake === null) current = connection;
+      }
+      if (current) current.handshake = handshake;
+      continue;
+    }
+    const list = CERTIFICATE_LIST.exec(line);
+    if (list && Number(list[1]) > 0) {
+      if (received === true) certificatePresented = true;
+      else if (received === false && current?.handshake) current.handshake.sentCertificate = true;
     }
   }
-  return { handshakeSeen, certificatePresented, complete };
+  return {
+    handshakeSeen: handshakes.length > 0,
+    certificatePresented,
+    complete:
+      handshakes.length > 0 && !forged && handshakes.every((h) => h.sentCertificate && h.ended),
+    forged,
+  };
 }
 
-// The listener: it takes its certificate on stdin, never in its arguments,
-// and writes OpenSSL's trace to its stderr — a regular file, never a pipe
-// (see probeOnce). Once its stdin closes it exits as soon as no connection
-// it accepted is still open, never before: a TLS 1.3 client sends its
-// Certificate after the server's Finished, so a client may be done before
-// the listener has read that flight. A curl that got as far as a handshake
-// was accepted, so it is counted.
+// The listener: it takes its certificate and the run's nonce on stdin,
+// never in its arguments or environment, and writes OpenSSL's trace to its
+// stderr — a regular file, never a pipe (see probeOnce). Once its stdin
+// closes it exits as soon as no connection it accepted is still open,
+// never before: a TLS 1.3 client sends its Certificate after the server's
+// Finished, so a client may be done before the listener has read that
+// flight. A curl that got as far as a handshake was accepted, so it is
+// counted.
 /** The listener's program. Exported for this module's tests only (not by the package). */
 export const LISTENER = `
 const tls = require('node:tls');
 const fs = require('node:fs');
-// Written into the trace (fd 2) once a connection has ended: after every
-// record the listener read from it, which OpenSSL traced as it read them.
-const ended = () => fs.writeSync(2, '\\n${CONNECTION_ENDED}\\n');
 let server = null;
+let nonce = '';
+let accepted = 0;
+// The listener's own lines in the trace (fd 2), marked with the run's nonce.
+const mark = (what) => fs.writeSync(2, '\\n${MARK} ' + nonce + ' ' + what + '\\n');
 let input = '';
 process.stdin.on('data', (c) => {
   input += c;
   const nl = input.indexOf('\\n');
   if (nl === -1 || globalThis.started) return;
   globalThis.started = true;
-  const { cert, key, protocol } = JSON.parse(input.slice(0, nl));
+  const options = JSON.parse(input.slice(0, nl));
+  if (!/^[0-9a-f]{32}$/.test(options.nonce)) process.exit(4);
+  nonce = options.nonce;
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major > 20 || (major === 20 && minor >= 4)) mark('ALPN-CALLBACK');
   server = tls.createServer({
-    cert, key, requestCert: true, rejectUnauthorized: false, enableTrace: true,
-    minVersion: protocol, maxVersion: protocol,
-  }, (socket) => { socket.on('error', () => {}); socket.on('close', ended); socket.end(); });
-  server.on('tlsClientError', ended);
+    cert: options.cert, key: options.key, requestCert: true, rejectUnauthorized: false,
+    enableTrace: true, minVersion: options.protocol, maxVersion: options.protocol,
+    // Node 20.4 on (said above): called once a ClientHello offering
+    // protocols has been read (and traced). OpenSSL printed their names as
+    // they are.
+    ALPNCallback: ({ protocols }) => {
+      if (!protocols.every((p) => /^[!-~]+$/.test(p))) mark('FORGED');
+      mark('HELLO');
+      return protocols.includes('http/1.1') ? 'http/1.1' : protocols[0];
+    },
+  // resume(): read on to the client's end, so the connection closes (and
+  // close() below can call back) once the client is done.
+  }, (socket) => { socket.on('error', () => {}); socket.resume(); socket.end(); });
+  // Accepted, before anything is read from it; ended, after everything
+  // read from it was traced.
+  server.on('connection', (raw) => {
+    const id = String(++accepted);
+    mark('CONNECTION ' + id);
+    raw.on('close', () => mark('ENDED ' + id));
+  });
+  server.on('tlsClientError', () => {});
   server.on('error', (e) => { process.stdout.write('ERROR ' + e.code + '\\n'); process.exit(3); });
   server.listen(0, '127.0.0.1', () => process.stdout.write('PORT ' + server.address().port + '\\n'));
 });
 // close() stops accepting and calls back once every connection it
-// accepted has ended.
+// accepted has ended. The listener then exits when nothing is left to do:
+// after each connection's close event (its ENDED line), which comes after
+// that callback. Exit 0 only once close() has called back: a listener
+// whose event loop ran dry without it did not see every connection end.
+let closed = false;
 process.stdin.on('end', () => {
   if (server === null) process.exit(0);
-  server.close(() => process.exit(0));
+  server.close(() => { closed = true; });
 });
+process.on('beforeExit', () => process.exit(closed ? 0 : 5));
 `;
 
 interface ProbeFiles {
@@ -458,11 +581,11 @@ function probeArgs(port: number, ca: string, files: ProbeFiles, timeoutMs: numbe
   ];
 }
 
-/** One probe run: a listener for `protocol`, curl at it, the trace read. */
 /** The listener's program for a run: LISTENER, or a test's stand-in. */
 type ListenerFor = (kind: CurlProbeRunKind, protocol: CurlProbeProtocol) => string;
 const theListener: ListenerFor = () => LISTENER;
 
+/** One probe run: a listener for `protocol`, curl at it, the trace read. */
 async function probeOnce(
   curl: string,
   kind: CurlProbeRunKind,
@@ -473,6 +596,8 @@ async function probeOnce(
   listenerFor: ListenerFor,
 ): Promise<CurlProbeOutcome> {
   const server = selfSigned('lamaste curl probe: listener');
+  // Marks the listener's own lines in its trace; known to no client.
+  const nonce = randomBytes(16).toString('hex');
   // verify: another certificate as curl's only CA; control: the listener's own.
   let ca = files.anchor;
   if (kind === 'control') {
@@ -532,10 +657,12 @@ async function probeOnce(
         failure: `reading the listener's trace: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    const { handshakeSeen, certificatePresented, complete } = readProbeTrace(trace);
-    const incomplete =
-      handshakeSeen && !certificatePresented && !complete
-        ? "the listener's trace does not reach the client's answer"
+    const { handshakeSeen, certificatePresented, complete, forged } = readProbeTrace(trace, nonce);
+    // A forged name fails the run whatever else the trace shows.
+    const incomplete = forged
+      ? 'a client offered a protocol name that is not printable ASCII'
+      : handshakeSeen && !certificatePresented && !complete
+        ? "the listener's trace does not reach the end of every connection"
         : null;
     return {
       kind,
@@ -548,7 +675,9 @@ async function probeOnce(
   };
   let timer: NodeJS.Timeout | undefined;
   try {
-    stdin.write(`${JSON.stringify({ cert: server.certPem, key: server.keyPem, protocol })}\n`);
+    stdin.write(
+      `${JSON.stringify({ cert: server.certPem, key: server.keyPem, protocol, nonce })}\n`,
+    );
     const port = await new Promise<number>((resolve, reject) => {
       timer = setTimeout(() => reject(new Error('the listener did not start')), timeoutMs);
       const check = (): void => {
