@@ -24,6 +24,7 @@ import path from 'node:path';
 import test from 'node:test';
 import tls from 'node:tls';
 import { readProbeTrace } from '../dist/index.js';
+import { LISTENER } from '../dist/curl-probe.js';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'node-canary-'));
 
@@ -58,24 +59,8 @@ const server = selfSigned('server');
 const anchor = selfSigned('anchor');
 const client = selfSigned('client');
 
-const LISTENER = `
-const tls = require('node:tls');
-let input = '';
-process.stdin.on('data', (c) => {
-  input += c;
-  const nl = input.indexOf('\\n');
-  if (nl === -1 || globalThis.started) return;
-  globalThis.started = true;
-  const { cert, key, protocol } = JSON.parse(input.slice(0, nl));
-  const server = tls.createServer({
-    cert, key, requestCert: true, rejectUnauthorized: false, enableTrace: true,
-    minVersion: protocol, maxVersion: protocol,
-  }, (socket) => { socket.on('error', () => {}); socket.end(); });
-  server.on('tlsClientError', () => {});
-  server.listen(0, '127.0.0.1', () => process.stdout.write('PORT ' + server.address().port + '\\n'));
-});
-process.stdin.on('end', () => process.exit(0));
-`;
+/** Marks the probe listener's own lines in its trace. */
+const NONCE = 'fedcba9876543210fedcba9876543210';
 
 async function observe(protocol) {
   const listener = spawn(process.execPath, ['-e', LISTENER], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -92,7 +77,7 @@ async function observe(protocol) {
         resolve(Number(match[1]));
       }
     });
-    listener.stdin.write(`${JSON.stringify({ ...server, protocol })}\n`);
+    listener.stdin.write(`${JSON.stringify({ ...server, protocol, nonce: NONCE })}\n`);
   });
   const refused = await new Promise((resolve) => {
     const socket = tls.connect({
@@ -115,7 +100,7 @@ async function observe(protocol) {
   await new Promise((r) => setTimeout(r, 200));
   listener.stdin.end();
   await new Promise((r) => listener.once('exit', r));
-  return { refused, ...readProbeTrace(trace) };
+  return { refused, ...readProbeTrace(trace, NONCE) };
 }
 
 for (const protocol of ['TLSv1.2', 'TLSv1.3']) {

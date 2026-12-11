@@ -33,7 +33,7 @@ Four properties of the service are deliberate:
 ## Prerequisites
 
 - A Lamaste server with onboarding complete — see [Installation](installation.md)
-- Node.js 20 or later and npm on the agent machine
+- Node.js 20.4 or later and npm on the agent machine
 - macOS (arm64 or x64) or Linux (arm64 or x64) with systemd
 - An **enrollment token** or an **agent certificate** (`.p12` + password) from the panel
 

@@ -17,7 +17,7 @@
     "test": "npm run --workspaces --if-present test"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.4.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",

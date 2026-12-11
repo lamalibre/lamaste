@@ -21,7 +21,7 @@
     "test": "node --test test/*.test.js"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.4.0"
   },
   "dependencies": {
     "@lamalibre/lamaste": "^5.0.0",
