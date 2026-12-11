@@ -149,7 +149,7 @@ lamaste-agent deploy blog ./dist
 | Requirement | Details                                                                                                |
 | ----------- | ------------------------------------------------------------------------------------------------------ |
 | OS          | macOS or Ubuntu Linux (24.04 LTS)                                                                      |
-| Node.js     | >= 20.0.0                                                                                              |
+| Node.js     | >= 20.4.0                                                                                              |
 | Access      | User account (no root); on headless Linux, `sudo loginctl enable-linger $USER` once                    |
 | Install     | Global: `npm install -g --@lamalibre:registry=https://feria.codelama.com.tr/ @lamalibre/lamaste-agent` |
 

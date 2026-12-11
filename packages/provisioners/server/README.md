@@ -85,7 +85,7 @@ configured through the browser-based onboarding wizard after installation.
 | ----------- | ----------------------- |
 | OS          | Ubuntu 24.04 LTS        |
 | Access      | root                    |
-| Node.js     | >= 20.0.0               |
+| Node.js     | >= 20.4.0               |
 | RAM         | 512 MB minimum          |
 | Recommended | DigitalOcean $4 droplet |
 
