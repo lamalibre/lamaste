@@ -17,7 +17,28 @@
 import { existsSync, statSync } from 'node:fs';
 import { platform } from 'node:os';
 
-import type { Options as ExecaOptions, Result as ExecaResult } from 'execa';
+/**
+ * What {@link runUserSystemctl} takes besides the arguments. Its own type,
+ * not execa's: execa is an optional peer dependency, so the declarations of
+ * `@lamalibre/lamaste/agent` name none of its types.
+ */
+export interface UserSystemctlOptions {
+  /** Added to the environment (after {@link userSystemdEnv}). */
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  /** Milliseconds before systemctl is killed. */
+  readonly timeout?: number | undefined;
+  /** False: resolve with a failed result instead of rejecting. */
+  readonly reject?: boolean | undefined;
+}
+
+/** What {@link runUserSystemctl} resolves with. */
+export interface UserSystemctlResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  /** Undefined when systemctl did not exit (killed, not started). */
+  readonly exitCode: number | undefined;
+  readonly failed: boolean;
+}
 
 export function userSystemdEnv(): NodeJS.ProcessEnv {
   if (platform() !== 'linux') return {};
@@ -49,15 +70,18 @@ export function userSystemdEnv(): NodeJS.ProcessEnv {
 
 export async function runUserSystemctl(
   args: readonly string[],
-  options: ExecaOptions = {},
-): Promise<ExecaResult> {
+  options: UserSystemctlOptions = {},
+): Promise<UserSystemctlResult> {
   const { execa } = await import('execa');
-  // execa's generic Result type is parameterised by the resolved Options
-  // shape; we erase that to the public ExecaResult so callers don't need to
-  // care which option keys we passed.
-  const result = (await execa('systemctl', ['--user', ...args], {
-    ...options,
+  const result = await execa('systemctl', ['--user', ...args], {
     env: { ...userSystemdEnv(), ...(options.env ?? {}) },
-  })) as unknown as ExecaResult;
-  return result;
+    ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+    ...(options.reject !== undefined ? { reject: options.reject } : {}),
+  });
+  return {
+    stdout: typeof result.stdout === 'string' ? result.stdout : '',
+    stderr: typeof result.stderr === 'string' ? result.stderr : '',
+    exitCode: result.exitCode,
+    failed: result.failed,
+  };
 }

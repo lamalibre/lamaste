@@ -29,7 +29,7 @@ import {
   peerSubscriptionEpoch,
   verifyPeerDelegation,
 } from '@lamalibre/lamaste';
-import { userSurfacePlugin } from '@lamalibre/lamaste/server';
+import { userSurfacePlugin } from '@lamalibre/lamaste/server/fastify';
 import {
   createCallerAssertionVerifier,
   createIdentityHandlers,

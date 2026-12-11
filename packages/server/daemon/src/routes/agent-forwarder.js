@@ -11,7 +11,7 @@
  * `/:route/*`, so only what nothing else answers arrives here, and a route
  * that is no hosted plugin gets the panel's usual 404.
  */
-import { createHookedForwarder } from '@lamalibre/lamaste/server';
+import { createHookedForwarder } from '@lamalibre/lamaste/server/fastify';
 import { getConfig } from '../lib/config.js';
 import { resolveForwardTarget, authorizeForwardedCaller } from '../lib/plugin-hosting.js';
 import { requestHookRuntime } from '../lib/request-hooks.js';

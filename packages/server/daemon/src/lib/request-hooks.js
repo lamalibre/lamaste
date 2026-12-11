@@ -1,6 +1,6 @@
 /**
  * The panel's request hook runtime for the forwarder
- * (`createHookedForwarder` in @lamalibre/lamaste/server): which request
+ * (`createHookedForwarder` in @lamalibre/lamaste/server/fastify): which request
  * hooks a plugin has, how one runs, and the fallback while it is down.
  *
  * Only an approved relay hook set runs. A plugin whose installed set is not

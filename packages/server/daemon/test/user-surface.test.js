@@ -37,7 +37,6 @@ import {
 import { createCallerAssertionVerifier, responderHeaderFor } from '@lamalibre/lamaste/agent';
 import {
   METHOD_URL_OVERRIDE_HEADERS,
-  agentForwarderPlugin,
   buildRequestHookPlan,
   isHookEditableHeader,
   isAgentHalfReservedPath,
@@ -45,9 +44,9 @@ import {
   isSameOriginFetch,
   userSurfaceErrorText,
   userSurfaceHalfPath,
-  userSurfacePlugin,
   userSurfaceResponseHeaders,
 } from '@lamalibre/lamaste/server';
+import { agentForwarderPlugin, userSurfacePlugin } from '@lamalibre/lamaste/server/fastify';
 
 const PLUGIN = 'fx';
 const PANEL_PORT = 3100;

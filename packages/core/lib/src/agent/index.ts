@@ -370,6 +370,7 @@ export type { AgentCliProgram, SyncState } from './sync-service.js';
 // Linux user-systemd helpers — make `systemctl --user` work in non-PAM root
 // shells (multipass exec, cron, npx-from-installer).
 export { userSystemdEnv, runUserSystemctl } from './user-systemd-env.js';
+export type { UserSystemctlOptions, UserSystemctlResult } from './user-systemd-env.js';
 
 // Plugin lifecycle (unified for agent + local)
 export {

@@ -56,11 +56,11 @@ import {
   responderHeaderFor,
 } from '@lamalibre/lamaste/agent';
 import {
-  agentForwarderPlugin,
   isAgentHalfHooksPath,
   isAgentHalfReservedPath,
   probePluginHosting,
 } from '@lamalibre/lamaste/server';
+import { agentForwarderPlugin } from '@lamalibre/lamaste/server/fastify';
 
 const PLUGIN = 'fx';
 /** A secret value distinctive enough to search every error and answer for. */

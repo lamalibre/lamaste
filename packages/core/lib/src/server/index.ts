@@ -469,51 +469,51 @@ export type {
 } from './plugin-hosting.js';
 
 // --- Agent forwarder (the panel's /api/<route>/* for hosted plugins, and
-// /api/<route>/app/* — the user surface of a plugin that declares identity) ---
+// /api/<route>/app/* — the user surface of a plugin that declares identity).
+// Its Fastify plugins (agentForwarderPlugin, createHookedForwarder,
+// forwardToAgentHalf, userSurfacePlugin and their options) are
+// @lamalibre/lamaste/server/fastify: Fastify is an optional peer dependency. ---
 export {
   AGENT_HALF_ADMIN_PREFIX,
   AGENT_FORWARD_DEFAULTS,
-  agentForwarderPlugin,
-  createHookedForwarder,
-  forwardToAgentHalf,
   buildRequestHookPlan,
   forwardedRequestHeaders,
   forwardedResponseHeaders,
-  agentHalfPath,
-  isAgentHalfHooksPath,
-  isAgentHalfReservedPath,
   isServiceWorkerRequest,
-  isCodeFetch,
-  isSameOriginFetch,
   callerLabel,
-  userSurfaceHalfPath,
-  userSurfacePlugin,
   userSurfaceErrorText,
   userSurfaceResponseHeaders,
   applyUserSurfaceResponseHeaders,
   USER_SURFACE_RESPONSE_HEADERS,
-  USER_SURFACE_MAX_RESPONSE_MS,
-} from './agent-forwarder.js';
+} from './forward-core.js';
 export type {
   AgentForwardTarget,
   AgentForwardRefusal,
   AgentForwardResolution,
   AgentForwardTimeouts,
-  AgentForwarderOptions,
   AgentForwarderLogger,
   AdminSurfaceCaller,
   ForwardedCaller,
   ForwardOutcome,
-  HookedForwarderOptions,
   MatchedRequestHook,
   RequestHookPlan,
   RequestHookRuntime,
   RequestHookRun,
+} from './forward-core.js';
+export {
+  agentHalfPath,
+  isAgentHalfHooksPath,
+  isAgentHalfReservedPath,
+  isCodeFetch,
+  isSameOriginFetch,
+  userSurfaceHalfPath,
+  USER_SURFACE_MAX_RESPONSE_MS,
+} from './agent-half-paths.js';
+export type {
   OpenUserSurfaceResponse,
   UserCallerResolution,
-  UserSurfaceOptions,
   UserSurfaceRelayVerification,
-} from './agent-forwarder.js';
+} from './agent-half-paths.js';
 
 // --- Peers: the relay's peer channels and gateway (design: slice 8) ---
 export {

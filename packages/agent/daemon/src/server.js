@@ -20,7 +20,7 @@ import fastifyStatic from '@fastify/static';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { pluginHostPlugin } from '@lamalibre/lamaste';
+import { pluginHostPlugin } from '@lamalibre/lamaste/fastify';
 import {
   agentDataDir,
   agentPluginsDir,

@@ -25,7 +25,6 @@ import {
 } from '@lamalibre/lamaste';
 import { createCallerAssertionVerifier, responderHeaderFor } from '@lamalibre/lamaste/agent';
 import {
-  agentForwarderPlugin,
   agentHalfPath,
   isAgentHalfHooksPath,
   isAgentHalfReservedPath,
@@ -44,6 +43,7 @@ import {
   applyProbe,
   assignInternalPluginPort,
 } from '@lamalibre/lamaste/server';
+import { agentForwarderPlugin } from '@lamalibre/lamaste/server/fastify';
 
 let stateDir;
 let secret;

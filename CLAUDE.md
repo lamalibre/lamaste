@@ -75,7 +75,7 @@ Lamaste's `@lamalibre/*` packages are published to and installed from the hosted
 
 ### Core Library Pattern
 
-`@lamalibre/lamaste` is a single package with subpath exports providing domain-specific entry points (plus `./hooks`, and six browser-safe entries the panel UI imports instead of copying a rule — `./native-apps`: native clients' rules, limits, association files and grant end reasons; `./domains`: the domain rules, reserved names and ports; `./branding`: the brand fields' rules and limits, the image checks, `accentForeground`, `renderBrandCss`; `./invitation-limits`: the invitation policy's bounds, statuses and revocation reasons; `./page-messages`: the page languages (`PAGE_LANGUAGES`), the pages' catalogue (English and Turkish, typed: a missing translation fails the build) and its one-pass formatting; `./mail`: the mail contract — transport, sender and address rules (`isDeliverableAddress`), the budget's ratios and `mailBudgetThresholds`, mail statuses):
+`@lamalibre/lamaste` is a single package with subpath exports providing domain-specific entry points (plus three that need Fastify, an optional peer dependency since 5.0 — `./fastify`: `pluginHostPlugin`, `logRequestMetadata`; `./server/fastify`: `agentForwarderPlugin`, `createHookedForwarder`, `forwardToAgentHalf`, `userSurfacePlugin`; `./peer-surface` — whose declarations alone name Fastify's types, so every other entry type-checks without it (`test/packaging.test.js`); `./hooks`, and six browser-safe entries the panel UI imports instead of copying a rule — `./native-apps`: native clients' rules, limits, association files and grant end reasons; `./domains`: the domain rules, reserved names and ports; `./branding`: the brand fields' rules and limits, the image checks, `accentForeground`, `renderBrandCss`; `./invitation-limits`: the invitation policy's bounds, statuses and revocation reasons; `./page-messages`: the page languages (`PAGE_LANGUAGES`), the pages' catalogue (English and Turkish, typed: a missing translation fails the build) and its one-pass formatting; `./mail`: the mail contract — transport, sender and address rules (`isDeliverableAddress`), the budget's ratios and `mailBudgetThresholds`, mail statuses):
 
 ```json
 {
@@ -99,7 +99,7 @@ import { createTunnel, rotateCert } from '@lamalibre/lamaste/server';
 - Types: `AdminClient`, `AgentClient` TypeScript interfaces, plugin manifest types, capability types
 - Constants: Reserved API prefixes, curated plugin list, capability names
 - Schemas: Plugin manifest Zod schema (single source of truth)
-- Plugin Host: Fastify plugin for plugin route mounting, bundle serving, disabled handler (unified from three former routers)
+- Plugin Host (`@lamalibre/lamaste/fastify` since 5.0): Fastify plugin for plugin route mounting, bundle serving, disabled handler (unified from three former routers)
 - File Helpers: Atomic write (temp → fsync → rename), promise-chain mutex
 
 **Agent subpath (`@lamalibre/lamaste/agent`):**
