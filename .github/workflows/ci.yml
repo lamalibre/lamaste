@@ -42,6 +42,31 @@ jobs:
       - name: Build all packages
         run: npm run build
 
+  # Every workspace's tests (core, the panel and its CLI and UI helpers, the
+  # agent CLI and daemon, the SDKs including Gatekeeper, the provisioners),
+  # against the build they run on — the gate a merge waits for.
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build all packages
+        run: npm run build
+
+      - name: Run every workspace's tests
+        run: npm test
+
   # Lamaste's clients verify the panel inside the TLS handshake, before they
   # present a client certificate. Which curl and OpenSSL a runner has decides
   # whether curl may be given the certificate at all (core `curl-probe.ts`
