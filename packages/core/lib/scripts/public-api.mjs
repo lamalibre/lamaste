@@ -4,17 +4,19 @@
  * `.d.ts`, read with the TypeScript checker.
  *
  * Plugins depend on this package with a caret range, so a minor release
- * must not take a name away from them. `public-api.json` holds the names of
- * the latest release; test/public-api.test.js fails when the build lacks
- * one of them, so a removal is a decision (a major, or a documented
- * relay-internal change in the CHANGELOG with the snapshot edited by hand),
+ * must not take a name away from them. `public-api.json` holds exactly the
+ * names the source exports; test/public-api.test.js fails on any drift, so
+ * every change to the public API is a decision recorded in the snapshot,
  * never an accident. It checks names, not signatures. The relay's own
- * packages need neither: create-lamaste pins them to one release. A release
- * adds its new names with
+ * packages need neither: create-lamaste pins them to one release.
  *
- *   node scripts/public-api.mjs --write
+ * A change that adds names records them with (from the repository's root)
  *
- * (after `npm run build`), which only ever grows the file within a major.
+ *   npm run build -w @lamalibre/lamaste && node packages/core/lib/scripts/public-api.mjs --write
+ *
+ * which refuses a removal. A change that removes or moves names — only in
+ * a major, or a documented relay-internal change in the CHANGELOG — adds
+ * `--remove`.
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -52,6 +54,10 @@ export function exportedNames(packageDir = PACKAGE_DIR) {
   return names;
 }
 
+/** The command that records the build's names in the snapshot. */
+export const WRITE_COMMAND =
+  'npm run build -w @lamalibre/lamaste && node packages/core/lib/scripts/public-api.mjs --write';
+
 /**
  * The names the snapshot holds that the build does not export.
  *
@@ -72,9 +78,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv.includes(
   const current = exportedNames();
   const snapshot = JSON.parse(readFileSync(SNAPSHOT, 'utf8').trim() || '{}');
   const missing = missingNames(snapshot, current);
-  if (missing.length > 0) {
+  if (missing.length > 0 && !process.argv.includes('--remove')) {
     throw new Error(
-      `The build no longer exports ${missing.join(', ')}; restore them before a minor release`,
+      `The build no longer exports ${missing.join(', ')}: restore them, or (in a major, or a documented relay-internal change) record the removal with ${WRITE_COMMAND} --remove`,
     );
   }
   writeFileSync(SNAPSHOT, `${JSON.stringify(current, null, 2)}\n`);
