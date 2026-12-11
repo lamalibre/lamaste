@@ -52,7 +52,17 @@ import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { access, lstat, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  access,
+  lstat,
+  mkdtemp,
+  open,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -343,10 +353,16 @@ export function readProbeTrace(trace: string): {
   return { handshakeSeen, certificatePresented };
 }
 
-// The listener: one connection, then it exits when its stdin closes. It
-// takes its certificate on stdin, never in its arguments.
+// The listener: it takes its certificate on stdin, never in its arguments,
+// and writes OpenSSL's trace to its stderr — a regular file, never a pipe
+// (see probeOnce). Once its stdin closes it exits as soon as no connection
+// it accepted is still open, never before: a TLS 1.3 client sends its
+// Certificate after the server's Finished, so a client may be done before
+// the listener has read that flight. A curl that got as far as a handshake
+// was accepted, so it is counted.
 const LISTENER = `
 const tls = require('node:tls');
+let server = null;
 let input = '';
 process.stdin.on('data', (c) => {
   input += c;
@@ -354,7 +370,7 @@ process.stdin.on('data', (c) => {
   if (nl === -1 || globalThis.started) return;
   globalThis.started = true;
   const { cert, key, protocol } = JSON.parse(input.slice(0, nl));
-  const server = tls.createServer({
+  server = tls.createServer({
     cert, key, requestCert: true, rejectUnauthorized: false, enableTrace: true,
     minVersion: protocol, maxVersion: protocol,
   }, (socket) => { socket.on('error', () => {}); socket.end(); });
@@ -362,7 +378,12 @@ process.stdin.on('data', (c) => {
   server.on('error', (e) => { process.stdout.write('ERROR ' + e.code + '\\n'); process.exit(3); });
   server.listen(0, '127.0.0.1', () => process.stdout.write('PORT ' + server.address().port + '\\n'));
 });
-process.stdin.on('end', () => process.exit(0));
+// close() stops accepting and calls back once every connection it
+// accepted has ended.
+process.stdin.on('end', () => {
+  if (server === null) process.exit(0);
+  server.close(() => process.exit(0));
+});
 `;
 
 interface ProbeFiles {
@@ -422,27 +443,48 @@ async function probeOnce(
     ca = path.join(dir, `control-${protocol}.pem`);
     await writeFile(ca, server.certPem, { mode: 0o600, flag: 'wx' });
   }
-  const listener = spawn(process.execPath, ['-e', LISTENER], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: {},
-  });
+  // OpenSSL writes the trace to the listener's stderr with plain write(2),
+  // not through Node's stream. A pipe there is non-blocking by the time the
+  // listener serves a connection (Node sets O_NONBLOCK on it): once the pipe
+  // is full, because this process is slow to read it, a write fails with
+  // EAGAIN and that part of the trace is gone — a certificate presented
+  // goes unseen, and the control run refuses a sound curl. A regular file
+  // never refuses a write.
+  const tracePath = path.join(dir, `trace-${kind}-${protocol}.txt`);
+  const traceFile = await open(tracePath, 'wx', 0o600);
+  let listener: ReturnType<typeof spawn>;
+  try {
+    listener = spawn(process.execPath, ['-e', LISTENER], {
+      stdio: ['pipe', 'pipe', traceFile.fd],
+      env: {},
+    });
+  } finally {
+    await traceFile.close();
+  }
+  const stdin = listener.stdin;
+  const stdout = listener.stdout;
+  if (!stdin || !stdout) throw new Error('the listener has no stdin or stdout');
   let out = '';
-  let trace = '';
-  listener.stdout.on('data', (c: Buffer) => (out += c.toString()));
-  listener.stderr.on('data', (c: Buffer) => (trace += c.toString()));
-  const exited = new Promise<void>((resolve) => listener.once('exit', () => resolve()));
-  const result = (curlExit: number | null, failure: string | null): CurlProbeOutcome => ({
-    kind,
-    protocol,
-    ...readProbeTrace(trace),
-    curlExit,
-    failure,
-  });
+  stdout.on('data', (c: Buffer) => (out += c.toString()));
+  const closed = new Promise<void>((resolve) => listener.once('close', () => resolve()));
+  let finished = false;
+  const result = async (
+    curlExit: number | null,
+    failure: string | null,
+  ): Promise<CurlProbeOutcome> => {
+    const trace = await readFile(tracePath, 'utf8').catch(() => '');
+    return {
+      kind,
+      protocol,
+      ...readProbeTrace(trace),
+      curlExit,
+      failure:
+        failure ?? (finished ? null : 'the listener did not finish reading the connection in time'),
+    };
+  };
   let timer: NodeJS.Timeout | undefined;
   try {
-    listener.stdin.write(
-      `${JSON.stringify({ cert: server.certPem, key: server.keyPem, protocol })}\n`,
-    );
+    stdin.write(`${JSON.stringify({ cert: server.certPem, key: server.keyPem, protocol })}\n`);
     const port = await new Promise<number>((resolve, reject) => {
       timer = setTimeout(() => reject(new Error('the listener did not start')), timeoutMs);
       const check = (): void => {
@@ -450,18 +492,27 @@ async function probeOnce(
         if (match) resolve(Number(match[1]));
         else if (/ERROR/.test(out)) reject(new Error(`the listener failed (${out.trim()})`));
       };
-      listener.stdout.on('data', check);
+      stdout.on('data', check);
       listener.once('exit', () => reject(new Error('the listener ended before listening')));
     });
     clearTimeout(timer);
     const { file, args } = curlCommand(curl, probeArgs(port, ca, files, timeoutMs));
     const curlExit = await exitOf(spawn(file, args, { stdio: 'ignore' }), timeoutMs + 2_000);
-    listener.stdin.end();
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 2_000))]);
-    return result(curlExit, null);
+    // The listener exits once every connection it accepted has closed: only
+    // then has it read (and traced) all the client sent. Not finishing in
+    // time is a failed run, never a verdict.
+    stdin.end();
+    finished = await Promise.race([
+      closed.then(() => true),
+      new Promise<boolean>((r) => {
+        timer = setTimeout(() => r(false), timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    return await result(curlExit, null);
   } catch (err) {
     clearTimeout(timer);
-    return result(null, err instanceof Error ? err.message : String(err));
+    return await result(null, err instanceof Error ? err.message : String(err));
   } finally {
     listener.kill('SIGKILL');
   }

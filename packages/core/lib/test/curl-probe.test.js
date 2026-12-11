@@ -170,6 +170,37 @@ test('probeCurl: a curl that verifies passes, and its control runs saw it presen
   else assert.deepEqual(strict.libraries, []);
 });
 
+test(
+  'the control run sees every certificate presented, with many probes at once',
+  { timeout: 180_000 },
+  async () => {
+    // Many listeners tracing at once, read by one busy process: a trace
+    // read through a pipe lost the writes that found it full. Both ways:
+    // the control run refused a curl that verifies (seen on CI runners),
+    // and a verify run could miss the certificate a leaky curl presented
+    // while its control run saw one — a pass. Every leaky curl is refused.
+    const strict = Array.from({ length: 24 }, () => standInCurl('strict'));
+    const leaky = Array.from({ length: 24 }, () => standInCurl('leaky'));
+    // Slowness is not what this checks: a generous timeout, so only a lost
+    // trace line can fail it.
+    const results = await Promise.all(
+      [...strict, ...leaky].map((curl) => probeCurl(curl, { timeoutMs: 60_000 })),
+    );
+    results.forEach((result, i) => {
+      const expected = i < strict.length ? null : 'certificate_presented';
+      assert.equal(result.problem, expected, `probe ${i}: ${JSON.stringify(result.outcomes)}`);
+      for (const outcome of result.outcomes) {
+        assert.equal(outcome.failure, null, `probe ${i}: ${JSON.stringify(outcome)}`);
+        assert.equal(
+          outcome.certificatePresented,
+          outcome.kind === 'control' || i >= strict.length,
+          `probe ${i}: ${JSON.stringify(outcome)}`,
+        );
+      }
+    });
+  },
+);
+
 test('probeCurl: a curl that exits otherwise or never connects is refused', async () => {
   assert.equal((await probeCurl(standInCurl('exit35'))).problem, 'unexpected_exit');
   // Linux reads the shared objects first: a curl that never connects fails there.
