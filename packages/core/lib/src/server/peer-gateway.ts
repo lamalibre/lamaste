@@ -12,8 +12,9 @@
  * carrying `peer: { code }` and the `x-lamalibre-peer-relay` header:
  *
  * 1. the request target as `peerRequestPathProblem` admits it — RFC 3986
- *    characters only, no empty, dot or encoded-dot segment, no backslash,
- *    no `%2F`/`%5C`/`%25`, no control character, escapes that decode — and
+ *    characters only and no `;` in the path, no empty or dot segment, no
+ *    escape of an unreserved character, no backslash, no
+ *    `%2F`/`%5C`/`%25`, no control character, escapes that decode — and
  *    not one of the relay's own (`/.lamaste/`) — else `400 bad_path` (with
  *    the problem as `reason`; the path itself is never logged or echoed);
  * 2. the hop count the SDK passed on, plus this one, at most

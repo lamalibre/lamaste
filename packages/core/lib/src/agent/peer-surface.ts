@@ -24,8 +24,8 @@
  *   which the same path matches as a parameter.
  * - **Fails closed.** {@link peerSurface} adds an `onRequest` hook for
  *   everything under `/peer`: a target the relay would have refused
- *   (`peerRequestPathProblem`: an empty, dot or encoded-dot segment, a
- *   backslash, `%2F`, a control character, …) is answered 400, and a
+ *   (`peerRequestPathProblem`: an empty or dot segment, an escaped
+ *   unreserved character, a backslash, `%2F`, `;`, a control character, …) is answered 400, and a
  *   request that reaches a route `peerRoute` does not wrap (or none) 404,
  *   before any handler runs.
  *   Register `peerSurface` before the `/peer` routes.

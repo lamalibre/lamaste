@@ -25,6 +25,7 @@ import {
   describePeerScopeAmbiguities,
   matchPeerEndpoint,
   parsePeerEndpointPath,
+  peerEndpointAdmitsRoute,
   peerPatternsOverlap,
   peerRequestPathProblem,
   peerScopeAmbiguities,
@@ -114,10 +115,25 @@ const ATTACKS = [
   ['/units/%2E./x', 'dot_segment'],
   ['/%2e%2e/%2e%2e/etc', 'dot_segment'],
   ['/files/..?download=1', 'dot_segment'],
-  // An encoded dot that is not a whole segment: refused too.
-  ['/units/a%2eb', 'encoded_dot'],
-  ['/units/%2e%2e%2e', 'encoded_dot'],
-  ['/units/...%2e', 'encoded_dot'],
+  // An escape of an unreserved character: a decoding router reads it as the
+  // literal it spells (`/units/%65xport` → the static `/units/export`).
+  ['/units/%65xport', 'encoded_unreserved'],
+  ['/units/expor%74', 'encoded_unreserved'],
+  ['/units/%45XPORT', 'encoded_unreserved'],
+  ['/%75nits/42', 'encoded_unreserved'],
+  ['/units/%41', 'encoded_unreserved'],
+  ['/units/%30', 'encoded_unreserved'],
+  ['/units/a%2Db', 'encoded_unreserved'],
+  ['/units/a%5fb', 'encoded_unreserved'],
+  ['/units/a%7Eb', 'encoded_unreserved'],
+  ['/units/a%2eb', 'encoded_unreserved'],
+  ['/units/%2e%2e%2e', 'encoded_unreserved'],
+  ['/units/...%2e', 'encoded_unreserved'],
+  // A semicolon in the path: a router that delimits on it would cut there.
+  ['/units/export;x', 'bad_char'],
+  ['/units/42;jsessionid=1', 'bad_char'],
+  ['/units;/42', 'bad_char'],
+  ['/units/;', 'bad_char'],
   // Backslashes, raw or encoded, either case.
   ['/units\\1', 'backslash'],
   ['/units/..\\admin', 'backslash'],
@@ -199,12 +215,14 @@ const LEGITIMATE = [
   ['/units/a%23b', ['units', 'a#b']],
   ['/units/a%20b', ['units', 'a b']],
   ['/units/a@b:c', ['units', 'a@b:c']],
-  ["/units/!$&'()*+,;=", ['units', "!$&'()*+,;="]],
+  ["/units/!$&'()*+,=", ['units', "!$&'()*+,="]],
+  ['/units/a%3Bb', ['units', 'a;b']],
+  ['/units/42?a=1;b=2', ['units', '42']],
+  ['/units/42?q=%00', ['units', '42']],
   ['/units/a.b', ['units', 'a.b']],
   ['/units/...', ['units', '...']],
   ['/units/.hidden', ['units', '.hidden']],
   ['/units/v1.2.3~rc_1-x', ['units', 'v1.2.3~rc_1-x']],
-  ['/units/%41', ['units', 'A']],
 ];
 
 test('peerRequestPathProblem: every attack path is refused, with its reason', () => {
@@ -267,6 +285,14 @@ const TOKENS = [
   '%2',
   '%40',
   '%3F',
+  '%3B',
+  '%65',
+  '%41',
+  '%74',
+  '%7E',
+  'export',
+  'expor',
+  'b',
   '%20',
   '\\',
   ' ',
@@ -326,47 +352,80 @@ test('fuzz: whatever passes reads the same to a WHATWG parser and carries nothin
   assert.ok(admitted > 500, `only ${admitted} admitted`);
 });
 
-test("fuzz: whatever passes is routed by the provider's router (find-my-way) to the same segments the relay matched", async () => {
+test("fuzz: whatever passes is routed by the provider's router (find-my-way) to the endpoint the relay matched", async () => {
+  // The provider's routes, literals beside parameters, and the same
+  // patterns declared as one scope: for every target that passes, the
+  // relay's match and the router's choice must be the same endpoint, and
+  // each parameter the router hands over must be its segment decoded.
+  const PATTERNS = [
+    '/units/export',
+    '/units/:a',
+    '/units/export/:b',
+    '/a/b',
+    '/a/:b',
+    '/export',
+    '/:a',
+    '/:a/:b',
+    '/:a/:b/:c',
+    '/:a/:b/:c/*',
+  ];
+  const declared = PeersBlockSchema.parse({
+    provides: {
+      'plugin-a:scope-x': {
+        description: 'x',
+        endpoints: PATTERNS.map((path) => ({ method: 'GET', path })),
+      },
+    },
+  }).provides['plugin-a:scope-x'];
   const app = Fastify();
   const seen = [];
   const route = async (request) => {
     seen.push({ route: request.routeOptions.url, params: { ...request.params } });
     return {};
   };
-  app.get('/peer/:a', route);
-  app.get('/peer/:a/:b', route);
-  app.get('/peer/:a/:b/:c', route);
-  app.get('/peer/:a/:b/:c/*', route);
+  for (const pattern of PATTERNS) app.get(`/peer${pattern}`, route);
   await app.ready();
   try {
     const seed = 0x0417_f00d;
     const rand = prng(seed);
-    const targets = [...LEGITIMATE.map(([t]) => t)];
-    while (targets.length < 600) {
+    const targets = [
+      ...LEGITIMATE.map(([t]) => t),
+      '/units/export',
+      '/units/export/x',
+      '/units/exports',
+      '/a/b',
+      '/a/c',
+      '/export',
+    ];
+    while (targets.length < 1500) {
       const target = fuzzTarget(rand);
       if (peerRequestPathProblem(target) === null) targets.push(target);
     }
     for (const target of targets) {
-      const q = target.indexOf('?');
-      const segments = (q === -1 ? target : target.slice(0, q)).slice(1).split('/');
+      const where = JSON.stringify(target);
+      const endpoint = matchPeerEndpoint(declared, 1, 'GET', target);
+      assert.notEqual(endpoint, null, where);
       seen.length = 0;
       const res = await app.inject({ method: 'GET', url: `/peer${target}` });
-      const where = JSON.stringify(target);
       assert.equal(res.statusCode, 200, where);
       assert.equal(seen.length, 1, where);
       const [{ route: routed, params }] = seen;
-      if (segments.length <= 3) {
-        // One router parameter per segment, each the segment decoded: the
-        // router split the path where the relay did.
-        assert.equal(routed.split('/').length - 2, segments.length, where);
-        assert.deepEqual(
-          ['a', 'b', 'c'].slice(0, segments.length).map((k) => params[k]),
-          segments.map((s) => decodeURIComponent(s)),
-          where,
-        );
-      } else {
-        assert.equal(routed, '/peer/:a/:b/:c/*', where);
-      }
+      // The same endpoint, literal for literal (peerRoute's own check).
+      assert.equal(routed, `/peer${endpoint.slice('GET '.length)}`, where);
+      assert.ok(peerEndpointAdmitsRoute(endpoint, 'GET', routed), where);
+      const q = target.indexOf('?');
+      const segments = (q === -1 ? target : target.slice(0, q)).slice(1).split('/');
+      routed
+        .slice('/peer/'.length)
+        .split('/')
+        .forEach((part, i) => {
+          if (part.startsWith(':')) {
+            assert.equal(params[part.slice(1)], decodeURIComponent(segments[i]), where);
+          } else if (part !== '*') {
+            // A literal: byte for byte, no escape could spell it.
+            assert.equal(segments[i], part, where);
+          }
+        });
     }
   } finally {
     await app.close();

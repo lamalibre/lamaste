@@ -21,8 +21,9 @@
  *
  * Matching errs towards refusing (request hooks err the other way). Before
  * anything is matched, the request target must pass
- * {@link peerRequestPathProblem} — RFC 3986 characters only, no empty, dot
- * or encoded-dot segment, no backslash, no `%2F`/`%5C`/`%25`, no control
+ * {@link peerRequestPathProblem} — RFC 3986 characters only and no `;` in
+ * the path, no empty or dot segment, no escape of an unreserved character
+ * (`%65`, `%2E`), no backslash, no `%2F`/`%5C`/`%25`, no control
  * character, escapes that decode — or the relay refuses it `400 bad_path`:
  * the path it matches is then byte for byte the path the provider's router
  * reads. Matching runs on that raw path, case-sensitive; a literal segment
@@ -374,8 +375,12 @@ export const PEER_PATH_PROBLEMS = [
   'empty_segment',
   /** A `.` or `..` segment, raw or with any of its dots percent-encoded. */
   'dot_segment',
-  /** A `%2E` outside a dot segment: refused too, so no decoding can make one. */
-  'encoded_dot',
+  /**
+   * An escape of an RFC 3986 unreserved character (`%41`, `%65`, `%2E`, `%7E`):
+   * a decoding router reads `/units/%65xport` as the literal `/units/export`
+   * while the relay matched a `:param` — and `%2E` outside a dot segment.
+   */
+  'encoded_unreserved',
   /** A backslash, raw or `%5C`. */
   'backslash',
   /** `%2F`: a slash a decoding router would split on. */
@@ -386,7 +391,11 @@ export const PEER_PATH_PROBLEMS = [
   'bad_escape',
   /** A control character (C0, DEL or C1), raw or percent-encoded. */
   'control',
-  /** A character outside RFC 3986 `pchar` / `/` in the path, or outside `pchar` / `/` / `?` in the query (a raw space, `#`, non-ASCII, …). */
+  /**
+   * A character outside RFC 3986 `pchar` / `/` in the path, `;` included (a
+   * router that delimits on it would cut the path there), or outside `pchar`
+   * / `/` / `?` in the query (a raw space, `#`, non-ASCII, …).
+   */
   'bad_char',
 ] as const;
 
@@ -400,6 +409,18 @@ export type PeerPathProblem = (typeof PEER_PATH_PROBLEMS)[number];
 const PCHAR_RAW_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@]$/;
 
 const HEX_PAIR_RE = /^[0-9A-Fa-f]{2}$/;
+
+/** RFC 3986 unreserved: never to be percent-encoded (§2.3), so an escape of one is refused. */
+const UNRESERVED_RE = /^[A-Za-z0-9\-._~]$/;
+
+/** Whether `segment` (escapes already well formed) escapes an unreserved character. */
+function hasEncodedUnreserved(segment: string): boolean {
+  for (const match of segment.matchAll(/%([0-9A-Fa-f]{2})/g)) {
+    const hex = match[1] ?? '';
+    if (UNRESERVED_RE.test(String.fromCharCode(parseInt(hex, 16)))) return true;
+  }
+  return false;
+}
 
 /** Whether a code point is a control character: C0, DEL or C1. */
 function isControl(code: number): boolean {
@@ -432,17 +453,24 @@ function rawCharProblem(part: string, extra: string): PeerPathProblem | null {
  * same way.
  *
  * The rule is a whitelist that fails closed: the path is `/` and segments
- * of RFC 3986 `pchar` (raw unreserved, sub-delims, `:` `@`, or `%HH`);
- * no segment is empty (`//`, a trailing `/` — refused, never normalised,
- * because a router that merges or keeps slashes would then read another
- * path than the one matched); no segment is `.` or `..`, raw or encoded;
- * no `%2E`, `%2F`, `%5C` or `%25` anywhere (in either case); no control
- * character, raw or encoded (C1 included); every segment percent-decodes
- * to UTF-8. Encoded non-ASCII (`%C3%A9`) and other encoded delimiters
- * (`%40`, `%3F`) pass: a router decodes them only into a parameter's value,
- * never into a path's structure. The query (after the first `?`) may hold
- * `pchar`, `/` and `?`, its escapes well formed; it is never matched, so it
- * is not decoded. A `#` is refused anywhere.
+ * of RFC 3986 `pchar` less `;` (raw unreserved, sub-delims but `;`, `:`
+ * `@`, or `%HH`); no segment is empty (`//`, a trailing `/` — refused,
+ * never normalised, because a router that merges or keeps slashes would
+ * then read another path than the one matched); no segment is `.` or `..`,
+ * raw or encoded; no escape of an unreserved character (`%41`, `%65`,
+ * `%2E`, … — a decoding router would read `/units/%65xport` as the literal
+ * `/units/export`, where the relay matched a parameter); no `%2F`, `%5C`
+ * or `%25` (in either case); no control character, raw or encoded (C1
+ * included); every segment percent-decodes to UTF-8. What remains decodes
+ * only to characters a literal segment can never hold, so a literal is
+ * matched byte for byte on both sides, and a parameter or `*` — whose
+ * value the router decodes — is the only place an escape can be. Encoded
+ * non-ASCII (`%C3%A9`) and encoded delimiters (`%40`, `%3F`, `%3B`) pass.
+ *
+ * The query (after the first `?`) is never matched, so it is not decoded:
+ * it may hold `pchar`, `/` and `?` (`;` and encoded controls included),
+ * with well-formed escapes and no raw control character. A `#` is refused
+ * anywhere.
  *
  * Pure and total: it never throws, and the answer names a fixed reason,
  * never the path — a caller logs the reason, not the request target.
@@ -455,6 +483,7 @@ export function peerRequestPathProblem(target: unknown): PeerPathProblem | null 
 
   const pathChars = rawCharProblem(pathPart, '/');
   if (pathChars) return pathChars;
+  if (pathPart.includes(';')) return 'bad_char';
   const segments = pathPart.slice(1).split('/');
   for (const segment of segments) {
     if (segment.length === 0) return 'empty_segment';
@@ -462,7 +491,7 @@ export function peerRequestPathProblem(target: unknown): PeerPathProblem | null 
     if (/^(?:\.|%2e){1,2}$/i.test(segment)) return 'dot_segment';
   }
   for (const segment of segments) {
-    if (/%2e/i.test(segment)) return 'encoded_dot';
+    if (hasEncodedUnreserved(segment)) return 'encoded_unreserved';
     if (/%2f/i.test(segment)) return 'encoded_slash';
     if (/%5c/i.test(segment)) return 'backslash';
     if (/%25/.test(segment)) return 'encoded_percent';

@@ -57,20 +57,20 @@ Up to 32 provided and 64 consumed scopes. Two endpoints of one scope that differ
 
 **The request path, before anything is matched** (since 4.17). The relay refuses a call `400 bad_path` — before the scope, the edge or any endpoint is looked at — when its target is not one the provider's router reads byte for byte as the relay does. `reason` names the problem; the path itself is never logged or echoed:
 
-| `reason`          | Refused                                                                                                                                    |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `not_origin_form` | Not `/…`                                                                                                                                   |
-| `empty_segment`   | `//` anywhere, a trailing `/`, or `/` alone — **refused, never normalised**: a router that merges or keeps slashes would read another path |
-| `dot_segment`     | A `.` or `..` segment, its dots raw or encoded (`%2e`, `.%2E`, `%2E%2e`)                                                                   |
-| `encoded_dot`     | `%2E` anywhere else (so no decoding can make a dot segment)                                                                                |
-| `backslash`       | `\` raw or `%5C`                                                                                                                           |
-| `encoded_slash`   | `%2F`                                                                                                                                      |
-| `encoded_percent` | `%25` (a router decoding twice reads `%252e` as `.`)                                                                                       |
-| `bad_escape`      | A `%` without two hex digits, or escapes that do not decode to UTF-8 (overlong forms included)                                             |
-| `control`         | A control character (C0, DEL, C1), raw or encoded (`%00`, `%0A`, `%7F`, `%C2%85`)                                                          |
-| `bad_char`        | In the path, a character outside RFC 3986 `pchar` and `/`; in the query, outside `pchar`, `/` and `?`; a `#` anywhere; raw non-ASCII       |
+| `reason`             | Refused                                                                                                                                                                                                        |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `not_origin_form`    | Not `/…`                                                                                                                                                                                                       |
+| `empty_segment`      | `//` anywhere, a trailing `/`, or `/` alone — **refused, never normalised**: a router that merges or keeps slashes would read another path                                                                     |
+| `dot_segment`        | A `.` or `..` segment, its dots raw or encoded (`%2e`, `.%2E`, `%2E%2e`)                                                                                                                                       |
+| `encoded_unreserved` | An escape of an RFC 3986 unreserved character: `%41`, `%65`, `%7E`, `%2E` outside a dot segment — Fastify's router reads `/units/%65xport` as its static `/units/export`, where the relay matched `/units/:id` |
+| `backslash`          | `\` raw or `%5C`                                                                                                                                                                                               |
+| `encoded_slash`      | `%2F`                                                                                                                                                                                                          |
+| `encoded_percent`    | `%25` (a router decoding twice reads `%252e` as `.`)                                                                                                                                                           |
+| `bad_escape`         | A `%` without two hex digits, or escapes that do not decode to UTF-8 (overlong forms included)                                                                                                                 |
+| `control`            | A control character (C0, DEL, C1), raw or encoded (`%00`, `%0A`, `%7F`, `%C2%85`)                                                                                                                              |
+| `bad_char`           | In the path, `;` (a router that delimits on it would cut the path there) or a character outside RFC 3986 `pchar` and `/`; in the query, outside `pchar`, `/` and `?`; a `#` anywhere; raw non-ASCII            |
 
-Hex digits are matched in either case. Other escapes pass, in a parameter or a `*` rest: encoded non-ASCII (`/people/J%C3%BCrgen`), `%40`, `%3F`, `%20`. The query is never matched, so only its characters and the form of its escapes are checked. The consumer's SDK refuses the same paths before it opens a stream (`PeerCallError` `bad_path` with the `reason`), and a provider's `peerSurface` answers them `400` before any route runs.
+Hex digits are matched in either case. Other escapes pass, in a parameter or a `*` rest: encoded non-ASCII (`/people/J%C3%BCrgen`), `%40`, `%3F`, `%3B`, `%20` — they decode only to characters a literal segment cannot hold, so a literal is matched byte for byte by the relay and the provider's router alike. The query is never matched, so it is not decoded: it may carry `pchar`, `/` and `?` (`;` and any well-formed escape included, encoded controls too), and is refused only for another character (a raw control character among them) or a malformed escape. The consumer's SDK refuses the same paths before it opens a stream (`PeerCallError` `bad_path` with the `reason`), and a provider's `peerSurface` answers them `400` before any route runs.
 
 **Matching errs towards refusing.** The path is matched as the request carries it, case-sensitively: a literal segment only byte for byte and without any `%`-escape, a `:name` or `*` segment may carry the escapes the rule above allows. When several endpoints of the scope match, the most specific one is the match — as the provider's router chooses.
 
