@@ -34,6 +34,7 @@ import {
   resetCurlTlsVerdicts,
   sharedObjectsOfMaps,
 } from '../dist/index.js';
+import { LISTENER, probeCurlWithListener } from '../dist/curl-probe.js';
 
 const CASES = JSON.parse(
   readFileSync(new URL('./fixtures/curl-probe-cases.json', import.meta.url), 'utf8'),
@@ -55,12 +56,72 @@ test('readProbeTrace: a ClientHello and a non-empty certificate_list, received o
     'Received TLS Record',
     '      certificate_list, length=0',
   ].join('\n');
-  assert.deepEqual(readProbeTrace(trace), { handshakeSeen: true, certificatePresented: false });
+  assert.deepEqual(readProbeTrace(trace), {
+    handshakeSeen: true,
+    certificatePresented: false,
+    complete: false,
+  });
   assert.deepEqual(
     readProbeTrace(`${trace}\nReceived TLS Record\n      certificate_list, length=741\n`),
-    { handshakeSeen: true, certificatePresented: true },
+    { handshakeSeen: true, certificatePresented: true, complete: false },
   );
-  assert.deepEqual(readProbeTrace(''), { handshakeSeen: false, certificatePresented: false });
+  assert.deepEqual(readProbeTrace(''), {
+    handshakeSeen: false,
+    certificatePresented: false,
+    complete: false,
+  });
+});
+
+test("readProbeTrace: complete only once the client's answer follows the listener's Certificate", () => {
+  const sent = [
+    'Received TLS Record',
+    '    ClientHello, Length=224',
+    'Sent TLS Record',
+    '    Certificate, Length=742',
+    '      certificate_list, length=739',
+    'Sent TLS Record',
+    '  Inner Content Type = Handshake (22)',
+    '    Finished, Length=48',
+  ];
+  const complete = (lines) => readProbeTrace(lines.join('\n')).complete;
+  // Cut off after the listener's flight: nothing is known of the client's.
+  assert.equal(complete(sent), false);
+  // A curl that refuses the listener answers with an alert.
+  assert.equal(
+    complete([
+      ...sent,
+      'Received TLS Record',
+      '  Inner Content Type = Alert (21)',
+      '    Level=fatal(2), description=unknown CA(48)',
+    ]),
+    true,
+  );
+  // A curl that went on sends its Finished, after any certificate of its.
+  assert.equal(
+    complete([
+      ...sent,
+      'Received TLS Record',
+      '    Certificate, Length=3',
+      '      certificate_list, length=0',
+      'Received TLS Record',
+      '    Finished, Length=48',
+    ]),
+    true,
+  );
+  // A client that closed without a word: the listener's line that the connection ended.
+  assert.equal(complete([...sent, 'LAMASTE-PROBE: CONNECTION ENDED']), true);
+  // Only the last connection counts: a new ClientHello starts again.
+  assert.equal(complete([...sent, 'LAMASTE-PROBE: CONNECTION ENDED', ...sent.slice(0, 2)]), false);
+  // The listener's own Finished, or an alert before its Certificate, is not the client's answer.
+  assert.equal(
+    complete([
+      'Received TLS Record',
+      '    ClientHello, Length=224',
+      'Received TLS Record',
+      '    Level=fatal(2), description=protocol version(70)',
+    ]),
+    false,
+  );
 });
 
 test('parseCurlVersion names the TLS backends, for the refusal message only', () => {
@@ -85,6 +146,9 @@ const dir = mkdtempSync(path.join(tmpdir(), 'curl-probe-'));
  * - `strict`: verifies the server first and presents its certificate only
  *   to a server it verified (a second connection), exits 60 otherwise;
  * - `exit35`: as strict, but exits 35 where strict exits 60;
+ * - `leaky13`: presents its certificate without verifying over TLS 1.3,
+ *   and behaves as strict over TLS 1.2 (a first TLS 1.3-only connection
+ *   fails there);
  * - `never`: exits 60 without connecting.
  */
 function standInCurl(mode, first = 'curl 8.18.0 (x) libcurl/8.18.0 OpenSSL/3.5.5') {
@@ -113,13 +177,20 @@ const connect = (options, done) => {
   socket.on('secureConnect', () => { socket.end(); setTimeout(() => done(true), 50); });
   socket.on('error', () => done(false));
 };
-if (mode === 'leaky') {
-  connect({ rejectUnauthorized: false, ...identity }, () => process.exit(60));
-} else {
+const strictly = () =>
   connect({ rejectUnauthorized: true }, (verified) => {
     if (!verified) process.exit(mode === 'exit35' ? 35 : 60);
     connect({ rejectUnauthorized: true, ...identity }, () => process.exit(0));
   });
+if (mode === 'leaky') {
+  connect({ rejectUnauthorized: false, ...identity }, () => process.exit(60));
+} else if (mode === 'leaky13') {
+  connect(
+    { rejectUnauthorized: false, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ...identity },
+    (connected) => (connected ? process.exit(60) : strictly()),
+  );
+} else {
+  strictly();
 }
 `,
   );
@@ -200,6 +271,65 @@ test(
     });
   },
 );
+
+/** The probe's listener for each run, changed for the runs `when` names. */
+function listenerFor(when, change) {
+  return (kind, protocol) => (when(kind, protocol) ? change(LISTENER) : LISTENER);
+}
+const isVerify13 = (kind, protocol) => kind === 'verify' && protocol === 'TLSv1.3';
+
+test('a listener that dies before the client answered: the run fails, never passes', async () => {
+  const leaky13 = standInCurl('leaky13');
+  // With listeners that live, the curl is seen presenting its certificate.
+  assert.equal((await probeCurl(leaky13)).problem, 'certificate_presented');
+  // The TLS 1.3 verify listener kills itself once it has derived its keys:
+  // after its flight, before it reads the client's Certificate. Its trace
+  // shows a handshake, no certificate, and curl exits 60. Judged by the
+  // trace alone that run would pass, and with it the curl.
+  const dies = listenerFor(isVerify13, (source) =>
+    source.replace(
+      "server.on('tlsClientError', ended);",
+      "server.on('tlsClientError', ended); server.on('keylog', () => process.kill(process.pid, 'SIGKILL'));",
+    ),
+  );
+  const result = await probeCurlWithListener(leaky13, { timeoutMs: 10_000, listenerFor: dies });
+  assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
+  const run = result.outcomes.find((o) => isVerify13(o.kind, o.protocol));
+  assert.equal(run.certificatePresented, false);
+  assert.match(run.failure, /the listener ended with SIGKILL before finishing/);
+});
+
+test('a listener that exits other than 0 is a failed run, even after a whole handshake', async () => {
+  const strict = standInCurl('strict');
+  const exits1 = listenerFor(isVerify13, (source) =>
+    source.replace('server.close(() => process.exit(0));', 'server.close(() => process.exit(1));'),
+  );
+  const result = await probeCurlWithListener(strict, { timeoutMs: 10_000, listenerFor: exits1 });
+  assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
+  assert.match(
+    result.outcomes.find((o) => isVerify13(o.kind, o.protocol)).failure,
+    /the listener ended with exit 1 before finishing/,
+  );
+});
+
+test("a trace that stops before the client's answer is a failed run", async () => {
+  // The listener's trace goes to /dev/null from its first connection's keys
+  // on: the run ends as it should, but its trace shows nothing after the
+  // listener's own flight.
+  const strict = standInCurl('strict');
+  const truncates = listenerFor(isVerify13, (source) =>
+    source.replace(
+      "server.on('tlsClientError', ended);",
+      "server.on('tlsClientError', ended); server.once('keylog', () => { const fs = require('node:fs'); fs.closeSync(2); fs.openSync('/dev/null', 'w'); });",
+    ),
+  );
+  const result = await probeCurlWithListener(strict, { timeoutMs: 10_000, listenerFor: truncates });
+  assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
+  assert.match(
+    result.outcomes.find((o) => isVerify13(o.kind, o.protocol)).failure,
+    /does not reach the client's answer/,
+  );
+});
 
 test('probeCurl: a curl that exits otherwise or never connects is refused', async () => {
   assert.equal((await probeCurl(standInCurl('exit35'))).problem, 'unexpected_exit');
