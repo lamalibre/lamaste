@@ -14,11 +14,7 @@ import { writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { execa } from 'execa';
 import { isNpmScope } from '@lamalibre/lamaste';
-import {
-  agentDataDir,
-  authenticatedPanelCurlTls,
-  sweepStaleCurlConfigs,
-} from '@lamalibre/lamaste/agent';
+import { agentDataDir, runWithPanelCurlTls, sweepStaleCurlConfigs } from '@lamalibre/lamaste/agent';
 
 // ---------------------------------------------------------------------------
 // Curl config file management
@@ -72,7 +68,7 @@ async function removeCurlConfig(configPath) {
 /**
  * Build common curl args for mTLS authentication via config file. The
  * panel is verified inside the TLS handshake, before the client certificate
- * goes out (core `authenticatedPanelCurlTls`: an IP panel by its own
+ * goes out (core `runWithPanelCurlTls`: an IP panel by its own
  * certificate as the only CA, a domain panel by the system's CAs; never
  * `-k`).
  *
@@ -117,17 +113,14 @@ function extractSafeUrl(args) {
  */
 async function curlWithConfig(baseDir, p12Path, p12Password, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  const tls = await authenticatedPanelCurlTls(safeUrl, pinSource, baseDir);
-  try {
+  return runWithPanelCurlTls(safeUrl, pinSource, baseDir, async (tlsArgs) => {
     const configPath = await createCurlConfig(baseDir, p12Path, p12Password);
     try {
-      return await execa('curl', [...certArgs(configPath, tls.args), ...preArgs, safeUrl]);
+      return await execa('curl', [...certArgs(configPath, tlsArgs), ...preArgs, safeUrl]);
     } finally {
       await removeCurlConfig(configPath);
     }
-  } finally {
-    await tls.cleanup();
-  }
+  });
 }
 
 /**
@@ -140,22 +133,19 @@ async function curlWithConfig(baseDir, p12Path, p12Password, extraArgs, pinSourc
  */
 async function curlWithKeychain(baseDir, keychainIdentity, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  const tls = await authenticatedPanelCurlTls(safeUrl, pinSource, baseDir);
-  try {
-    return await execa('curl', [
+  return runWithPanelCurlTls(safeUrl, pinSource, baseDir, (tlsArgs) =>
+    execa('curl', [
       '--cert',
       keychainIdentity,
       '-s',
       '-f',
       '--max-time',
       '30',
-      ...tls.args,
+      ...tlsArgs,
       ...preArgs,
       safeUrl,
-    ]);
-  } finally {
-    await tls.cleanup();
-  }
+    ]),
+  );
 }
 
 /**

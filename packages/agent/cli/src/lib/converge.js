@@ -21,7 +21,7 @@ import {
  * @returns {Promise<{ result: import('@lamalibre/lamaste/agent').ConvergeResult, response: object, delivered: string[] }>}
  */
 export async function convergeWithPanel(label, options = {}) {
-  // An agent set up before 4.17 stores the panel's certificate first, so
+  // An agent set up before 5.0 stores the panel's certificate first, so
   // every call below verifies the panel inside the TLS handshake.
   const config = await ensurePanelCertificate(label, await requireAgentConfig(label));
   const response = await fetchAgentConfig(config);

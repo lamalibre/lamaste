@@ -743,31 +743,57 @@ test("a refused settings change keeps each field's message, the revision and the
   );
 });
 
-test('the trace listener sees a certificate presented in a handshake the client then aborts', async () => {
-  // Node's TLS client checks the server after the handshake: over TLS 1.2 it
-  // presents its certificate to the impostor, then refuses it. The capture
-  // the tests above rely on must see that.
-  const nodeTls = await import('node:tls');
-  const listener = await traceListener(tls.impostor, { maxVersion: 'TLSv1.2' });
-  try {
+for (const [version, flag] of [
+  ['TLSv1.2', '-tls1_2'],
+  ['TLSv1.3', '-tls1_3'],
+]) {
+  test(`the trace listener sees a certificate presented over ${version}, and none when none is`, async () => {
+    // openssl s_client presents its certificate whatever it thinks of the
+    // server (it reports a failed verification and goes on). The capture the
+    // tests above rely on must see that — over TLS 1.3 too, where the
+    // client's Certificate message is encrypted — and must not see one that
+    // was never sent.
     const client = await makeClientPem();
-    await new Promise((resolve) => {
-      const socket = nodeTls.connect({
-        host: '127.0.0.1',
-        port: listener.port,
-        ca: [tls.panel.cert],
-        cert: client.cert,
-        key: client.key,
-        checkServerIdentity: () => undefined,
-      });
-      socket.once('secureConnect', resolve);
-      socket.once('error', resolve);
-    });
-    assert.equal(await listener.clientCertificatePresented(), true);
-  } finally {
-    listener.close();
-  }
-});
+    const dir = await mkdtemp(path.join(tmpdir(), 'trace-self-check-'));
+    try {
+      await writeFile(path.join(dir, 'client.pem'), client.cert, { mode: 0o600 });
+      await writeFile(path.join(dir, 'client.key'), client.key, { mode: 0o600 });
+      for (const presenting of [true, false]) {
+        const listener = await traceListener(tls.impostor, {
+          minVersion: version,
+          maxVersion: version,
+        });
+        try {
+          const out = await execa(
+            'openssl',
+            [
+              's_client',
+              flag,
+              '-connect',
+              `127.0.0.1:${listener.port}`,
+              '-CAfile',
+              tls.panel.certPath,
+              ...(presenting
+                ? ['-cert', path.join(dir, 'client.pem'), '-key', path.join(dir, 'client.key')]
+                : []),
+            ],
+            { input: '', reject: false, timeout: 10_000 },
+          );
+          assert.match(out.stdout + out.stderr, new RegExp(`Protocol\\s*:\\s*${version}`));
+          assert.equal(
+            await listener.clientCertificatePresented(),
+            presenting,
+            `${version}, ${presenting ? 'presenting' : 'presenting none'}`,
+          );
+        } finally {
+          listener.close();
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 /** The admin client certificate and key as PEM (the fixtures keep them in the P12). */
 async function makeClientPem() {

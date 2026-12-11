@@ -99,3 +99,31 @@ jobs:
         run: |
           npm test -w packages/sdks/tickets
           npm test -w packages/sdks/identity
+
+  desktop-curl-tls:
+    # The desktop's twin of the curl rule must agree with core's on the
+    # shared cases (core/lib/test/fixtures/curl-tls-cases.json).
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: packages/clients/desktop/src-tauri
+
+      - name: Frontend directory for tauri::generate_context!
+        # The tests use no page; the macro only needs tauri.conf.json's
+        # frontendDist to exist at compile time.
+        run: |
+          mkdir -p packages/clients/desktop/dist
+          echo '<!doctype html><title>test</title>' > packages/clients/desktop/dist/index.html
+
+      - name: The curl rule and the panel TLS arguments
+        run: cargo test --locked -- curl_tls panel_tls
+        working-directory: packages/clients/desktop/src-tauri

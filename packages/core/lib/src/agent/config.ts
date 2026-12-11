@@ -65,7 +65,7 @@ export interface AgentConfig {
    * pin: curl's only CA (`--cacert`) for a panel at its IP address, so the
    * panel is verified inside the TLS handshake, before the agent's client
    * certificate goes out (`-k` and `--pinnedpubkey` are checked only after
-   * it). Agents set up before 4.17 have the pin only; `sync` fetches the
+   * it). Agents set up before 5.0 have the pin only; `sync` fetches the
    * certificate through the pin on a connection that presents no client
    * certificate and stores it. An IP panel with no pin is not called with
    * the client certificate at all (`lamaste-agent panel reset-pin`). The chisel tunnel itself is not pinned here: it verifies

@@ -233,7 +233,9 @@ export function fetchPanelCertificate(
         if (!peer?.raw) throw new Error(`The panel at ${panelUrl} presented no certificate`);
         if (panelKeyPinOf(peer.raw) !== expected) {
           throw new Error(
-            `The panel at ${panelUrl} presented a different TLS key than the one pinned, so nothing was sent to it`,
+            `The panel at ${panelUrl} presented a different TLS key than the one pinned, so nothing was sent to it. ` +
+              'If its key was replaced on purpose, re-pin it after checking the key it presents ' +
+              '(an agent: `lamaste-agent panel reset-pin`)',
           );
         }
         finish(null, new X509Certificate(peer.raw).toString());

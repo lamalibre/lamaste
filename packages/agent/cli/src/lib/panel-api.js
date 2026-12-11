@@ -7,6 +7,7 @@ import {
   LAMASTE_DIR,
   authenticatedPanelCurlTls,
   ensurePanelCertificate,
+  runWithPanelCurlTls,
   sweepStaleCurlConfigs,
 } from '@lamalibre/lamaste/agent';
 import { formatCurlPinnedPubkey } from './panel-cert.js';
@@ -172,17 +173,14 @@ function extractSafeUrl(args) {
  */
 async function curlWithConfig(p12Path, p12Password, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  const tls = await authenticatedTlsArgs(safeUrl, pinSource);
-  try {
+  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, async (tlsArgs) => {
     const configPath = await createCurlConfig(p12Path, p12Password);
     try {
-      return await execa('curl', [...certArgs(configPath, tls.args), ...preArgs, safeUrl]);
+      return await execa('curl', [...certArgs(configPath, tlsArgs), ...preArgs, safeUrl]);
     } finally {
       await removeCurlConfig(configPath);
     }
-  } finally {
-    await tls.cleanup();
-  }
+  });
 }
 
 /**
@@ -196,22 +194,19 @@ async function curlWithConfig(p12Path, p12Password, extraArgs, pinSource) {
  */
 async function curlWithKeychain(keychainIdentity, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  const tls = await authenticatedTlsArgs(safeUrl, pinSource);
-  try {
-    return await execa('curl', [
+  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, (tlsArgs) =>
+    execa('curl', [
       '--cert',
       keychainIdentity,
       '-s', // silent
       '-f', // fail on HTTP errors
       '--max-time',
       '30',
-      ...tls.args,
+      ...tlsArgs,
       ...preArgs,
       safeUrl,
-    ]);
-  } finally {
-    await tls.cleanup();
-  }
+    ]),
+  );
 }
 
 /**
