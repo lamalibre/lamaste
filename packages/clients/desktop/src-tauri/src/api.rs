@@ -154,13 +154,17 @@ fn reads_stdin(arg: &str) -> bool {
 
 /// Long options that give curl a client identity, or a config that could.
 const CERTIFICATE_LONG_OPTIONS: [&str; 5] = ["cert", "key", "config", "proxy-cert", "proxy-key"];
+/// curl's long options whose name is a shortening of one of those: an option
+/// of their own, matched exactly before any shortening is read.
+const OTHER_LONG_OPTIONS: [&str; 1] = ["proxy"];
 /// Short options that take a value: the rest of a cluster after one is that value.
 const SHORT_OPTIONS_WITH_VALUE: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
 
 /// The option in `args` that would make curl present a client certificate,
 /// or read a config that could name one — `--cert`, `--key`, `--config`,
 /// `--proxy-cert`, `--proxy-key` (also as `--name=value`, and any shortening
-/// of the name, as curl has accepted an unambiguous abbreviation), `-E`,
+/// of the name, as curl has accepted an unambiguous abbreviation — but not
+/// `--proxy`, an option of its own, matched exactly first), `-E`,
 /// `-K` (also in a cluster of short options before any that takes a value)
 /// — or None. It names the option only, never its value
 /// (`--cert=<file>:<password>`). Each argument is read alone, so a value
@@ -175,6 +179,9 @@ fn certificate_option(args: &[String]) -> Option<String> {
         if let Some(long) = arg.strip_prefix("--") {
             let name = long.split('=').next().unwrap_or("");
             if name.is_empty() {
+                continue;
+            }
+            if OTHER_LONG_OPTIONS.contains(&name) {
                 continue;
             }
             if let Some(full) = CERTIFICATE_LONG_OPTIONS

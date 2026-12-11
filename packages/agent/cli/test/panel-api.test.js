@@ -8,7 +8,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -64,6 +64,7 @@ async function standInPanel(answer) {
 
 test('the POST arguments read the body on stdin and carry no body', () => {
   const args = api.unauthenticatedPostArgs('https://panel.test/api/enroll', PIN);
+  assert.equal(args[0], '-q', 'no .curlrc applies');
   const data = args.indexOf('--data-binary');
   assert.equal(args[data + 1], '@-');
   assert.ok(!args.includes('-d'));
@@ -111,6 +112,28 @@ test("a refused enrollment rejects with the panel's error", async () => {
     });
     assert.equal(panel.seen[0].body, JSON.stringify({ token: TOKEN }));
   } finally {
+    panel.server.close();
+  }
+});
+
+test('no .curlrc applies to the enrollment POST', async () => {
+  const panel = await standInPanel({ status: 200, body: '{"ok":true}' });
+  const curlHome = process.env.CURL_HOME;
+  try {
+    // A .curlrc where curl looks for one (CURL_HOME, then HOME).
+    await writeFile(path.join(home, '.curlrc'), 'header = "X-Curlrc: applied"\n');
+    process.env.CURL_HOME = home;
+    // Control: a curl run without -q reads it in this environment.
+    await execa('curl', ['-s', '-o', '/dev/null', panel.url]);
+    assert.equal(panel.seen[0].headers['x-curlrc'], 'applied');
+
+    await api.curlPostUnauthenticated(panel.url, { token: TOKEN }, PIN);
+    assert.equal(panel.seen[1].method, 'POST');
+    assert.equal(panel.seen[1].headers['x-curlrc'], undefined);
+  } finally {
+    if (curlHome === undefined) delete process.env.CURL_HOME;
+    else process.env.CURL_HOME = curlHome;
+    await rm(path.join(home, '.curlrc'), { force: true });
     panel.server.close();
   }
 });

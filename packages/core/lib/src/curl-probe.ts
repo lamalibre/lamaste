@@ -251,6 +251,11 @@ export function curlCommand(curl: string, args: readonly string[]): CurlCommand 
 
 /** Long options that give curl a client identity, or a config that could. */
 const CERTIFICATE_LONG_OPTIONS = ['cert', 'key', 'config', 'proxy-cert', 'proxy-key'] as const;
+/**
+ * curl's long options whose name is a shortening of one of those: an option
+ * of their own, matched exactly before any shortening is read.
+ */
+const OTHER_LONG_OPTIONS: ReadonlySet<string> = new Set(['proxy']);
 /** Short options that do: `-E` (`--cert`) and `-K` (`--config`). */
 const CERTIFICATE_SHORT_OPTIONS = new Set(['E', 'K']);
 /** Short options that take a value: the rest of a cluster after one is that value. */
@@ -260,7 +265,8 @@ const SHORT_OPTIONS_WITH_VALUE = new Set('AbcCdDeEFHKmoPQrtTuUwxXyYz');
  * The option in `args` that would make curl present a client certificate,
  * or read a config that could name one — `--cert`, `--key`, `--config`,
  * `--proxy-cert`, `--proxy-key` (also as `--name=value`, and any shortening
- * of the name, as curl has accepted an unambiguous abbreviation), `-E`,
+ * of the name, as curl has accepted an unambiguous abbreviation — but not
+ * `--proxy`, an option of its own, matched exactly first), `-E`,
  * `-K` (also in a cluster of short options before any that takes a value,
  * `-sE`, `-sKfile`) — or null. It names the option only, never its value
  * (`--cert=<file>:<password>`).
@@ -279,6 +285,7 @@ export function curlCertificateOption(args: readonly string[]): string | null {
     if (arg.startsWith('--')) {
       const name = arg.slice(2).split('=', 1)[0] ?? '';
       if (name === '') continue;
+      if (OTHER_LONG_OPTIONS.has(name)) continue;
       const option = CERTIFICATE_LONG_OPTIONS.find((full) => full.startsWith(name));
       if (option !== undefined) return `--${option}`;
       continue;

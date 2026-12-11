@@ -917,12 +917,16 @@ export async function updateSessionStatus(config, sessionId, status) {
  * Do NOT use -f — it swallows the response body on 4xx/5xx errors, and the
  * caller needs the server's JSON error message.
  *
+ * `-q` first: no `.curlrc` applies (a `cert`, `insecure` or `proxy` line
+ * there would reach this call too).
+ *
  * @param {string} url - Full URL
  * @param {{ panelServerPubkeySha256?: string, panelUrl?: string } | null} [pinSource]
  * @returns {string[]}
  */
 export function unauthenticatedPostArgs(url, pinSource) {
   return [
+    '-q',
     '-s',
     '--max-time',
     '30',

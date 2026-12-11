@@ -40,7 +40,7 @@ const SITES = {
   // The default binary handed to `assertCurlVerifiesInHandshake`.
   'packages/core/lib/src/agent/panel-curl-tls.ts authenticatedPanelCurlTls': 1,
   // The enrollment POST: the token is the credential, no certificate exists
-  // yet (its arguments pass `assertNoCurlCertificateOption`).
+  // yet (`-q` first, its arguments pass `assertNoCurlCertificateOption`).
   'packages/agent/cli/src/lib/panel-api.js curlPostUnauthenticated': 1,
   // The local agentd (Bearer token) and plugin host; refuses arguments that
   // carry an identity (`refuse_certificate_options`).
