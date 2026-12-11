@@ -68,6 +68,7 @@ import {
   onPeersChanged,
   pruneEventFloors,
   recordEventFloor,
+  reportAmbiguousPeerProviders,
 } from './peers.js';
 import { delegationSigningKey, delegationVerifyKeys } from './peer-delegation.js';
 import { installedVersionApproved } from './plugin-hooks.js';
@@ -533,6 +534,9 @@ export function startPeerServices(logger) {
   channelServer = createPeerChannelServer({ handle: gateway, logger });
   manager = createPeerChannelManager({ resolve: channelTarget, server: channelServer, logger });
   unsubscribe = onPeersChanged(() => void syncPeerChannels(logger));
+  // A provider installed before 4.17 whose scopes share an endpoint: named
+  // now; its scopes are withheld (lib/peers.js, `provider_ambiguous`).
+  void reportAmbiguousPeerProviders(logger);
   const run = () =>
     peerTick(logger).catch((err) => logger?.warn({ err: err?.message }, 'Peer tick failed'));
   void run();

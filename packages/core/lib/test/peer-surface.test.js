@@ -431,3 +431,47 @@ test('a verifier that cannot verify yet: 503 before the body, the connection clo
   assert.equal(counts.parsed, 0);
   await app.close();
 });
+
+test('a target the relay would refuse is answered 400 before any route runs, the caller never verified', async () => {
+  const { app, counts, seen } = await provider(routes);
+  for (const url of [
+    '/peer/units/%2e%2e',
+    '/peer/units/.%2E',
+    '/peer/units/a%2Fb',
+    '/peer/units/a%5cb',
+    '/peer/units/%00',
+    '/peer/units/%C0%AE',
+    '/peer/units/1/',
+    '/peer//units/1',
+    '/peer/units/%25',
+  ]) {
+    // Signed for the very target where the signer allows it (it refuses
+    // most of these itself): the path rule runs before any assertion is read.
+    let assertion = 'unsigned';
+    try {
+      assertion = peerAssertion({ method: 'POST', path: url, endpoint: 'POST /units/:unitId' });
+    } catch {
+      // The signer refused the path too.
+    }
+    const res = await post(app, url, assertion);
+    assert.equal(res.statusCode, 400, url);
+    // Fastify answers a URL it cannot decode (`%C0%AE`) itself, before any
+    // hook; every other one is peerSurface's refusal before the body.
+    if (url !== '/peer/units/%C0%AE') {
+      assert.equal(res.json().error, 'Not a path on the peer surface', url);
+      assert.equal(res.headers.connection, 'close', url);
+    }
+  }
+  assert.equal(counts.verify, 0);
+  assert.equal(seen.parsed, 0);
+  // A legitimate target with encoded non-ASCII still reaches its route.
+  const url = '/peer/units/J%C3%BCrgen';
+  const ok = await post(
+    app,
+    url,
+    peerAssertion({ method: 'POST', path: url, endpoint: 'POST /units/:unitId' }),
+  );
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.json().unit, 'Jürgen');
+  await app.close();
+});

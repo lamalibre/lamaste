@@ -16,6 +16,8 @@ const PENDING_REASONS = {
   consumer_not_approved: 'the consumer’s installed version is not approved',
   provider_not_approved: 'the provider’s installed version is not approved',
   major_mismatch: 'the consumer speaks a major the provider does not serve',
+  provider_ambiguous:
+    'the provider’s installed version declares an endpoint under more than one of its scopes; update it',
 };
 
 export function pendingReasonText(reason) {

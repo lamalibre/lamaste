@@ -43,8 +43,10 @@
 
 import {
   PromiseChainMutex,
+  describePeerScopeAmbiguities,
   isPeerRoute,
   isPeerScope,
+  peerScopeAmbiguities,
   peerScopeProvider,
   peerSubscriptionEpoch,
   peersBreaks,
@@ -157,8 +159,57 @@ function sharedEvents(a, b) {
   return [...new Set((a ?? []).filter((t) => set.has(t)))].sort();
 }
 
+/**
+ * The pairs of endpoints under two scopes of `plugin`'s installed `peers`
+ * block that one request could match (core `peerScopeAmbiguities`). An
+ * install or update with any is refused (`validateManifest`); a provider
+ * installed before that rule keeps its row, but none of its scopes is
+ * served while it has any (`provider_ambiguous`).
+ *
+ * @param {{ peers?: { provides?: object } }} plugin
+ */
+function ambiguitiesOf(plugin) {
+  return peerScopeAmbiguities(plugin.peers?.provides ?? {});
+}
+
+/**
+ * Log, once at start-up, every installed provider whose scopes share an
+ * endpoint: its scopes are withheld (edges into it pending,
+ * `provider_ambiguous`) until an update gives each endpoint one scope.
+ * Never throws.
+ *
+ * @param {object} logger
+ * @returns {Promise<string[]>} the plugins named
+ */
+export async function reportAmbiguousPeerProviders(logger) {
+  try {
+    const { plugins } = await readPlugins();
+    const named = [];
+    for (const plugin of plugins) {
+      if (!plugin.route || !plugin.peers) continue;
+      const ambiguities = ambiguitiesOf(plugin);
+      if (ambiguities.length === 0) continue;
+      named.push(plugin.name);
+      logger?.error(
+        {
+          plugin: plugin.name,
+          endpoints: ambiguities.map((a) => [
+            `${a.first.scope} ${a.first.endpoint}`,
+            `${a.second.scope} ${a.second.endpoint}`,
+          ]),
+        },
+        `${describePeerScopeAmbiguities(plugin.name, ambiguities)}. None of its scopes is served until an update fixes it`,
+      );
+    }
+    return named;
+  } catch (err) {
+    logger?.warn?.({ err: err?.message }, 'Could not check the installed peers declarations');
+    return [];
+  }
+}
+
 /** Why an applied edge is not effective now, or null when it is. */
-function pendingReason(edge, byRoute, approvedPeers) {
+function pendingReason(edge, byRoute, approvedPeers, ambiguous) {
   const consumer = byRoute.get(edge.consumer);
   if (!consumer) return 'consumer_not_installed';
   const provider = byRoute.get(edge.provider);
@@ -173,6 +224,8 @@ function pendingReason(edge, byRoute, approvedPeers) {
   if (provider.status !== 'enabled') return 'provider_disabled';
   if (!approvedPeers.get(edge.consumer)) return 'consumer_not_approved';
   if (!approvedPeers.get(edge.provider)) return 'provider_not_approved';
+  // One request could reach two of its scopes: none is served (fail closed).
+  if (ambiguous.has(edge.provider)) return 'provider_ambiguous';
   if (!provided.majors.includes(consumed.major)) return 'major_mismatch';
   return null;
 }
@@ -190,8 +243,10 @@ async function computeSnapshot() {
   const { plugins } = await readPlugins();
   const byRoute = new Map(plugins.filter((p) => p.route).map((p) => [p.route, p]));
   const approvedPeers = new Map();
+  const ambiguous = new Set();
   for (const plugin of plugins) {
     if (!plugin.route || !plugin.peers) continue;
+    if (ambiguitiesOf(plugin).length > 0) ambiguous.add(plugin.route);
     // A version whose approval cannot be judged is not approved.
     const approved = await installedVersionApproved(plugin).catch(() => false);
     approvedPeers.set(plugin.route, approved);
@@ -199,8 +254,8 @@ async function computeSnapshot() {
 
   const byConsumer = new Map();
   // Edges consumers rely on: effective ones, and those only waiting for
-  // their provider to be enabled again — what removing or narrowing the
-  // provider cuts, disabled or not.
+  // their provider to be enabled again (or to give each endpoint one scope)
+  // — what removing or narrowing the provider cuts, disabled or not.
   const reliance = [];
   const shelves = shelfRows.map((row) => ({
     shelfId: row.shelf_id,
@@ -211,7 +266,7 @@ async function computeSnapshot() {
   const shelfById = new Map(shelves.map((s) => [s.shelfId, s]));
   for (const row of edgeRows) {
     const edge = { scope: row.scope, provider: row.provider, consumer: row.consumer };
-    const reason = pendingReason(edge, byRoute, approvedPeers);
+    const reason = pendingReason(edge, byRoute, approvedPeers, ambiguous);
     const grantedSeq = grants.get(`${row.consumer} ${row.scope}`) ?? 0;
     shelfById.get(row.shelf_id)?.edges.push({
       ...edge,
@@ -219,7 +274,11 @@ async function computeSnapshot() {
       ...(reason !== null ? { reason } : {}),
       grantedSeq,
     });
-    if (reason !== null && reason !== 'provider_disabled') continue;
+    // A withheld provider's consumers still rely on it: its fixing update
+    // is checked for what it breaks, as a disabled one's would be.
+    if (reason !== null && reason !== 'provider_disabled' && reason !== 'provider_ambiguous') {
+      continue;
+    }
     {
       const consumed = byRoute.get(row.consumer).peers.consumes[row.scope];
       const provided = byRoute.get(row.provider).peers.provides[row.scope];

@@ -71,6 +71,7 @@ import {
   PEER_TIMEOUT_HEADER,
   isPeerEventType,
   isPeerScope,
+  peerRequestPathProblem,
   peerScopeProvider,
 } from '../peers.js';
 import type { PeerGapReason } from '../peers.js';
@@ -91,7 +92,7 @@ export class PeerCallError extends Error {
   readonly status: number | null;
   /** Seconds the relay asked to wait (`peer_unavailable`). */
   readonly retryAfter: number | null;
-  /** The provider's unavailability reason (`down_tunnel`, …), when the relay gave one. */
+  /** The relay's reason, when it gave one: the provider's unavailability (`down_tunnel`, …) or, with `bad_path`, the path's problem (`dot_segment`, …). */
   readonly reason: string | null;
   /** The answer's parsed body, when `json()` refused a provider's status. */
   readonly body: unknown;
@@ -559,6 +560,16 @@ export function createPeers(opts: PeersOptions): Peers {
   ): Promise<PeerResponse> {
     if (!isOriginFormPath(path) || path.includes('?')) {
       throw new PeerCallError('bad_request', 'A path starts with one "/" and carries no query');
+    }
+    // The relay refuses these `400 bad_path`; refused here, with the same
+    // code and reason, before a stream is opened. Never the path itself.
+    const pathProblem = scope === null ? null : peerRequestPathProblem(path);
+    if (pathProblem !== null) {
+      throw new PeerCallError(
+        'bad_path',
+        `Not a path a provider can be called at (${pathProblem}): percent-encode each segment (encodeURIComponent), and leave no empty, "." or ".." segment`,
+        { reason: pathProblem },
+      );
     }
     const upper = method.toUpperCase();
     let target = path;

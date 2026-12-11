@@ -23,8 +23,11 @@
  *   allowlisted `/units/:unitId` never runs the provider's `/units/export`,
  *   which the same path matches as a parameter.
  * - **Fails closed.** {@link peerSurface} adds an `onRequest` hook for
- *   everything under `/peer`: a request that reaches a route `peerRoute`
- *   does not wrap (or none) is answered 404 before any handler runs.
+ *   everything under `/peer`: a target the relay would have refused
+ *   (`peerRequestPathProblem`: an empty, dot or encoded-dot segment, a
+ *   backslash, `%2F`, a control character, …) is answered 400, and a
+ *   request that reaches a route `peerRoute` does not wrap (or none) 404,
+ *   before any handler runs.
  *   Register `peerSurface` before the `/peer` routes.
  * - **Every answer is signed** (`X-Lamalibre-Responder`, the `-` form — the
  *   relay streams it): `peerRoute` gives its route an `onSend` hook, so a
@@ -45,8 +48,9 @@ import {
   AGENT_HALF_PEERS_PATH,
   PEER_PROTOCOL_VERSION,
   peerEndpointAdmitsRoute,
+  peerRequestPathProblem,
 } from '../peers.js';
-import { isUnderAgentHalfPeer } from '../user-surface.js';
+import { AGENT_HALF_PEER_PREFIX, isUnderAgentHalfPeer } from '../user-surface.js';
 import { adminAnswer } from './admin-handlers.js';
 import type { AgentHookRequest, AgentHookResponse } from './admin-handlers.js';
 import type { CallerAssertionVerifier } from './app-plugins.js';
@@ -76,8 +80,9 @@ export interface PeerRouteSettings {
   /**
    * The scope (or scopes) this route's endpoint belongs to: a call made
    * under another scope is refused (403) before the body is read — so a
-   * handler serves only the scope it was written for, even when two scopes
-   * declare the same endpoint.
+   * handler serves only the scope it was written for. (Since 4.17 the
+   * relay refuses a manifest that declares one endpoint under two scopes,
+   * so one scope is enough; a list stays accepted.)
    */
   readonly scope?: string | readonly string[] | undefined;
 }
@@ -170,6 +175,16 @@ async function refuseBeforeBody(
   if (hasRequestBody(request)) void reply.header('connection', 'close');
   await reply.code(status).send(body);
   return reply;
+}
+
+/**
+ * Why a request target under the peer surface is not one the relay could
+ * have forwarded: not literally `/peer/…`, or a provider-relative path
+ * {@link peerRequestPathProblem} refuses. Null when it is one.
+ */
+function peerSurfacePathProblem(url: string): string | null {
+  if (!url.startsWith(`${AGENT_HALF_PEER_PREFIX}/`)) return 'not_origin_form';
+  return peerRequestPathProblem(url.slice(AGENT_HALF_PEER_PREFIX.length));
 }
 
 /** What Fastify's `printRoutes()` answers for an instance with no route. */
@@ -304,6 +319,13 @@ export function peerSurface(opts: PeerSurfaceOptions): (fastify: FastifyInstance
 
     fastify.addHook('onRequest', async (request, reply) => {
       if (!isUnderAgentHalfPeer(request.url)) return;
+      // The relay refuses such a target before matching; refused here too,
+      // before any route's hook, so no path the relay would not have matched
+      // reaches a handler — whoever sent it to the loopback port.
+      if (peerSurfacePathProblem(request.url) !== null) {
+        await refuseBeforeBody(request, reply, 400, { error: 'Not a path on the peer surface' });
+        return;
+      }
       if (!routeTokenOf(request.routeOptions.config)) {
         await refuseBeforeBody(request, reply, 404, { error: 'Not found' });
       }

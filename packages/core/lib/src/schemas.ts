@@ -48,7 +48,12 @@ import {
   parseRoutePattern,
 } from './hooks/index.js';
 import { IdentityBlockSchema } from './identity.js';
-import { PeersBlockSchema, peersRouteIssues } from './peers.js';
+import {
+  PeersBlockSchema,
+  describePeerScopeAmbiguities,
+  peerScopeAmbiguities,
+  peersRouteIssues,
+} from './peers.js';
 import { SettingsBlockSchema } from './plugin-settings.js';
 import { UserSurfaceBlockSchema } from './web-surface.js';
 import { ScopedPackageNameSchema } from './trusted-scopes.js';
@@ -1054,13 +1059,32 @@ export class ManifestValidationError extends Error {
 }
 
 /**
- * Validate a raw plugin manifest against the schema.
+ * Validate a raw plugin manifest against the schema — and, for a `peers`
+ * block, that every endpoint it provides belongs to exactly one scope
+ * (`peerScopeAmbiguities`): what an install or an update must pass.
  *
  * @param raw - The raw manifest object
  * @returns The validated and parsed manifest
  * @throws {ManifestValidationError} If validation fails
  */
 export function validateManifest(raw: unknown): ParsedManifest {
+  const manifest = parseManifest(raw);
+  if (manifest.peers) {
+    const ambiguities = peerScopeAmbiguities(manifest.peers.provides);
+    if (ambiguities.length > 0) {
+      throw new ManifestValidationError([
+        {
+          path: 'peers.provides',
+          message: describePeerScopeAmbiguities(manifest.name, ambiguities),
+        },
+      ]);
+    }
+  }
+  return manifest;
+}
+
+/** {@link ManifestSchema} alone, its issues as a {@link ManifestValidationError}. */
+function parseManifest(raw: unknown): ParsedManifest {
   const result = ManifestSchema.safeParse(raw);
   if (!result.success) {
     throw new ManifestValidationError(
@@ -1075,9 +1099,11 @@ export function validateManifest(raw: unknown): ParsedManifest {
  * relay serves for it, and what an update's revert puts back: as
  * {@link validateManifest}, except that what a plugin installed before a rule
  * was tightened declared under the old rule is set aside rather than refused
- * (the refresh grant and scopes of its OIDC clients). A new install or update
- * is checked by {@link validateManifest} and refused.
+ * (the refresh grant and scopes of its OIDC clients), and provided peer
+ * scopes that overlap are let through — the relay withholds those scopes
+ * at run time (`provider_ambiguous`) instead. A new install or update is
+ * checked by {@link validateManifest} and refused.
  */
 export function validateInstalledManifest(raw: unknown): ParsedManifest {
-  return validateManifest(withoutRefreshTokens(raw));
+  return parseManifest(withoutRefreshTokens(raw));
 }
