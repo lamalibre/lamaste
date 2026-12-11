@@ -508,19 +508,11 @@ export type {
   PeerSqlStatement,
   PeerSqlValue,
 } from './peer-outbox.js';
-export {
-  peerSurface,
-  peerRoute,
-  peerCallerOf,
-  createPeerAdminHandler,
-  peerRouterMismatch,
-} from './peer-surface.js';
-export type {
-  PeerSurfaceOptions,
-  PeerRouteHandler,
-  PeerRouteOptions,
-  PeerRouteSettings,
-} from './peer-surface.js';
+// Lamaste's /admin/peers* without Fastify. The Fastify peer surface
+// (peerSurface, peerRoute, peerCallerOf, peerRouterMismatch) is
+// @lamalibre/lamaste/peer-surface: it needs Fastify at run time.
+export { createPeerAdminHandler } from './peer-admin.js';
+export type { PeerSurfaceOptions } from './peer-admin.js';
 export { peerContextOf } from './peer-context.js';
 export type { PeerRequestContext } from './peer-context.js';
 

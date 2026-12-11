@@ -20,14 +20,14 @@ import {
   generateHostingSecret,
   signCallerAssertion,
 } from '../dist/index.js';
+import { createCallerAssertionVerifier } from '../dist/agent/index.js';
 import {
-  createCallerAssertionVerifier,
   peerCallerOf,
   peerContextOf,
   peerRoute,
   peerRouterMismatch,
   peerSurface,
-} from '../dist/agent/index.js';
+} from '../dist/agent/peer-surface-api.js';
 
 const PLUGIN = 'directory';
 const READ = 'directory:read';

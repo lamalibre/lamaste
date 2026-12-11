@@ -30,9 +30,8 @@ import {
   createPeerOutbox,
   createPeers,
   PeerCallError,
-  peerRoute,
-  peerSurface,
 } from '../dist/agent/index.js';
+import { peerRoute, peerSurface } from '../dist/agent/peer-surface-api.js';
 import {
   createPeerChannelManager,
   createPeerChannelServer,

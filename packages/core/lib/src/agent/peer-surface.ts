@@ -35,8 +35,13 @@
  *   that did not verify goes unsigned (401), which the relay passes on to
  *   nobody.
  *
- * Fastify is used for its types only: nothing of it is imported at run time,
- * so an agent half bundles this with its own Fastify.
+ * Exported as `@lamalibre/lamaste/peer-surface`, apart from
+ * `@lamalibre/lamaste/agent`: it imports Fastify at run time (its default
+ * router handlers, to recognise the application's — see
+ * {@link peerRouterMismatch}), so Fastify is an optional peer dependency
+ * needed by this subpath only, and the application's own Fastify is the one
+ * it runs with. `createPeerAdminHandler` (`/admin/peers*` without Fastify)
+ * stays in `@lamalibre/lamaste/agent`.
  */
 
 import Fastify from 'fastify';
@@ -57,18 +62,10 @@ import { adminAnswer } from './admin-handlers.js';
 import type { AgentHookRequest, AgentHookResponse } from './admin-handlers.js';
 import type { CallerAssertionVerifier } from './app-plugins.js';
 import { setPeerContext } from './peer-context.js';
-import type { Peers } from './peer-client.js';
-import { createPeerOutboxHandler } from './peer-outbox.js';
-import type { PeerOutbox } from './peer-outbox.js';
+import { createPeerAdminHandler } from './peer-admin.js';
+import type { PeerSurfaceOptions } from './peer-admin.js';
 
-export interface PeerSurfaceOptions {
-  /** The half's verifier (`createCallerAssertionVerifier`). */
-  readonly verifier: CallerAssertionVerifier;
-  /** The provider's outbox, when it publishes events. */
-  readonly outbox?: PeerOutbox | null | undefined;
-  /** The consumer side, when the plugin also consumes (`createPeers`). */
-  readonly peers?: Peers | null | undefined;
-}
+export type { PeerSurfaceOptions } from './peer-admin.js';
 
 /** A peer route's handler: the request, its verified `peer` caller, the reply. */
 export type PeerRouteHandler = (
@@ -362,56 +359,6 @@ export function routedPaths(tree: string): string[] | null {
     if (methods) out.push(fullPath);
   }
   return out;
-}
-
-/**
- * Answer Lamaste's `/admin/peers` calls — `GET /admin/peers` (readiness:
- * `{ protocol, consumer, outbox, inbox }`) and the events pull —
- * framework-agnostic: pass the request, send `status`, `headers` and
- * `bodyText` exactly. Caller `lamaste` only; answers signed over the body.
- */
-export function createPeerAdminHandler(opts: PeerSurfaceOptions): {
-  handle(request: AgentHookRequest): Promise<AgentHookResponse>;
-} {
-  const pull = opts.outbox
-    ? createPeerOutboxHandler({ verifier: opts.verifier, outbox: opts.outbox })
-    : null;
-  return {
-    async handle(request) {
-      const pathOnly = request.url.split('?')[0] ?? '';
-      if (pathOnly === AGENT_HALF_PEERS_EVENTS_PULL_PATH) {
-        return pull ? pull.handle(request) : adminAnswer(404, { error: 'Not found' });
-      }
-      if (pathOnly !== AGENT_HALF_PEERS_PATH) return adminAnswer(404, { error: 'Not found' });
-      const method = request.method.toUpperCase();
-      if (method !== 'GET') return adminAnswer(405, { error: 'Readiness is read with GET' });
-      const verified = await opts.verifier.verify(request.headers, method, request.url, {
-        body: null,
-      });
-      if (!verified.ok) return adminAnswer(401, { error: verified.reason });
-      if (verified.payload.caller.type !== 'lamaste') {
-        return adminAnswer(403, { error: 'Only Lamaste asks' }, verified);
-      }
-      let outbox: Record<string, unknown> | null = null;
-      if (opts.outbox) {
-        try {
-          outbox = { ...opts.outbox.state() };
-        } catch {
-          return adminAnswer(500, { error: 'The outbox failed' }, verified);
-        }
-      }
-      return adminAnswer(
-        200,
-        {
-          protocol: PEER_PROTOCOL_VERSION,
-          consumer: opts.peers ? true : false,
-          outbox,
-          inbox: opts.peers?.readiness().inbox ?? false,
-        },
-        verified,
-      );
-    },
-  };
 }
 
 /**
