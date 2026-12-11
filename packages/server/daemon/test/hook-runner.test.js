@@ -23,11 +23,8 @@ import Fastify from 'fastify';
 
 import { validateManifest, relayHookSetOf, signCallerAssertion } from '@lamalibre/lamaste';
 import { createCallerAssertionVerifier, responderHeaderFor } from '@lamalibre/lamaste/agent';
-import {
-  callRelayHook,
-  createHookedForwarder,
-  validateHookDecision,
-} from '@lamalibre/lamaste/server';
+import { callRelayHook, validateHookDecision } from '@lamalibre/lamaste/server';
+import { createHookedForwarder } from '@lamalibre/lamaste/server/fastify';
 
 const RUNNER = path.join(
   path.dirname(fileURLToPath(import.meta.resolve('@lamalibre/lamaste/hooks'))),

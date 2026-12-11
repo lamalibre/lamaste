@@ -299,10 +299,11 @@ const { known, confirmedAt, consumes } = peers.edges();
 
 ## The SDK
 
-From `@lamalibre/lamaste/agent`. A consumer:
+From `@lamalibre/lamaste/agent`, and the Fastify peer surface (`peerSurface`, `peerRoute`, `peerCallerOf`, `peerRouterMismatch`, `peerContextOf`) from `@lamalibre/lamaste/peer-surface` (since 5.0). That subpath imports Fastify at run time and recognises the application's Fastify by comparing it with its own, so Fastify is an optional peer dependency of `@lamalibre/lamaste`: a half that uses the peer surface depends on `fastify` itself (one copy in its tree), and the rest of the package — `/agent` included — loads without it. A half without Fastify answers `/admin/peers*` with `createPeerAdminHandler`, from `@lamalibre/lamaste/agent`. A consumer:
 
 ```js
-import { createCallerAssertionVerifier, createPeers, peerSurface } from '@lamalibre/lamaste/agent';
+import { createCallerAssertionVerifier, createPeers } from '@lamalibre/lamaste/agent';
+import { peerSurface } from '@lamalibre/lamaste/peer-surface';
 
 const verifier = createCallerAssertionVerifier({ configPath, plugin: 'leave' });
 const peers = createPeers({
@@ -330,7 +331,8 @@ const manager = await peers.json('directory:read', 'GET', `/people/${caller.user
 A provider:
 
 ```js
-import { createPeerOutbox, peerRoute, peerSurface } from '@lamalibre/lamaste/agent';
+import { createPeerOutbox } from '@lamalibre/lamaste/agent';
+import { peerRoute, peerSurface } from '@lamalibre/lamaste/peer-surface';
 
 const outbox = await createPeerOutbox({ db, dbPath, peers: manifest.peers });
 await app.register(peerSurface({ verifier, outbox }));

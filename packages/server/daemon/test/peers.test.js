@@ -29,7 +29,7 @@ import {
   peerSubscriptionEpoch,
   verifyPeerDelegation,
 } from '@lamalibre/lamaste';
-import { userSurfacePlugin } from '@lamalibre/lamaste/server';
+import { userSurfacePlugin } from '@lamalibre/lamaste/server/fastify';
 import {
   createCallerAssertionVerifier,
   createIdentityHandlers,
@@ -37,10 +37,9 @@ import {
   createPeerOutbox,
   createPeers,
   PeerCallError,
-  peerRoute,
-  peerSurface,
   responderHeaderFor,
 } from '@lamalibre/lamaste/agent';
+import { peerRoute, peerSurface } from '@lamalibre/lamaste/peer-surface';
 
 import { createFakeAutheliaStorage } from './fake-authelia-storage.js';
 import { installFakeGatekeeper } from './fake-gatekeeper.js';

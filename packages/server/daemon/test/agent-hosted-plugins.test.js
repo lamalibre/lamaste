@@ -160,7 +160,7 @@ test('manifest: an agent-hosted plugin may not declare a panel', () => {
 
 async function hostWith(entries) {
   const { default: Fastify } = await import('fastify');
-  const { pluginHostPlugin } = await import('@lamalibre/lamaste');
+  const { pluginHostPlugin } = await import('@lamalibre/lamaste/fastify');
   const app = Fastify({ logger: false });
   await app.register(pluginHostPlugin, {
     baseDir: stateDir,

@@ -25,7 +25,8 @@
  * reaches an agent half's `/admin/app` or anything under it.
  */
 
-import { applyUserSurfaceResponseHeaders, userSurfacePlugin } from '@lamalibre/lamaste/server';
+import { applyUserSurfaceResponseHeaders } from '@lamalibre/lamaste/server';
+import { userSurfacePlugin } from '@lamalibre/lamaste/server/fastify';
 import errorHandler from '../middleware/errors.js';
 import { managementOnly } from '../middleware/onboarding-guard.js';
 import { requestHookRuntime } from '../lib/request-hooks.js';
