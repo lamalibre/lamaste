@@ -652,3 +652,19 @@ test('a child cannot spoof the options slot: a second fastify.options symbol or 
   assert.match(seen, /cannot read this Fastify version's router options/);
   await redefined.close();
 });
+
+test('an instance of another Fastify version is refused naming both versions, never as a custom handler', async () => {
+  const app = Fastify();
+  // Another copy or version of Fastify: the same instance, read through an
+  // object reporting another version (an instance does not lead back to its
+  // module, so a second copy cannot be loaded here).
+  const other = Object.create(app, { version: { value: '5.0.0-other' } });
+  const problem = peerRouterMismatch(other);
+  assert.match(problem, /Fastify 5\.0\.0-other/);
+  assert.match(problem, new RegExp(`lamaste's is ${app.version.replace(/\./g, '\\.')}`));
+  assert.match(problem, /Dedupe fastify/);
+  assert.doesNotMatch(problem, /custom defaultRoute/);
+  // The same version: accepted.
+  assert.equal(peerRouterMismatch(app), null);
+  await app.close();
+});

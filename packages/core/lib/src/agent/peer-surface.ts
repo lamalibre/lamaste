@@ -221,20 +221,34 @@ function routerInputOf(fastify: object): Record<string, unknown> | null {
 }
 
 /**
- * The source of Fastify's own `defaultRoute` and `onBadUrl`, read once from
- * an instance made for it: a handler the application supplied instead runs
- * outside every hook, so the guard could not refuse a `/peer` target there.
+ * The source of Fastify's own `defaultRoute` and `onBadUrl`, and the
+ * version of the Fastify they were read from, read once from an instance
+ * made for it: a handler the application supplied instead runs outside
+ * every hook, so the guard could not refuse a `/peer` target there.
+ *
+ * The reference is made with this library's Fastify, and an application's
+ * instance does not lead back to the module that made it, so its own
+ * defaults cannot be read. The source of the defaults is only comparable
+ * for one Fastify version: the caller compares versions first.
  */
-let fastifyDefaultHandlers: { defaultRoute: string; onBadUrl: string } | null | undefined;
-function defaultRouterHandlers(): { defaultRoute: string; onBadUrl: string } | null {
+interface DefaultRouterHandlers {
+  readonly version: string;
+  readonly defaultRoute: string;
+  readonly onBadUrl: string;
+}
+let fastifyDefaultHandlers: DefaultRouterHandlers | null | undefined;
+function defaultRouterHandlers(): DefaultRouterHandlers | null {
   if (fastifyDefaultHandlers === undefined) {
     const reference = Fastify({ logger: false });
     const router = routerInputOf(reference)?.['routerOptions'] as
       | Record<string, unknown>
       | undefined;
     fastifyDefaultHandlers =
-      typeof router?.['defaultRoute'] === 'function' && typeof router['onBadUrl'] === 'function'
+      typeof router?.['defaultRoute'] === 'function' &&
+      typeof router['onBadUrl'] === 'function' &&
+      typeof reference.version === 'string'
         ? {
+            version: reference.version,
             defaultRoute: String(router['defaultRoute']),
             onBadUrl: String(router['onBadUrl']),
           }
@@ -285,8 +299,14 @@ export function peerRouterMismatch(fastify: FastifyInstance): string | null {
   // defaultRoute / onBadUrl (or frameworkErrors) before any hook runs: the
   // application's own would answer `/peer` targets unguarded.
   const defaults = defaultRouterHandlers();
+  if (defaults === null) {
+    return "peerSurface cannot read Fastify's own defaultRoute and onBadUrl, so it cannot prove this instance answers unmatched targets after its hooks";
+  }
+  const version: unknown = (fastify as { version?: unknown }).version;
+  if (version !== defaults.version) {
+    return `peerSurface needs the application and @lamalibre/lamaste to share one Fastify: the instance runs Fastify ${String(version)}, @lamalibre/lamaste's is ${defaults.version}, so its defaultRoute and onBadUrl cannot be told from custom ones. Dedupe fastify (one version in the application's tree, e.g. npm dedupe)`;
+  }
   if (
-    defaults === null ||
     String(built['defaultRoute']) !== defaults.defaultRoute ||
     String(built['onBadUrl']) !== defaults.onBadUrl
   ) {
