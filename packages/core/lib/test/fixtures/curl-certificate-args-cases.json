@@ -1,0 +1,57 @@
+{
+  "description": "Arguments of a curl run by name (from the PATH), which must present no client certificate: `option` is the option that would make curl present one, or read a config that could name one, as the check names it (never its value), or null. Read by core test/curl-probe.test.js (curlCertificateOption) and the desktop app's api.rs (certificate_option).",
+  "cases": [
+    {
+      "args": ["-s", "--max-time", "10", "-X", "POST", "http://127.0.0.1:9393/api/x"],
+      "option": null
+    },
+    {
+      "args": [
+        "-s",
+        "-f",
+        "--proto",
+        "=https",
+        "--cacert",
+        "/tmp/panel.pem",
+        "https://example.com/api/health"
+      ],
+      "option": null
+    },
+    {
+      "args": ["-H", "Content-Type: application/json", "--data-binary", "@body.json"],
+      "option": null
+    },
+    {
+      "args": ["--cert-type", "P12", "--key-type", "PEM", "--proxy-cert-type", "P12"],
+      "option": null
+    },
+    { "args": ["-w", "\n%{http_code}", "-o", "/dev/null"], "option": null },
+    { "args": ["-HKeep: E"], "option": null },
+    { "args": ["-XPOSTKE"], "option": null },
+    { "args": ["https://example.com/--cert"], "option": null },
+    { "args": ["--", "x"], "option": null },
+    { "args": ["-", "x"], "option": null },
+    { "args": ["--proxy", "http://127.0.0.1:3128", "https://example.com/"], "option": null },
+    { "args": ["--proxy=http://127.0.0.1:3128"], "option": null },
+    { "args": ["--prox", "http://127.0.0.1:3128"], "option": "--proxy-cert" },
+    { "args": ["--proxy-", "p.pem"], "option": "--proxy-cert" },
+    { "args": ["--cert", "client.p12:secret"], "option": "--cert" },
+    { "args": ["--cert=client.p12:secret"], "option": "--cert" },
+    { "args": ["--key", "client.key"], "option": "--key" },
+    { "args": ["--key=client.key"], "option": "--key" },
+    { "args": ["--config", "auth.conf"], "option": "--config" },
+    { "args": ["--config=auth.conf"], "option": "--config" },
+    { "args": ["--proxy-cert", "p.pem"], "option": "--proxy-cert" },
+    { "args": ["--proxy-key=p.key"], "option": "--proxy-key" },
+    { "args": ["--cer", "client.p12"], "option": "--cert" },
+    { "args": ["--conf", "auth.conf"], "option": "--config" },
+    { "args": ["-E", "client.p12:secret"], "option": "-E" },
+    { "args": ["-Eclient.p12:secret"], "option": "-E" },
+    { "args": ["-sE", "client.p12"], "option": "-E" },
+    { "args": ["-K", "auth.conf"], "option": "-K" },
+    { "args": ["-Kauth.conf"], "option": "-K" },
+    { "args": ["-sSK", "auth.conf"], "option": "-K" },
+    { "args": ["-K", "-"], "option": "-K" },
+    { "args": ["-s", "https://example.com/", "--cert", "c.pem"], "option": "--cert" }
+  ]
+}

@@ -1249,6 +1249,8 @@ export {
   CURL_VERDICT_TTL_MS,
   CurlTlsRefusedError,
   assertCurlVerifiesInHandshake,
+  assertNoCurlCertificateOption,
+  curlCertificateOption,
   curlCommand,
   curlProbeRefusal,
   curlProbeVerdict,
