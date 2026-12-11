@@ -1139,13 +1139,38 @@ openssl s_client -connect "$hostport" -cert "$cert" -key "$key" </dev/null >/dev
 exit 60
 "#
         );
-        std::fs::write(&file, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_through_child(&file, &script, ">");
         file
+    }
+
+    /// Write (`>`) or append to (`>>`) a stand-in script through a short-lived
+    /// `sh`, which also makes it executable: this process never holds a file
+    /// descriptor open for writing on a script it later executes. Tests run
+    /// in parallel threads, and another thread's `fork` copies every
+    /// descriptor this process holds into its child, which keeps it until its
+    /// `exec` (`O_CLOEXEC` closes it only there) — so a script this thread
+    /// wrote and closed could still be open for writing in that child when
+    /// this thread executes it, which fails with ETXTBSY ("Text file busy",
+    /// os error 26). Closing first does not avoid that window, and retrying
+    /// the spawn would only narrow it; a descriptor that exists only in the
+    /// writer child, which has exited before the script runs, cannot leak.
+    fn write_through_child(file: &Path, content: &str, redirect: &str) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("cat {} \"$1\" && chmod 755 \"$1\"", redirect))
+            .arg("sh")
+            .arg(file)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "writing {}", file.display());
     }
 
     fn calls_of(file: &Path) -> Vec<String> {
@@ -1196,12 +1221,7 @@ exit 60
         }
         // The binary changed, memory kept: rechecked, probed again.
         let before = calls_of(&leaky).len();
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&leaky)
-            .unwrap();
-        f.write_all(b"\n# changed\n").unwrap();
-        drop(f);
+        write_through_child(&leaky, "\n# changed\n", ">>");
         assert!(assert_curl_with(leaky_name, Some(&state)).is_err());
         assert_eq!(calls_of(&leaky).len(), before + PER_PROBE);
 
