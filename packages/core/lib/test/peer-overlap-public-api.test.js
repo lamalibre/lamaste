@@ -78,8 +78,13 @@ test('peerScopeAmbiguities fails closed on what it cannot read', () => {
     { 'plugin-a:read': { ...read, endpoints: [null] } },
     { 'plugin-a:read': { ...read, endpoints: [{ method: 'GET', path: 'units' }] } },
     { 'plugin-a:read': { ...read, endpoints: [{ method: 'TRACE', path: '/units' }] } },
+    // Not plain objects: their entries are where Object.keys does not look.
+    new Map([['plugin-a:read', { ...read, endpoints: [{ method: 'GET', path: '/units' }] }]]),
+    new (class Provides {})(),
+    new Date(0),
   ]) {
     assert.throws(() => peerScopeAmbiguities(provides), TypeError, JSON.stringify(provides));
   }
   assert.deepEqual(peerScopeAmbiguities({}), []);
+  assert.deepEqual(peerScopeAmbiguities(Object.create(null)), []);
 });

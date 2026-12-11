@@ -916,8 +916,12 @@ export function peerScopeAmbiguities(
     key: string;
     pattern: readonly PeerPatternSegment[];
   }[] = [];
-  if (typeof provides !== 'object' || provides === null || Array.isArray(provides)) {
-    throw new TypeError('peers.provides is an object of scopes');
+  // A plain object only: a Map, a class instance or an array keeps its
+  // entries where Object.keys does not look, and would read as no scope.
+  const proto: unknown =
+    typeof provides === 'object' && provides !== null ? Object.getPrototypeOf(provides) : undefined;
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError('peers.provides is a plain object of scopes');
   }
   for (const scope of Object.keys(provides).sort()) {
     const entry: unknown = provides[scope];
