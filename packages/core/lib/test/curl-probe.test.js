@@ -8,10 +8,12 @@
  */
 
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   appendFileSync,
   chmodSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -21,6 +23,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import tls from 'node:tls';
 import {
   CURL_UPSTREAM_FIX,
   CURL_VERDICT_TTL_MS,
@@ -177,7 +180,7 @@ test('readProbeTrace: lines a client writes through its protocol names count for
     ...after,
   ];
   // Node 20.4 on: the body is skipped up to the listener's line that the
-  // ClientHello was read, and a name that is not printable ASCII is marked.
+  // ClientHello was read, and a name with a control character is marked.
   const marked = read([
     ...hello(['x', ...injected], [mark('FORGED'), mark('HELLO')]),
     'Sent TLS Record',
@@ -424,7 +427,7 @@ test('a client that writes lines into the trace through its protocol names fails
   const result = await probeCurl(standInCurl('forged'), { timeoutMs: 10_000 });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   for (const outcome of result.outcomes.filter((o) => o.kind === 'verify')) {
-    assert.match(outcome.failure, /not printable ASCII/);
+    assert.match(outcome.failure, /a control character, a space or DEL/);
   }
 });
 
@@ -440,6 +443,83 @@ test('a listener on a Node before 20.4 refuses to run: the probe fails, never de
   assert.equal(result.problem, 'probe_failed');
   for (const outcome of result.outcomes) {
     assert.match(outcome.failure, /NODE_BEFORE_20_4/);
+  }
+});
+
+/**
+ * The probe's listener, run by hand: `connect(port)` is a client's
+ * connection; the listener's trace once it has exited.
+ */
+async function runListener(protocol, connect) {
+  const here = mkdtempSync(path.join(dir, 'listener-'));
+  execFileSync(
+    'openssl',
+    ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes']
+      .concat(['-subj', '/CN=listener', '-keyout', `${here}/key.pem`, '-out', `${here}/cert.pem`])
+      .concat(['-days', '1']),
+    { stdio: 'ignore' },
+  );
+  const trace = openSync(`${here}/trace.txt`, 'wx', 0o600);
+  const listener = spawn(process.execPath, ['-e', LISTENER], {
+    stdio: ['pipe', 'pipe', trace],
+    env: {},
+  });
+  const exited = new Promise((resolve) => listener.once('exit', resolve));
+  listener.stdin.write(
+    `${JSON.stringify({
+      cert: readFileSync(`${here}/cert.pem`, 'utf8'),
+      key: readFileSync(`${here}/key.pem`, 'utf8'),
+      protocol,
+      nonce: NONCE,
+    })}\n`,
+  );
+  const port = await new Promise((resolve) => {
+    let out = '';
+    listener.stdout.on('data', (c) => {
+      out += c;
+      const match = /PORT (\d+)/.exec(out);
+      if (match) resolve(Number(match[1]));
+    });
+  });
+  const result = await connect(port);
+  listener.stdin.end();
+  assert.equal(await exited, 0);
+  return { result, trace: readFileSync(`${here}/trace.txt`, 'utf8') };
+}
+
+/** A TLS connection offering `names`: the protocol selected, or the error's code. */
+const offering = (protocol, names) => (port) =>
+  new Promise((resolve) => {
+    const socket = tls.connect({
+      host: '127.0.0.1',
+      port,
+      rejectUnauthorized: false,
+      minVersion: protocol,
+      maxVersion: protocol,
+      ALPNProtocols: names,
+    });
+    socket.on('secureConnect', () => {
+      resolve(socket.alpnProtocol);
+      socket.end();
+    });
+    socket.on('error', (e) => resolve(e.code));
+  });
+
+test("the listener never selects a protocol name of the client's", async () => {
+  const name = 'lamaste-probe-client-name';
+  for (const protocol of ['TLSv1.2', 'TLSv1.3']) {
+    // Offered with http/1.1: http/1.1 is selected, and the client's own
+    // name appears once in the trace — in its ClientHello, which is skipped.
+    const both = await runListener(protocol, offering(protocol, [name, 'http/1.1']));
+    assert.equal(both.result, 'http/1.1', protocol);
+    assert.equal(both.trace.split(name).length - 1, 1, protocol);
+    assert.equal(readProbeTrace(both.trace, NONCE).complete, true, protocol);
+    // Offered alone: refused with an alert, never echoed.
+    const alone = await runListener(protocol, offering(protocol, [name]));
+    assert.equal(alone.result, 'ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL', protocol);
+    assert.equal(alone.trace.split(name).length - 1, 1, protocol);
+    // Refused before the listener's Certificate: the handshake shows nothing.
+    assert.equal(readProbeTrace(alone.trace, NONCE).complete, false, protocol);
   }
 });
 

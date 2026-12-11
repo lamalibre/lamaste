@@ -355,7 +355,11 @@ export interface ProbeTrace {
    * follows. Only then may the trace show that no certificate was presented.
    */
   readonly complete: boolean;
-  /** A client offered an application protocol name that is not printable ASCII. */
+  /**
+   * A client offered an application protocol name with a control character,
+   * a space or DEL in it, as Node passes the name (each byte's high bit
+   * cleared: a line break is always seen, a non-ASCII byte may not be).
+   */
   readonly forged: boolean;
 }
 
@@ -369,8 +373,10 @@ export interface ProbeTrace {
  *   this run and given to the listener on its stdin; no client knows it.
  *   They say when a connection was accepted and when it ended, after
  *   everything the listener read from it; that a ClientHello offering
- *   protocols has been read; and whether a name it offered was not
- *   printable ASCII.
+ *   protocols has been read; and whether a name it offered had a control
+ *   character, a space or DEL in it (as Node passes the names: with each
+ *   byte's high bit cleared, so a line break is always seen, while a
+ *   non-ASCII byte may not be).
  * - A ClientHello's body is skipped. One that offers protocols, up to the
  *   listener's line that it was read (OpenSSL prints their names after
  *   its line for the extension, so that line is its own; without the
@@ -504,11 +510,17 @@ process.stdin.on('data', (c) => {
     cert: options.cert, key: options.key, requestCert: true, rejectUnauthorized: false,
     enableTrace: true, minVersion: options.protocol, maxVersion: options.protocol,
     // Called once a ClientHello offering protocols has been read (and
-    // traced). OpenSSL printed their names as they are.
+    // traced). OpenSSL printed their names as they are. Node passes each
+    // name with every byte's high bit cleared: FORGED is any name with a
+    // control character (a line break among them), a space or DEL in it.
+    // The listener never selects a name of the client's — OpenSSL would
+    // print it in the listener's own records — only http/1.1; a client
+    // that does not offer it gets a fatal no_application_protocol alert
+    // (returning nothing), before the listener sends its Certificate.
     ALPNCallback: ({ protocols }) => {
       if (!protocols.every((p) => /^[!-~]+$/.test(p))) mark('FORGED');
       mark('HELLO');
-      return protocols.includes('http/1.1') ? 'http/1.1' : protocols[0];
+      return protocols.includes('http/1.1') ? 'http/1.1' : undefined;
     },
   // resume(): read on to the client's end, so the connection closes (and
   // close() below can call back) once the client is done.
@@ -657,7 +669,7 @@ async function probeOnce(
     const { handshakeSeen, certificatePresented, complete, forged } = readProbeTrace(trace, nonce);
     // A forged name fails the run whatever else the trace shows.
     const incomplete = forged
-      ? 'a client offered a protocol name that is not printable ASCII'
+      ? 'a client offered a protocol name with a control character, a space or DEL in it'
       : handshakeSeen && !certificatePresented && !complete
         ? "the listener's trace does not reach the end of every connection"
         : null;
