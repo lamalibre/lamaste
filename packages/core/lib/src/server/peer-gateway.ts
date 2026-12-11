@@ -11,8 +11,12 @@
  * is decided in this order, each refusal a JSON answer of the relay's own
  * carrying `peer: { code }` and the `x-lamalibre-peer-relay` header:
  *
- * 1. the path in origin form, no unsafe segment (`hasUnsafePathSegments`),
- *    not one of the relay's own (`/.lamaste/`) — else `400 bad_path`;
+ * 1. the request target as `peerRequestPathProblem` admits it — RFC 3986
+ *    characters only and no `;` in the path, no empty or dot segment, no
+ *    escape of an unreserved character, no backslash, no
+ *    `%2F`/`%5C`/`%25`, no control character, escapes that decode — and
+ *    not one of the relay's own (`/.lamaste/`) — else `400 bad_path` (with
+ *    the problem as `reason`; the path itself is never logged or echoed);
  * 2. the hop count the SDK passed on, plus this one, at most
  *    `PEER_MAX_HOPS` — else `508 hop_limit`;
  * 3. an effective edge consumer → scope — else `403 not_granted`, the same
@@ -108,6 +112,7 @@ import {
   PEER_TIMEOUT_HEADER,
   isPeerScope,
   matchPeerEndpoint,
+  peerRequestPathProblem,
   peerScopeProvider,
 } from '../peers.js';
 import type {
@@ -522,7 +527,16 @@ export function createPeerGateway(
       if (noted) done(outcome);
     };
 
-    // 1. The path.
+    // 1. The path — before the scope or any endpoint is looked at. The
+    // refusal names a fixed reason, never the path.
+    const pathProblem = peerRequestPathProblem(url);
+    if (pathProblem !== null) {
+      return deny(400, 'bad_path', 'Not a path a provider can be called at', {
+        reason: pathProblem,
+      });
+    }
+    // Implied by the rule above, kept so that a change to either rule can
+    // never open the other; and the relay's own paths are never a provider's.
     if (
       !isOriginFormPath(url) ||
       hasUnsafePathSegments(pathPart) ||

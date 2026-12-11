@@ -508,7 +508,13 @@ export type {
   PeerSqlStatement,
   PeerSqlValue,
 } from './peer-outbox.js';
-export { peerSurface, peerRoute, peerCallerOf, createPeerAdminHandler } from './peer-surface.js';
+export {
+  peerSurface,
+  peerRoute,
+  peerCallerOf,
+  createPeerAdminHandler,
+  peerRouterMismatch,
+} from './peer-surface.js';
 export type {
   PeerSurfaceOptions,
   PeerRouteHandler,

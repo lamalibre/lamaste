@@ -19,14 +19,26 @@
  * allowlisted `GET /units/:unitId` can never run the provider's
  * `/units/export`, which the same path also matches.
  *
- * Matching errs towards refusing (request hooks err the other way): it runs
- * on the raw path, case-sensitive; a literal segment matches only byte for
- * byte (no `%`-escape can spell one); a `:name` or final `*` segment may
- * carry escapes, but none that `hasUnsafePathSegments` refuses; empty
- * segments (`//`, a trailing `/`) match nothing. When several endpoints
- * match, the most specific wins — per segment a literal before a parameter
- * before `*` — which is how the provider's router (find-my-way) picks
- * among its routes too.
+ * Matching errs towards refusing (request hooks err the other way). Before
+ * anything is matched, the request target must pass
+ * {@link peerRequestPathProblem} — RFC 3986 characters only and no `;` in
+ * the path, no empty or dot segment, no escape of an unreserved character
+ * (`%65`, `%2E`), no backslash, no `%2F`/`%5C`/`%25`, no control
+ * character, escapes that decode — or the relay refuses it `400 bad_path`:
+ * the path it matches is then byte for byte the path the provider's router
+ * reads. Matching runs on that raw path, case-sensitive; a literal segment
+ * matches only byte for byte (no `%`-escape can spell one); a `:name` or
+ * final `*` segment may carry the escapes that rule allows. When several
+ * endpoints of a scope match, the most specific wins — per segment a
+ * literal before a parameter before `*` — which is how the provider's
+ * router (find-my-way) picks among its routes too.
+ *
+ * Every endpoint a request can reach belongs to exactly one of the
+ * plugin's scopes: an install or update whose scopes overlap — the same
+ * endpoint twice, a `:param` shadowing another scope's literal, a final `*`
+ * over another scope's endpoints — is refused ({@link peerScopeAmbiguities},
+ * checked by `validateManifest`), and the relay does not serve the scopes
+ * of an installed provider whose declaration overlaps.
  *
  * The block enters the plugin's approval digest when present (`hook-set.ts`;
  * a plugin without it keeps its digest), and an update that widens it waits
@@ -347,19 +359,184 @@ function shapeOf(segments: readonly PeerPatternSegment[]): string {
     .join('/');
 }
 
+// ---------------------------------------------------------------------------
+// Request paths: one reading for the relay and the provider's router
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a peer request target is refused before any matching
+ * ({@link peerRequestPathProblem}); the relay answers `400 bad_path` with
+ * it as `reason`.
+ */
+export const PEER_PATH_PROBLEMS = [
+  /** Not `/…` (origin form). */
+  'not_origin_form',
+  /** An empty segment: `//`, a trailing `/`, or `/` alone. Refused, never normalised. */
+  'empty_segment',
+  /** A `.` or `..` segment, raw or with any of its dots percent-encoded. */
+  'dot_segment',
+  /**
+   * An escape of an RFC 3986 unreserved character (`%41`, `%65`, `%2E`, `%7E`):
+   * a decoding router reads `/units/%65xport` as the literal `/units/export`
+   * while the relay matched a `:param` — and `%2E` outside a dot segment.
+   */
+  'encoded_unreserved',
+  /** A backslash, raw or `%5C`. */
+  'backslash',
+  /** `%2F`: a slash a decoding router would split on. */
+  'encoded_slash',
+  /** `%25`: an escape a second decoding would read (`%252e` → `%2e` → `.`). */
+  'encoded_percent',
+  /** A `%` not followed by two hex digits, or escapes that are not UTF-8. */
+  'bad_escape',
+  /**
+   * A segment longer than {@link PEER_PATH_SEGMENT_MAX_LENGTH} once decoded:
+   * Fastify's router gives up on a longer parameter and falls back to a `*`
+   * sibling, where the relay matched the parameter.
+   */
+  'segment_too_long',
+  /** A control character (C0, DEL or C1), raw or percent-encoded. */
+  'control',
+  /**
+   * A character outside RFC 3986 `pchar` / `/` in the path, `;` included (a
+   * router that delimits on it would cut the path there), or outside `pchar`
+   * / `/` / `?` in the query (a raw space, `#`, non-ASCII, …).
+   */
+  'bad_char',
+] as const;
+
+export type PeerPathProblem = (typeof PEER_PATH_PROBLEMS)[number];
+
+/**
+ * The longest a path segment may be once percent-decoded, in UTF-16 code
+ * units (JavaScript string length — what find-my-way counts): Fastify's
+ * default `maxParamLength`. A provider's router must accept parameters at
+ * least this long (`peerSurface` refuses to start otherwise), so a segment
+ * the relay matched as a parameter is never routed elsewhere.
+ */
+export const PEER_PATH_SEGMENT_MAX_LENGTH = 100;
+
+/**
+ * The characters RFC 3986 allows raw in a path segment (`pchar`, less
+ * `pct-encoded`, which is checked on its own): unreserved, sub-delims, `:`
+ * and `@`. The path adds `/`; the query adds `/` and `?`.
+ */
+const PCHAR_RAW_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@]$/;
+
+const HEX_PAIR_RE = /^[0-9A-Fa-f]{2}$/;
+
+/** RFC 3986 unreserved: never to be percent-encoded (§2.3), so an escape of one is refused. */
+const UNRESERVED_RE = /^[A-Za-z0-9\-._~]$/;
+
+/** Whether `segment` (escapes already well formed) escapes an unreserved character. */
+function hasEncodedUnreserved(segment: string): boolean {
+  for (const match of segment.matchAll(/%([0-9A-Fa-f]{2})/g)) {
+    const hex = match[1] ?? '';
+    if (UNRESERVED_RE.test(String.fromCharCode(parseInt(hex, 16)))) return true;
+  }
+  return false;
+}
+
+/** Whether a code point is a control character: C0, DEL or C1. */
+function isControl(code: number): boolean {
+  return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+}
+
+/**
+ * Check the raw characters of a path or query part; `extra` are the
+ * characters it allows beside `pchar`. Escapes are checked for form only.
+ */
+function rawCharProblem(part: string, extra: string): PeerPathProblem | null {
+  for (let i = 0; i < part.length; i++) {
+    const ch = part.charAt(i);
+    if (ch === '\\') return 'backslash';
+    if (isControl(ch.charCodeAt(0))) return 'control';
+    if (ch === '%') {
+      if (!HEX_PAIR_RE.test(part.slice(i + 1, i + 3))) return 'bad_escape';
+      i += 2;
+      continue;
+    }
+    if (!PCHAR_RAW_RE.test(ch) && !extra.includes(ch)) return 'bad_char';
+  }
+  return null;
+}
+
+/**
+ * Why a peer call's request target (`/path?query`, provider-relative) must
+ * be refused before any scope or endpoint is matched — or null when it is
+ * one the relay matches and the provider's router reads byte for byte the
+ * same way.
+ *
+ * The rule is a whitelist that fails closed: the path is `/` and segments
+ * of RFC 3986 `pchar` less `;` (raw unreserved, sub-delims but `;`, `:`
+ * `@`, or `%HH`); no segment is empty (`//`, a trailing `/` — refused,
+ * never normalised, because a router that merges or keeps slashes would
+ * then read another path than the one matched); no segment is `.` or `..`,
+ * raw or encoded; no escape of an unreserved character (`%41`, `%65`,
+ * `%2E`, … — a decoding router would read `/units/%65xport` as the literal
+ * `/units/export`, where the relay matched a parameter); no `%2F`, `%5C`
+ * or `%25` (in either case); no control character, raw or encoded (C1
+ * included); every segment percent-decodes to UTF-8, at most
+ * {@link PEER_PATH_SEGMENT_MAX_LENGTH} UTF-16 code units long. What remains decodes
+ * only to characters a literal segment can never hold, so a literal is
+ * matched byte for byte on both sides, and a parameter or `*` — whose
+ * value the router decodes — is the only place an escape can be. Encoded
+ * non-ASCII (`%C3%A9`) and encoded delimiters (`%40`, `%3F`, `%3B`) pass.
+ *
+ * The query (after the first `?`) is never matched, so it is not decoded:
+ * it may hold `pchar`, `/` and `?` (`;` and encoded controls included),
+ * with well-formed escapes and no raw control character. A `#` is refused
+ * anywhere.
+ *
+ * Pure and total: it never throws, and the answer names a fixed reason,
+ * never the path — a caller logs the reason, not the request target.
+ */
+export function peerRequestPathProblem(target: unknown): PeerPathProblem | null {
+  if (typeof target !== 'string' || !target.startsWith('/')) return 'not_origin_form';
+  const q = target.indexOf('?');
+  const pathPart = q === -1 ? target : target.slice(0, q);
+  const queryPart = q === -1 ? '' : target.slice(q + 1);
+
+  const pathChars = rawCharProblem(pathPart, '/');
+  if (pathChars) return pathChars;
+  if (pathPart.includes(';')) return 'bad_char';
+  const segments = pathPart.slice(1).split('/');
+  for (const segment of segments) {
+    if (segment.length === 0) return 'empty_segment';
+    // Dots spelled either way: `.`, `..`, `%2e`, `.%2E`, `%2e%2e`.
+    if (/^(?:\.|%2e){1,2}$/i.test(segment)) return 'dot_segment';
+  }
+  for (const segment of segments) {
+    if (hasEncodedUnreserved(segment)) return 'encoded_unreserved';
+    if (/%2f/i.test(segment)) return 'encoded_slash';
+    if (/%5c/i.test(segment)) return 'backslash';
+    if (/%25/.test(segment)) return 'encoded_percent';
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return 'bad_escape';
+    }
+    for (const ch of decoded) {
+      if (isControl(ch.codePointAt(0) ?? 0)) return 'control';
+    }
+    if (decoded.length > PEER_PATH_SEGMENT_MAX_LENGTH) return 'segment_too_long';
+  }
+  return rawCharProblem(queryPart, '/?');
+}
+
 /**
  * The raw segments of a request path (no query) a pattern may be matched
- * against, or null when it can match none: not origin form, an unsafe
- * segment (`hasUnsafePathSegments`), or an empty segment.
+ * against, or null when it can match none: any problem
+ * {@link peerRequestPathProblem} names.
  */
 function requestSegments(rawPath: string): string[] | null {
+  if (peerRequestPathProblem(rawPath) !== null) return null;
+  // Belt and braces: the user surface's rule too, which this one implies.
   const query = rawPath.indexOf('?');
   const pathPart = query === -1 ? rawPath : rawPath.slice(0, query);
-  if (!pathPart.startsWith('/') || pathPart.startsWith('//')) return null;
   if (hasUnsafePathSegments(pathPart)) return null;
-  const segments = pathPart.slice(1).split('/');
-  if (segments.some((s) => s.length === 0)) return null;
-  return segments;
+  return pathPart.slice(1).split('/');
 }
 
 /**
@@ -633,6 +810,185 @@ export function peerEndpointAdmitsRoute(
   const registered = parsePeerEndpointPath(route);
   if ('error' in declared || 'error' in registered) return false;
   return shapeOf(declared) === shapeOf(registered);
+}
+
+// ---------------------------------------------------------------------------
+// One scope per endpoint
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether some request path matches both patterns: segment by segment a
+ * literal meets only the same literal, a `:param` meets anything, a final
+ * `*` meets one or more segments of anything (as {@link matchPeerEndpoint}
+ * reads it, `*` never matches an empty rest).
+ */
+export function peerPatternsOverlap(
+  a: readonly PeerPatternSegment[],
+  b: readonly PeerPatternSegment[],
+): boolean {
+  for (let i = 0; ; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x === undefined || y === undefined) return x === undefined && y === undefined;
+    if (x.kind === 'rest' || y.kind === 'rest') return true;
+    if (x.kind === 'literal' && y.kind === 'literal' && x.value !== y.value) return false;
+  }
+}
+
+/** Whether a request method can be admitted by both declared methods (`GET` admits `HEAD`). */
+function methodsOverlap(a: PeerEndpointMethod, b: PeerEndpointMethod): boolean {
+  if (a === b) return true;
+  const pair = new Set([a, b]);
+  return pair.has('GET') && pair.has('HEAD');
+}
+
+/**
+ * Whether one request could match both endpoints: the same method (`GET`
+ * and `HEAD` count as one) and paths that overlap ({@link peerPatternsOverlap}).
+ * Takes endpoints as a manifest declares them (`{ method: 'GET', path:
+ * '/units/:unitId' }`). Stable API: the one implementation of the overlap
+ * rule, for SDKs and tests that check a declaration before it is installed.
+ *
+ * @throws TypeError when a method is not one of {@link PEER_ENDPOINT_METHODS}
+ *   or a path is not an endpoint path ({@link parsePeerEndpointPath}) — an
+ *   invalid declaration is never answered "no overlap".
+ */
+export function peerEndpointsOverlap(
+  a: Pick<PeerEndpoint, 'method' | 'path'>,
+  b: Pick<PeerEndpoint, 'method' | 'path'>,
+): boolean {
+  const pa = endpointPatternOrThrow(a);
+  const pb = endpointPatternOrThrow(b);
+  return methodsOverlap(a.method, b.method) && peerPatternsOverlap(pa, pb);
+}
+
+function endpointPatternOrThrow(
+  endpoint: Pick<PeerEndpoint, 'method' | 'path'>,
+): readonly PeerPatternSegment[] {
+  if (!(PEER_ENDPOINT_METHODS as readonly string[]).includes(endpoint?.method)) {
+    throw new TypeError(`Not a peer endpoint method: ${JSON.stringify(endpoint?.method)}`);
+  }
+  const pattern = parsePeerEndpointPath(endpoint.path);
+  if ('error' in pattern) throw new TypeError(pattern.error);
+  return pattern;
+}
+
+/** Two endpoints, under two scopes of one plugin, that some request could match both of. */
+export interface PeerScopeAmbiguity {
+  readonly first: { readonly scope: string; readonly endpoint: string };
+  readonly second: { readonly scope: string; readonly endpoint: string };
+}
+
+/**
+ * Every pair of endpoints declared under **different** scopes of one
+ * plugin's `provides` that one request could match — the same method (or
+ * `GET` and `HEAD`) and patterns that overlap ({@link peerPatternsOverlap}):
+ * the same path twice, a `:param` that shadows a literal, a final `*` over
+ * another scope's endpoints. Majors are ignored: the provider's router has
+ * one handler per route whatever the major. Empty when every endpoint a
+ * request can reach belongs to exactly one scope — what an install or an
+ * update requires (`validateManifest`), and what the relay checks again
+ * before it serves an installed provider.
+ *
+ * Within one scope overlaps stay allowed: the most specific endpoint wins
+ * (see the module comment). Deterministic: scopes and endpoints are taken
+ * in sorted order, so the same block always names the same pairs.
+ *
+ * Stable API: SDKs call it on a manifest's `peers.provides` at start-up
+ * and in tests to refuse what an install would refuse.
+ *
+ * @throws TypeError when `provides` is not an object, a scope's entry has no
+ *   `endpoints` array, or an endpoint's method or path is not valid
+ *   ({@link peerEndpointsOverlap}) — what it cannot read is never answered
+ *   "no ambiguity".
+ */
+export function peerScopeAmbiguities(
+  provides: Readonly<
+    Record<
+      string,
+      { readonly endpoints: readonly Pick<PeerEndpoint, 'method' | 'path'>[] } | undefined
+    >
+  >,
+): PeerScopeAmbiguity[] {
+  const declared: {
+    scope: string;
+    method: PeerEndpointMethod;
+    key: string;
+    pattern: readonly PeerPatternSegment[];
+  }[] = [];
+  // A plain object only: a Map, a class instance or an array keeps its
+  // entries where Object.keys does not look, and would read as no scope.
+  const proto: unknown =
+    typeof provides === 'object' && provides !== null ? Object.getPrototypeOf(provides) : undefined;
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError('peers.provides is a plain object of scopes');
+  }
+  for (const scope of Object.keys(provides).sort()) {
+    const entry: unknown = provides[scope];
+    const listed =
+      typeof entry === 'object' && entry !== null
+        ? (entry as { endpoints?: unknown }).endpoints
+        : undefined;
+    if (!Array.isArray(listed)) {
+      throw new TypeError(`Scope ${JSON.stringify(scope)} has no endpoints array`);
+    }
+    for (const endpoint of listed as unknown[]) {
+      if (typeof endpoint !== 'object' || endpoint === null) {
+        throw new TypeError(
+          `Scope ${JSON.stringify(scope)} declares an endpoint that is not an object`,
+        );
+      }
+    }
+    const endpoints = [...(listed as Pick<PeerEndpoint, 'method' | 'path'>[])].sort((x, y) => {
+      const kx = peerEndpointKey(x);
+      const ky = peerEndpointKey(y);
+      return kx < ky ? -1 : kx > ky ? 1 : 0;
+    });
+    for (const endpoint of endpoints) {
+      const pattern = endpointPatternOrThrow(endpoint);
+      declared.push({ scope, method: endpoint.method, key: peerEndpointKey(endpoint), pattern });
+    }
+  }
+  const out: PeerScopeAmbiguity[] = [];
+  for (let i = 0; i < declared.length; i++) {
+    const x = declared[i];
+    if (!x) continue;
+    for (let j = i + 1; j < declared.length; j++) {
+      const y = declared[j];
+      if (!y || y.scope === x.scope) continue;
+      if (!methodsOverlap(x.method, y.method)) continue;
+      if (!peerPatternsOverlap(x.pattern, y.pattern)) continue;
+      out.push({
+        first: { scope: x.scope, endpoint: x.key },
+        second: { scope: y.scope, endpoint: y.key },
+      });
+    }
+  }
+  return out;
+}
+
+/** At most this many pairs are spelled out in {@link describePeerScopeAmbiguities}. */
+const AMBIGUITIES_LISTED_MAX = 8;
+
+/**
+ * The error for a plugin whose provided scopes share endpoints, naming the
+ * plugin and the endpoints ({@link peerScopeAmbiguities}).
+ */
+export function describePeerScopeAmbiguities(
+  plugin: string,
+  ambiguities: readonly PeerScopeAmbiguity[],
+): string {
+  const listed = ambiguities
+    .slice(0, AMBIGUITIES_LISTED_MAX)
+    .map(
+      (a) =>
+        `"${a.first.endpoint}" (${a.first.scope}) and "${a.second.endpoint}" (${a.second.scope})`,
+    );
+  const more =
+    ambiguities.length > AMBIGUITIES_LISTED_MAX
+      ? `, and ${ambiguities.length - AMBIGUITIES_LISTED_MAX} more`
+      : '';
+  return `Plugin "${plugin}" declares endpoints that more than one of its peer scopes could match: ${listed.join('; ')}${more}. Each endpoint must belong to exactly one scope — move it to one scope, or narrow the patterns (a :param or a final * must not cover another scope's endpoint)`;
 }
 
 /**

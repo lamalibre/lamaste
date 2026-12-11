@@ -25,6 +25,7 @@ import {
   peerCallerOf,
   peerContextOf,
   peerRoute,
+  peerRouterMismatch,
   peerSurface,
 } from '../dist/agent/index.js';
 
@@ -429,5 +430,241 @@ test('a verifier that cannot verify yet: 503 before the body, the connection clo
   assert.equal(res.headers.connection, 'close');
   assert.equal(res.headers[RESPONDER_HEADER], undefined);
   assert.equal(counts.parsed, 0);
+  await app.close();
+});
+
+test('a target the relay would refuse is answered 400 before any route runs, the caller never verified', async () => {
+  const { app, counts, seen } = await provider(routes);
+  for (const url of [
+    '/peer/units/%2e%2e',
+    '/peer/units/.%2E',
+    '/peer/units/a%2Fb',
+    '/peer/units/a%5cb',
+    '/peer/units/%00',
+    '/peer/units/%C0%AE',
+    '/peer/units/1/',
+    '/peer//units/1',
+    '/peer/units/%25',
+  ]) {
+    // Signed for the very target where the signer allows it (it refuses
+    // most of these itself): the path rule runs before any assertion is read.
+    let assertion = 'unsigned';
+    try {
+      assertion = peerAssertion({ method: 'POST', path: url, endpoint: 'POST /units/:unitId' });
+    } catch {
+      // The signer refused the path too.
+    }
+    const res = await post(app, url, assertion);
+    assert.equal(res.statusCode, 400, url);
+    // Fastify answers a URL it cannot decode (`%C0%AE`) itself, before any
+    // hook; every other one is peerSurface's refusal before the body.
+    if (url !== '/peer/units/%C0%AE') {
+      assert.equal(res.json().error, 'Not a path on the peer surface', url);
+      assert.equal(res.headers.connection, 'close', url);
+    }
+  }
+  assert.equal(counts.verify, 0);
+  assert.equal(seen.parsed, 0);
+  // A legitimate target with encoded non-ASCII still reaches its route.
+  const url = '/peer/units/J%C3%BCrgen';
+  const ok = await post(
+    app,
+    url,
+    peerAssertion({ method: 'POST', path: url, endpoint: 'POST /units/:unitId' }),
+  );
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.json().unit, 'Jürgen');
+  await app.close();
+});
+
+// How a plain instance built with these options routes a 100-unit segment
+// and a case variant: what the relay's rule needs the router to do.
+async function routesAsTheRelay(options) {
+  const app = Fastify(options);
+  app.get('/units/:id', async () => 'param');
+  app.get('/units/*', async () => 'rest');
+  app.get('/Cases/x', async () => 'case');
+  const long = await app.inject({ method: 'GET', url: `/units/${'y'.repeat(100)}` });
+  const folded = await app.inject({ method: 'GET', url: '/cases/x' });
+  await app.close();
+  return long.body === 'param' && folded.statusCode === 404;
+}
+
+const REFUSED_ROUTERS = [
+  { caseSensitive: false },
+  { maxParamLength: 50 },
+  { routerOptions: { caseSensitive: false } },
+  { routerOptions: { maxParamLength: 99 } },
+  // A routerOptions object without the key: Fastify's router falls back to
+  // the top-level option, while initialConfig reports the default.
+  { maxParamLength: 30, routerOptions: {} },
+  { caseSensitive: false, routerOptions: {} },
+  { routerOptions: { maxParamLength: 30 }, maxParamLength: 300 },
+];
+const ACCEPTED_ROUTERS = [
+  {},
+  { maxParamLength: 500 },
+  { routerOptions: {} },
+  { routerOptions: { maxParamLength: 100 } },
+  { maxParamLength: 300, routerOptions: { maxParamLength: 300 } },
+];
+
+test('peerSurface refuses, on real instances, every router that reads paths otherwise than the relay', async () => {
+  const { verifier } = countingVerifier();
+  for (const options of REFUSED_ROUTERS) {
+    // The refusal is grounded: such a router really misroutes.
+    assert.equal(await routesAsTheRelay(options), false, `misroutes: ${JSON.stringify(options)}`);
+    const app = Fastify(options);
+    assert.match(peerRouterMismatch(app), /case-sensitive router|maxParamLength of at least 100/);
+    await assert.rejects(
+      app.register(peerSurface({ verifier })).ready(),
+      /case-sensitive router|maxParamLength of at least 100/,
+      JSON.stringify(options),
+    );
+    await app.close().catch(() => {});
+  }
+  for (const options of ACCEPTED_ROUTERS) {
+    assert.equal(await routesAsTheRelay(options), true, `routes: ${JSON.stringify(options)}`);
+    const app = Fastify(options);
+    assert.equal(peerRouterMismatch(app), null, JSON.stringify(options));
+    await app.register(peerSurface({ verifier }));
+    app.get(
+      '/peer/x',
+      peerRoute(async () => ({})),
+    );
+    await app.ready();
+    await app.close();
+  }
+});
+
+test('peerSurface refuses an instance that rewrites URLs, and a rewritten /peer target never routes', async () => {
+  const { verifier } = countingVerifier();
+  const app = Fastify({ rewriteUrl: (req) => req.url });
+  assert.match(peerRouterMismatch(app), /rewriteUrl/);
+  await assert.rejects(app.register(peerSurface({ verifier })).ready(), /rewriteUrl/);
+  await app.close().catch(() => {});
+  // Encapsulated: the check reads the root's options through the child.
+  const outer = Fastify({ rewriteUrl: (req) => req.url });
+  let seen = null;
+  outer.register(async (child) => {
+    seen = peerRouterMismatch(child);
+  });
+  await outer.ready();
+  assert.match(seen, /rewriteUrl/);
+  await outer.close();
+});
+
+test('peerSurface refuses handlers that answer before any hook: defaultRoute, onBadUrl, frameworkErrors', async () => {
+  const { verifier } = countingVerifier();
+  const custom = [
+    { defaultRoute: (_req, res) => res.end('X') },
+    { routerOptions: { defaultRoute: (_req, res) => res.end('X') } },
+    { routerOptions: { onBadUrl: (_path, _req, res) => res.end('X') } },
+    { frameworkErrors: (_err, _req, reply) => reply.send('X') },
+  ];
+  for (const options of custom) {
+    // Grounded: without the surface such a handler really answers /peer
+    // targets with no hook run.
+    const bare = Fastify(options);
+    bare.addHook('onRequest', async (_req, reply) => reply.code(403).send('guarded'));
+    // A parameter to decode: what makes a target undecodable.
+    bare.get('/peer/units/:id', async () => 'route');
+    const target =
+      options.frameworkErrors || options.routerOptions?.onBadUrl
+        ? '/peer/units/%zz'
+        : '/peer/nothing';
+    const answered = await bare.inject({ method: 'GET', url: target });
+    assert.notEqual(answered.statusCode, 403, `unguarded: ${JSON.stringify(Object.keys(options))}`);
+    await bare.close();
+
+    const app = Fastify(options);
+    assert.match(peerRouterMismatch(app), /defaultRoute or onBadUrl|frameworkErrors/);
+    await assert.rejects(
+      app.register(peerSurface({ verifier })).ready(),
+      /defaultRoute or onBadUrl|frameworkErrors/,
+    );
+    await app.close().catch(() => {});
+  }
+});
+
+test('every /peer target without a route is 404 after the guard, whatever not-found handler the app set', async () => {
+  const { verifier } = countingVerifier();
+  const app = Fastify();
+  // A not-found handler set before the surface, answering 200.
+  app.setNotFoundHandler(async () => ({ handledBy: 'app' }));
+  await app.register(peerSurface({ verifier }));
+  app.post(
+    '/peer/units/:id',
+    peerRoute(async () => ({})),
+  );
+  await app.ready();
+  try {
+    for (const [method, url] of [
+      ['GET', '/peer/nothing'],
+      ['POST', '/peer/units'],
+      ['GET', '/peer/units/u1'],
+      ['DELETE', '/peer/units/u1/x'],
+      ['OPTIONS', '/peer/nothing'],
+    ]) {
+      const res = await app.inject({ method, url, payload: method === 'GET' ? undefined : '{}' });
+      assert.equal(res.statusCode, 404, `${method} ${url}`);
+      assert.deepEqual(res.json(), { error: 'Not found' }, `${method} ${url}`);
+    }
+    // `/peer` and `/peer/` are no provider path: refused by the guard.
+    assert.equal((await app.inject({ method: 'GET', url: '/peer' })).statusCode, 400);
+    assert.equal((await app.inject({ method: 'GET', url: '/peer/' })).statusCode, 400);
+    // Undecodable: Fastify's own answer, never a handler of the app's.
+    const bad = await app.inject({ method: 'GET', url: '/peer/units/%zz' });
+    assert.equal(bad.statusCode, 400);
+    // Outside /peer the app's not-found handler still answers.
+    assert.deepEqual((await app.inject({ method: 'GET', url: '/elsewhere' })).json(), {
+      handledBy: 'app',
+    });
+    assert.equal(verifier.counts?.verify ?? 0, 0);
+  } finally {
+    await app.close();
+  }
+});
+
+test('a child cannot spoof the options slot: a second fastify.options symbol or a redefined one is refused', async () => {
+  const { verifier } = countingVerifier();
+  const decorated = Fastify({ rewriteUrl: (req) => req.url });
+  let seen = null;
+  decorated.register(async (child) => {
+    child.decorate(Symbol('fastify.options'), { routerOptions: {} });
+    seen = peerRouterMismatch(child);
+    await assert.rejects(child.register(peerSurface({ verifier })), /cannot read/);
+  });
+  await decorated.ready().catch(() => {});
+  assert.match(seen, /cannot read this Fastify version's router options/);
+  await decorated.close().catch(() => {});
+
+  const redefined = Fastify({ rewriteUrl: (req) => req.url });
+  redefined.register(async (child) => {
+    let real = null;
+    for (let o = child; o && !real; o = Object.getPrototypeOf(o)) {
+      real = Object.getOwnPropertySymbols(o).find((s) => s.description === 'fastify.options');
+    }
+    Object.defineProperty(child, real, { value: { routerOptions: {} } });
+    seen = peerRouterMismatch(child);
+  });
+  await redefined.ready();
+  assert.match(seen, /cannot read this Fastify version's router options/);
+  await redefined.close();
+});
+
+test('an instance of another Fastify version is refused naming both versions, never as a custom handler', async () => {
+  const app = Fastify();
+  // Another copy or version of Fastify: the same instance, read through an
+  // object reporting another version (an instance does not lead back to its
+  // module, so a second copy cannot be loaded here).
+  const other = Object.create(app, { version: { value: '5.0.0-other' } });
+  const problem = peerRouterMismatch(other);
+  assert.match(problem, /Fastify 5\.0\.0-other/);
+  assert.match(problem, new RegExp(`lamaste's is ${app.version.replace(/\./g, '\\.')}`));
+  assert.match(problem, /Dedupe fastify/);
+  assert.doesNotMatch(problem, /custom defaultRoute/);
+  // The same version: accepted.
+  assert.equal(peerRouterMismatch(app), null);
   await app.close();
 });

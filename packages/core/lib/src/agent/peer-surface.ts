@@ -23,8 +23,11 @@
  *   allowlisted `/units/:unitId` never runs the provider's `/units/export`,
  *   which the same path matches as a parameter.
  * - **Fails closed.** {@link peerSurface} adds an `onRequest` hook for
- *   everything under `/peer`: a request that reaches a route `peerRoute`
- *   does not wrap (or none) is answered 404 before any handler runs.
+ *   everything under `/peer`: a target the relay would have refused
+ *   (`peerRequestPathProblem`: an empty or dot segment, an escaped
+ *   unreserved character, a backslash, `%2F`, `;`, a control character, …) is answered 400, and a
+ *   request that reaches a route `peerRoute` does not wrap (or none) 404,
+ *   before any handler runs.
  *   Register `peerSurface` before the `/peer` routes.
  * - **Every answer is signed** (`X-Lamalibre-Responder`, the `-` form — the
  *   relay streams it): `peerRoute` gives its route an `onSend` hook, so a
@@ -36,6 +39,7 @@
  * so an agent half bundles this with its own Fastify.
  */
 
+import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { RESPONDER_HEADER } from '../caller-assertion.js';
@@ -43,10 +47,12 @@ import type { PeerCallerIdentity, VerifiedCallerAssertion } from '../caller-asse
 import {
   AGENT_HALF_PEERS_EVENTS_PULL_PATH,
   AGENT_HALF_PEERS_PATH,
+  PEER_PATH_SEGMENT_MAX_LENGTH,
   PEER_PROTOCOL_VERSION,
   peerEndpointAdmitsRoute,
+  peerRequestPathProblem,
 } from '../peers.js';
-import { isUnderAgentHalfPeer } from '../user-surface.js';
+import { AGENT_HALF_PEER_PREFIX, isUnderAgentHalfPeer } from '../user-surface.js';
 import { adminAnswer } from './admin-handlers.js';
 import type { AgentHookRequest, AgentHookResponse } from './admin-handlers.js';
 import type { CallerAssertionVerifier } from './app-plugins.js';
@@ -76,8 +82,9 @@ export interface PeerRouteSettings {
   /**
    * The scope (or scopes) this route's endpoint belongs to: a call made
    * under another scope is refused (403) before the body is read — so a
-   * handler serves only the scope it was written for, even when two scopes
-   * declare the same endpoint.
+   * handler serves only the scope it was written for. (Since 5.0 the
+   * relay refuses a manifest that declares one endpoint under two scopes,
+   * so one scope is enough; a list stays accepted.)
    */
   readonly scope?: string | readonly string[] | undefined;
 }
@@ -108,6 +115,8 @@ const surfaces = new WeakMap<object, PeerSurfaceOptions>();
  * this module hands out, which names that call's own hooks.
  */
 const PEER_ROUTE_CONFIG_KEY = 'lamastePeerRoute';
+/** Marks the surface's own `/peer` catch-all, the one `/peer` route not made by peerRoute(). */
+const PEER_CATCH_ALL_KEY = Symbol('lamaste.peerCatchAll');
 interface PeerRouteHooks {
   readonly onRequest: object;
   readonly onSend: object;
@@ -170,6 +179,156 @@ async function refuseBeforeBody(
   if (hasRequestBody(request)) void reply.header('connection', 'close');
   await reply.code(status).send(body);
   return reply;
+}
+
+/**
+ * Why a request target under the peer surface is not one the relay could
+ * have forwarded: not literally `/peer/…`, or a provider-relative path
+ * {@link peerRequestPathProblem} refuses. Null when it is one.
+ */
+function peerSurfacePathProblem(url: string): string | null {
+  if (!url.startsWith(`${AGENT_HALF_PEER_PREFIX}/`)) return 'not_origin_form';
+  return peerRequestPathProblem(url.slice(AGENT_HALF_PEER_PREFIX.length));
+}
+
+/**
+ * The options a Fastify instance built its router from (`routerOptions` as
+ * Fastify completed them, `rewriteUrl`), or null when they cannot be read
+ * with certainty. Fastify does not expose them: they are read from the
+ * instance's `fastify.options` slot, where Fastify 5 stores the object it
+ * hands its router — through the prototype chain, as an encapsulated
+ * instance inherits it. Every slot so described anywhere on the chain is
+ * collected: more than one symbol, or one symbol holding another object at
+ * some level (a child that decorated or redefined it), is refused rather
+ * than read.
+ */
+function routerInputOf(fastify: object): Record<string, unknown> | null {
+  const symbols = new Set<symbol>();
+  const values = new Set<unknown>();
+  for (let o: object | null = fastify; o !== null; o = Object.getPrototypeOf(o) as object | null) {
+    for (const symbol of Object.getOwnPropertySymbols(o)) {
+      if (symbol.description !== 'fastify.options') continue;
+      symbols.add(symbol);
+      const descriptor = Object.getOwnPropertyDescriptor(o, symbol);
+      // An accessor could answer differently each time: not read.
+      if (!descriptor || !('value' in descriptor)) return null;
+      values.add(descriptor.value);
+    }
+  }
+  if (symbols.size !== 1 || values.size !== 1) return null;
+  const [value] = values;
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+}
+
+/**
+ * The source of Fastify's own `defaultRoute` and `onBadUrl`, and the
+ * version of the Fastify they were read from, read once from an instance
+ * made for it: a handler the application supplied instead runs outside
+ * every hook, so the guard could not refuse a `/peer` target there.
+ *
+ * The reference is made with this library's Fastify, and an application's
+ * instance does not lead back to the module that made it, so its own
+ * defaults cannot be read. The source of the defaults is only comparable
+ * for one Fastify version: the caller compares versions first.
+ */
+interface DefaultRouterHandlers {
+  readonly version: string;
+  readonly defaultRoute: string;
+  readonly onBadUrl: string;
+}
+let fastifyDefaultHandlers: DefaultRouterHandlers | null | undefined;
+function defaultRouterHandlers(): DefaultRouterHandlers | null {
+  if (fastifyDefaultHandlers === undefined) {
+    const reference = Fastify({ logger: false });
+    const router = routerInputOf(reference)?.['routerOptions'] as
+      | Record<string, unknown>
+      | undefined;
+    fastifyDefaultHandlers =
+      typeof router?.['defaultRoute'] === 'function' &&
+      typeof router['onBadUrl'] === 'function' &&
+      typeof reference.version === 'string'
+        ? {
+            version: reference.version,
+            defaultRoute: String(router['defaultRoute']),
+            onBadUrl: String(router['onBadUrl']),
+          }
+        : null;
+    void reference.close();
+  }
+  return fastifyDefaultHandlers;
+}
+
+/** Why one set of router settings reads paths otherwise than the relay, or null. */
+function routerSettingsProblem(caseSensitive: unknown, maxParamLength: unknown): string | null {
+  if (caseSensitive !== true) {
+    return 'peerSurface needs a case-sensitive router (Fastify caseSensitive: true, the default)';
+  }
+  if (typeof maxParamLength !== 'number' || maxParamLength < PEER_PATH_SEGMENT_MAX_LENGTH) {
+    return `peerSurface needs a router maxParamLength of at least ${PEER_PATH_SEGMENT_MAX_LENGTH} (Fastify's default), the longest segment the relay admits`;
+  }
+  return null;
+}
+
+/**
+ * Why an instance's router would read a path otherwise than the relay
+ * matched it, or null. The relay matches case-sensitively, admits segments
+ * up to {@link PEER_PATH_SEGMENT_MAX_LENGTH} decoded code units, and
+ * forwards the target as it matched it: a router that folds case, gives up
+ * on a shorter parameter (and falls back to a `*` sibling), or an instance
+ * that rewrites URLs before routing (`rewriteUrl`) would run another
+ * endpoint than the one asserted.
+ *
+ * Read from what the router was built with (Fastify's own completed
+ * `routerOptions`: a key the caller's `routerOptions` lacks falls back to
+ * the top-level option), and — so that a Fastify that completes them
+ * otherwise cannot pass unseen — both `initialConfig` readings must pass
+ * too: its `routerOptions` and its top-level options. A Fastify whose
+ * router input cannot be read is refused.
+ */
+export function peerRouterMismatch(fastify: FastifyInstance): string | null {
+  const input = routerInputOf(fastify);
+  const router = input?.['routerOptions'];
+  if (input === null || typeof router !== 'object' || router === null) {
+    return "peerSurface cannot read this Fastify version's router options, so it cannot prove its router matches paths as the relay does";
+  }
+  if (input['rewriteUrl'] !== undefined && input['rewriteUrl'] !== null) {
+    return 'peerSurface refuses an instance with rewriteUrl: the relay asserts the target it matched, and a rewrite would route another one';
+  }
+  const built = router as Record<string, unknown>;
+  // An unmatched or undecodable target is answered by the router's
+  // defaultRoute / onBadUrl (or frameworkErrors) before any hook runs: the
+  // application's own would answer `/peer` targets unguarded.
+  const defaults = defaultRouterHandlers();
+  if (defaults === null) {
+    return "peerSurface cannot read Fastify's own defaultRoute and onBadUrl, so it cannot prove this instance answers unmatched targets after its hooks";
+  }
+  const version: unknown = (fastify as { version?: unknown }).version;
+  if (version !== defaults.version) {
+    return `peerSurface needs the application and @lamalibre/lamaste to share one Fastify: the instance runs Fastify ${String(version)}, @lamalibre/lamaste's is ${defaults.version}, so its defaultRoute and onBadUrl cannot be told from custom ones. Dedupe fastify (one version in the application's tree, e.g. npm dedupe)`;
+  }
+  if (
+    String(built['defaultRoute']) !== defaults.defaultRoute ||
+    String(built['onBadUrl']) !== defaults.onBadUrl
+  ) {
+    return "peerSurface refuses a custom defaultRoute or onBadUrl: they answer requests before any hook runs, so the peer surface's guard could not refuse a /peer target there";
+  }
+  if (input['frameworkErrors'] !== undefined && input['frameworkErrors'] !== null) {
+    return "peerSurface refuses frameworkErrors: it answers undecodable targets before any hook runs, so the peer surface's guard could not refuse a /peer target there";
+  }
+  const config = (fastify.initialConfig ?? {}) as Record<string, unknown>;
+  const configured = (config['routerOptions'] ?? {}) as Record<string, unknown>;
+  return (
+    // find-my-way's own defaults: case-sensitive, 100.
+    routerSettingsProblem(built['caseSensitive'] ?? true, built['maxParamLength'] ?? 100) ??
+    routerSettingsProblem(
+      configured['caseSensitive'] ?? true,
+      configured['maxParamLength'] ?? PEER_PATH_SEGMENT_MAX_LENGTH,
+    ) ??
+    routerSettingsProblem(
+      config['caseSensitive'] ?? true,
+      config['maxParamLength'] ?? PEER_PATH_SEGMENT_MAX_LENGTH,
+    )
+  );
 }
 
 /** What Fastify's `printRoutes()` answers for an instance with no route. */
@@ -259,6 +418,10 @@ export function createPeerAdminHandler(opts: PeerSurfaceOptions): {
  * Register the peer surface on a Fastify instance — not encapsulated, so its
  * guard covers every `/peer` route of the instance: `fastify.register(peerSurface(opts))`.
  *
+ * **Its router must read paths as the relay does:** case-sensitive, and
+ * parameters up to `PEER_PATH_SEGMENT_MAX_LENGTH` (Fastify's defaults) —
+ * registering it on an instance configured otherwise fails.
+ *
  * **Register it before any `/peer` route.** Fastify gives a hook only to
  * the contexts created after it, so a `/peer` route registered earlier would
  * be out of the guard's reach: registering it after one fails (and when the
@@ -271,6 +434,8 @@ export function createPeerAdminHandler(opts: PeerSurfaceOptions): {
 export function peerSurface(opts: PeerSurfaceOptions): (fastify: FastifyInstance) => Promise<void> {
   const admin = createPeerAdminHandler(opts);
   const plugin = async (fastify: FastifyInstance): Promise<void> => {
+    const mismatch = peerRouterMismatch(fastify);
+    if (mismatch !== null) throw new Error(mismatch);
     const existing = routedPaths(fastify.printRoutes());
     if (existing === null) {
       throw new Error("peerSurface could not read the instance's routes; register it first");
@@ -285,6 +450,9 @@ export function peerSurface(opts: PeerSurfaceOptions): (fastify: FastifyInstance
 
     fastify.addHook('onRoute', (route) => {
       if (!isUnderAgentHalfPeer(route.url ?? '')) return;
+      if ((route.config as Record<symbol, unknown> | undefined)?.[PEER_CATCH_ALL_KEY] === true) {
+        return;
+      }
       const token = routeTokenOf(route.config);
       if (!token) {
         throw new Error(
@@ -303,11 +471,46 @@ export function peerSurface(opts: PeerSurfaceOptions): (fastify: FastifyInstance
     });
 
     fastify.addHook('onRequest', async (request, reply) => {
+      // Refused at start too; a rewrite added some other way still never
+      // routes a target the relay did not match.
+      const originalUrl = (request.raw as { originalUrl?: unknown }).originalUrl;
+      if (
+        typeof originalUrl === 'string' &&
+        originalUrl !== request.url &&
+        (isUnderAgentHalfPeer(originalUrl) || isUnderAgentHalfPeer(request.url))
+      ) {
+        await refuseBeforeBody(request, reply, 400, { error: 'Not a path on the peer surface' });
+        return;
+      }
       if (!isUnderAgentHalfPeer(request.url)) return;
+      // The relay refuses such a target before matching; refused here too,
+      // before any route's hook, so no path the relay would not have matched
+      // reaches a handler — whoever sent it to the loopback port.
+      if (peerSurfacePathProblem(request.url) !== null) {
+        await refuseBeforeBody(request, reply, 400, { error: 'Not a path on the peer surface' });
+        return;
+      }
       if (!routeTokenOf(request.routeOptions.config)) {
         await refuseBeforeBody(request, reply, 404, { error: 'Not found' });
       }
     });
+
+    // Every `/peer` target the application has no route for is answered here
+    // — 404, after the guard — so none reaches the router's defaultRoute or
+    // a not-found handler, and an endpoint declared without a route is 404.
+    // A route of the application's is more specific and wins; a parameter
+    // too long for the router falls back here rather than to another route.
+    const notFound = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+      await refuseBeforeBody(request, reply, 404, { error: 'Not found' });
+    };
+    for (const url of [AGENT_HALF_PEER_PREFIX, `${AGENT_HALF_PEER_PREFIX}/*`]) {
+      fastify.route({
+        method: [...fastify.supportedMethods],
+        url,
+        config: { [PEER_CATCH_ALL_KEY]: true },
+        handler: notFound,
+      });
+    }
 
     // Lamaste's routes take their bodies as received: the body hash is signed.
     await fastify.register(async (child: FastifyInstance) => {

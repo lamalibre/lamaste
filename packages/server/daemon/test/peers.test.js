@@ -1046,3 +1046,93 @@ test('routes: admin only, the body checked at the route, refusals with their cod
     await app.close();
   }
 });
+
+test('one scope per endpoint: an overlapping install is refused; an installed provider that overlaps is not served', async () => {
+  // A new install whose scopes share an endpoint: refused, naming the plugin and the endpoints.
+  const overlapping = {
+    provides: {
+      'amb:read': { description: 'Read', endpoints: [{ method: 'GET', path: '/units/:unitId' }] },
+      'amb:admin': { description: 'Admin', endpoints: [{ method: 'GET', path: '/units/export' }] },
+    },
+  };
+  await npm.publish('@lamalibre/amb-server', '1.0.0', {
+    'lamaste-plugin.json': JSON.stringify(manifest('amb', '1.0.0', overlapping)),
+  });
+  await assert.rejects(lib.installPlugin('@lamalibre/amb-server', logger), (err) => {
+    assert.equal(err.statusCode, 400);
+    assert.match(err.message, /Plugin "amb"/);
+    // Scopes in sorted order: amb:admin before amb:read.
+    assert.match(
+      err.message,
+      /"GET \/units\/export" \(amb:admin\) and "GET \/units\/:unitId" \(amb:read\)/,
+    );
+    return true;
+  });
+  assert.equal(await lib.findPlugin('amb'), null);
+
+  // A provider installed before the rule, whose stored declaration overlaps
+  // (written here as an older relay would have stored it), approved: its
+  // scopes are withheld, the consumer's edge is pending, its call refused.
+  const db = await lib.getStateDb();
+  const { peers: storedPeers } = db.prepare('SELECT peers FROM plugins WHERE name = ?').get('dir');
+  const ambiguous = JSON.parse(storedPeers);
+  ambiguous.provides['dir:export'] = {
+    description: 'Export',
+    majors: [1],
+    endpoints: [{ method: 'GET', path: '/units/export' }],
+    events: [],
+  };
+  db.prepare('UPDATE plugins SET peers = ? WHERE name = ?').run(JSON.stringify(ambiguous), 'dir');
+  try {
+    lib.invalidatePeers(logger);
+    await approve('dir');
+    lib.invalidatePeers(logger);
+    const view = await lib.peersView();
+    const edge = view.shelves
+      .flatMap((s) => s.edges)
+      .find((e) => e.consumer === 'leave' && e.scope === 'dir:read');
+    assert.equal(edge.state, 'pending');
+    assert.equal(edge.reason, 'provider_ambiguous');
+    await waitFor(
+      () =>
+        halves.leave.peers.edges().consumes.find((e) => e.scope === 'dir:read')?.reason ===
+        'provider_ambiguous',
+      'leave sees its provider withheld',
+      10_000,
+    );
+    await assert.rejects(
+      halves.leave.peers.json('dir:read', 'GET', '/units/7'),
+      (err) => err.code === 'not_granted' && err.status === 403,
+    );
+    // Named at start-up, with the endpoints.
+    const errors = [];
+    const named = await lib.reportAmbiguousPeerProviders({
+      ...logger,
+      error: (obj, msg) => errors.push({ obj, msg }),
+    });
+    assert.deepEqual(named, ['dir']);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].obj.plugin, 'dir');
+    assert.deepEqual(errors[0].obj.endpoints, [
+      ['dir:export GET /units/export', 'dir:read GET /units/:unitId'],
+    ]);
+    assert.match(errors[0].msg, /None of its scopes is served/);
+  } finally {
+    db.prepare('UPDATE plugins SET peers = ? WHERE name = ?').run(storedPeers, 'dir');
+    lib.invalidatePeers(logger);
+    await approve('dir');
+    lib.invalidatePeers(logger);
+  }
+  assert.deepEqual(await lib.reportAmbiguousPeerProviders(logger), []);
+  await waitFor(
+    async () => {
+      try {
+        return (await halves.leave.peers.json('dir:read', 'GET', '/units/5')).unit === '5';
+      } catch {
+        return false;
+      }
+    },
+    'served again',
+    10_000,
+  );
+});

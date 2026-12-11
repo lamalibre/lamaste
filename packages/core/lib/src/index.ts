@@ -491,6 +491,13 @@ export {
   parsePeerEndpointKey,
   matchPeerEndpoint,
   peerEndpointAdmitsRoute,
+  PEER_PATH_PROBLEMS,
+  PEER_PATH_SEGMENT_MAX_LENGTH,
+  peerRequestPathProblem,
+  peerPatternsOverlap,
+  peerEndpointsOverlap,
+  peerScopeAmbiguities,
+  describePeerScopeAmbiguities,
   normalizePeersBlock,
   peersDiff,
   peersBreaks,
@@ -511,6 +518,8 @@ export type {
   PeersDiff,
   PeerUsedEdge,
   PeerBreak,
+  PeerPathProblem,
+  PeerScopeAmbiguity,
 } from './peers.js';
 
 // Peer events: the wire contract of the outbox, the relay and the inbox

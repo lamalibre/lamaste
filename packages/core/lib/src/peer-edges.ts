@@ -42,7 +42,8 @@ export const PEER_EDGES_ANSWER_MAX_BYTES = 256 * 1024;
  * Why a consumed scope is not effective. `not_granted`: no applied shelf
  * grants it. The others: an applied grant is pending because the provider
  * is not installed, does not provide the scope (in its approved version),
- * is disabled or not approved, or the majors do not meet; or — for the
+ * is disabled or not approved, declares an endpoint under two of its
+ * scopes (`provider_ambiguous`), or the majors do not meet; or — for the
  * moment before its channel closes — the consumer itself was disabled.
  * A newer relay may name a reason not listed here.
  */
@@ -53,6 +54,7 @@ export const PEER_EDGE_REASONS = [
   'provider_disabled',
   'provider_not_approved',
   'major_mismatch',
+  'provider_ambiguous',
   'consumer_disabled',
 ] as const;
 
