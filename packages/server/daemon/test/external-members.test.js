@@ -661,10 +661,39 @@ test('registry tokens: revoked when no sign-in client of the registry admits the
   }
 });
 
+/**
+ * The reload touch's timer, run by the test: it records what was scheduled
+ * and fires it — waiting for the touch — only when told to, so no assertion
+ * depends on how fast the machine is.
+ */
+function manualTouchTimers() {
+  let pending = null;
+  return {
+    set(fire, ms) {
+      pending = { fire, ms };
+      return pending;
+    },
+    clear(handle) {
+      if (pending === handle) pending = null;
+    },
+    get pending() {
+      return pending;
+    },
+    async fire() {
+      const scheduled = pending;
+      assert.ok(scheduled, 'a touch is scheduled');
+      pending = null;
+      await scheduled.fire();
+    },
+  };
+}
+
 test('every write of users.yml is touched once Authelia’s reload cooldown has passed — a hand edit gets the owned groups back', async () => {
+  const timers = manualTouchTimers();
   lib.setAutheliaForTests({
     usersFile,
-    touchDelayMs: 20,
+    touchDelayMs: lib.USERS_FILE_TOUCH_DELAY_MS,
+    touchTimers: timers,
     restart: async () => {
       restarts += 1;
     },
@@ -672,13 +701,22 @@ test('every write of users.yml is touched once Authelia’s reload cooldown has 
   });
   try {
     await lib.syncDomainAccess({ logger: quietLog });
+    if (timers.pending) await timers.fire();
     const { ino: first } = await stat(usersFile);
     await lib.writeUsers({ users: await usersNow() });
     const { ino: written } = await stat(usersFile);
     assert.notEqual(written, first, 'written by a rename');
-    await settle(80);
+    assert.equal(timers.pending?.ms, lib.USERS_FILE_TOUCH_DELAY_MS, 'a touch after the cooldown');
+    // Another write before it fires: one touch, after the last write.
+    const firstTouch = timers.pending;
+    await lib.writeUsers({ users: await usersNow() });
+    const { ino: rewritten } = await stat(usersFile);
+    assert.notEqual(timers.pending, firstTouch, 'the earlier touch is replaced');
+    assert.equal((await stat(usersFile)).ino, rewritten, 'nothing touched before the timer fires');
+    await timers.fire();
     const { ino: touched } = await stat(usersFile);
-    assert.notEqual(touched, written, 'written again: Authelia reloads after its cooldown');
+    assert.notEqual(touched, rewritten, 'written again: Authelia reloads after its cooldown');
+    assert.equal(timers.pending, null, 'the touch schedules no other');
     // Changed by something else meanwhile (a hand edit dropping a group of
     // Lamaste's): touched all the same, the edit kept, the group back.
     await lib.writeUsers({ users: await usersNow() });
@@ -687,7 +725,7 @@ test('every write of users.yml is touched once Authelia’s reload cooldown has 
     changed.users.onur.groups = [];
     await writeFile(usersFile, yaml.dump(changed));
     const { ino: theirs } = await stat(usersFile);
-    await settle(80);
+    await timers.fire();
     assert.notEqual((await stat(usersFile)).ino, theirs);
     assert.equal((await usersNow()).onur.displayname, 'Onur V');
     assert.deepEqual(await groupsOf('onur'), [MEMBER]);
