@@ -1238,17 +1238,27 @@ export type {
 } from './invitations.js';
 
 // Panel TLS: verify the panel in the handshake, before a client certificate goes out
+export { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from './panel-tls.js';
 export {
-  CURL_DEFERRED_VERIFY_FIRST,
-  CURL_DEFERRED_VERIFY_FIXED,
-  CURL_OPENSSL_FAMILY,
+  CURL_PROBE_PROTOCOLS,
+  CURL_PROBE_VERSION,
+  CURL_UPSTREAM_FIX,
+  CURL_VERDICT_TTL_MS,
   CurlTlsRefusedError,
   assertCurlVerifiesInHandshake,
-  curlClientCertificateRefusal,
-  fetchPanelCertificate,
-  isIpPanelUrl,
-  panelKeyPinOf,
+  curlProbeRefusal,
+  curlProbeVerdict,
   parseCurlVersion,
+  probeCurl,
+  readProbeTrace,
   resetCurlTlsVerdicts,
-} from './panel-tls.js';
-export type { CurlVersionInfo } from './panel-tls.js';
+  resolveCurlBinary,
+} from './curl-probe.js';
+export type {
+  CurlProbeOutcome,
+  CurlProbeProblem,
+  CurlProbeProtocol,
+  CurlProbeResult,
+  CurlVerdictOptions,
+  CurlVersionInfo,
+} from './curl-probe.js';

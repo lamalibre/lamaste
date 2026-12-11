@@ -26,12 +26,8 @@
 import { X509Certificate, randomBytes } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import {
-  assertCurlVerifiesInHandshake,
-  fetchPanelCertificate,
-  isIpPanelUrl,
-  panelKeyPinOf,
-} from '../panel-tls.js';
+import { assertCurlVerifiesInHandshake } from '../curl-probe.js';
+import { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from '../panel-tls.js';
 import type { AgentConfig } from './config.js';
 import { updateAgentConfig } from './converge.js';
 
@@ -120,7 +116,7 @@ export async function authenticatedPanelCurlTls(
   source: PanelPinSource | null | undefined,
   dir: string,
 ): Promise<PanelCurlTls> {
-  await assertCurlVerifiesInHandshake();
+  await assertCurlVerifiesInHandshake('curl', { stateDir: dir });
   const pin = pinOf(source);
   const pinArgs = pin ? ['--pinnedpubkey', `sha256//${pin}`] : [];
   if (!isIpPanelUrl(url)) return { args: pinArgs, certificate: null, cleanup: async () => {} };

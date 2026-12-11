@@ -15,13 +15,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execa } from 'execa';
 
-import { CurlTlsRefusedError, curlClientCertificateRefusal } from '@lamalibre/lamaste';
+import { CurlTlsRefusedError, probeCurl } from '@lamalibre/lamaste';
 import { fetchPanelKeyPin, normalizePin, panelNeedsPin, panelTlsArgs } from '../src/panel-tls.js';
 
 const PIN = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
 
 /** On a curl that verifies only after the handshake, every call is refused before it runs. */
-const CURL_REFUSAL = curlClientCertificateRefusal((await execa('curl', ['-V'])).stdout);
+const CURL_REFUSAL = (await probeCurl('curl')).refusal;
 async function refusedOnThisCurl(call) {
   if (CURL_REFUSAL === null) return false;
   await assert.rejects(

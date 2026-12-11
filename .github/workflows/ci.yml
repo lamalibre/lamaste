@@ -44,9 +44,9 @@ jobs:
 
   # Lamaste's clients verify the panel inside the TLS handshake, before they
   # present a client certificate. Which curl and OpenSSL a runner has decides
-  # whether curl may be given the certificate at all (core `panel-tls.ts`:
-  # curl 8.17.0 up to 8.24.0 with OpenSSL verifies only after the handshake
-  # and is refused), so these tests run where both answers occur: Ubuntu
+  # whether curl may be given the certificate at all (core `curl-probe.ts`
+  # watches it: curl 8.17–8.23 with OpenSSL presents the certificate before
+  # verifying and is refused), so these tests run where both answers occur: Ubuntu
   # 24.04 (curl 8.5.0), Ubuntu 26.04 (curl 8.18.0) and macOS. The listeners
   # standing in for an impostor record any client certificate from their own
   # TLS trace and must record none.
@@ -54,8 +54,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-26.04, macos-latest]
+        include:
+          # What the curl probe must find on each runner's own curl:
+          # 24.04's 8.5.0 and macOS's verify in the handshake; 26.04's
+          # 8.18.0 (OpenSSL, without upstream 22a680d) presents the client
+          # certificate first and is refused.
+          - os: ubuntu-24.04
+            expect: pass
+          - os: ubuntu-26.04
+            expect: refuse
+          - os: macos-latest
+            expect: pass
     runs-on: ${{ matrix.os }}
+    env:
+      LAMASTE_EXPECT_CURL_PROBE: ${{ matrix.expect }}
 
     steps:
       - name: Checkout
@@ -79,8 +91,8 @@ jobs:
       - name: Build the core library and the SDKs
         run: npm run build -w packages/core/lib -w packages/sdks/tickets -w packages/sdks/identity
 
-      - name: Core (the curl rule, fetching a panel certificate through its pin)
-        run: node --test test/panel-tls.test.js
+      - name: Core (the curl probe, fetching a panel certificate through its pin, the Node canary)
+        run: node --test test/curl-probe.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js
         working-directory: packages/core/lib
 
       - name: lamaste-server (curl with the admin certificate)
@@ -101,9 +113,22 @@ jobs:
           npm test -w packages/sdks/identity
 
   desktop-curl-tls:
-    # The desktop's twin of the curl rule must agree with core's on the
-    # shared cases (core/lib/test/fixtures/curl-tls-cases.json).
-    runs-on: macos-latest
+    # The desktop's twin of the curl probe must agree with core's on the
+    # shared cases (core/lib/test/fixtures/curl-probe-cases.json) and reach
+    # the same verdict on each runner's own curl.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            expect: pass
+          - os: ubuntu-26.04
+            expect: refuse
+          - os: macos-latest
+            expect: pass
+    runs-on: ${{ matrix.os }}
+    env:
+      LAMASTE_EXPECT_CURL_PROBE: ${{ matrix.expect }}
 
     steps:
       - name: Checkout
@@ -117,6 +142,16 @@ jobs:
         with:
           workspaces: packages/clients/desktop/src-tauri
 
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
       - name: Frontend directory for tauri::generate_context!
         # The tests use no page; the macro only needs tauri.conf.json's
         # frontendDist to exist at compile time.
@@ -124,6 +159,6 @@ jobs:
           mkdir -p packages/clients/desktop/dist
           echo '<!doctype html><title>test</title>' > packages/clients/desktop/dist/index.html
 
-      - name: The curl rule and the panel TLS arguments
-        run: cargo test --locked -- curl_tls panel_tls
+      - name: The curl probe and the panel TLS arguments
+        run: cargo test --locked -- --nocapture curl_tls panel_tls
         working-directory: packages/clients/desktop/src-tauri

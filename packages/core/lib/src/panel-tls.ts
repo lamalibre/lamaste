@@ -12,161 +12,22 @@
  * handshake:
  *
  * - **curl** verifies in the handshake when it checks the server against a
- *   CA (`--cacert`, or the system's CAs) — except curl 8.17.0 up to (not
- *   including) 8.24.0 built with OpenSSL or a library curl drives through
- *   the same code (LibreSSL, BoringSSL, AWS-LC, quictls): those let the
- *   handshake complete and check the result afterwards
- *   ({@link curlClientCertificateRefusal}). `-k` and `--pinnedpubkey` are
- *   both checked after the handshake on every version, so a panel at its IP
+ *   CA (`--cacert`, or the system's CAs) — except curl 8.17.0 up to 8.23.x
+ *   built with OpenSSL or a library curl drives the same way, which lets
+ *   the handshake complete and checks afterwards. Whether the curl in use
+ *   does is not read from its version but watched (`./curl-probe.ts`,
+ *   `assertCurlVerifiesInHandshake`). `-k` and `--pinnedpubkey` are both
+ *   checked after the handshake on every version, so a panel at its IP
  *   address is verified with its own certificate as the CA, fetched through
  *   the pinned key on a connection that presents no certificate
  *   ({@link fetchPanelCertificate}).
  * - **Node's TLS client** checks the server after the handshake, always;
  *   that is a known residual of the Node SDKs (see the CHANGELOG).
- *
- * A distribution that backports curl's fix without changing the version is
- * still refused: the version is all this check can read. Whether a given
- * curl verifies in the handshake shows when a listener with another
- * certificate is never handed the client certificate (the server CLI's
- * `panel-api.test.js` checks exactly that against the curl it runs).
  */
 
-import { execFile } from 'node:child_process';
 import { X509Certificate, createHash } from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
-
-/** The first curl release whose OpenSSL backend verifies after the handshake. */
-export const CURL_DEFERRED_VERIFY_FIRST = '8.17.0';
-/** The first curl release that verifies in the handshake again. */
-export const CURL_DEFERRED_VERIFY_FIXED = '8.24.0';
-
-/**
- * The TLS libraries curl drives through its OpenSSL backend, as `curl -V`
- * names them (`OpenSSL/3.5.5`, `LibreSSL/3.3.6`, `BoringSSL`, `AWS-LC/1.40`,
- * `quictls/3.1.4`).
- */
-export const CURL_OPENSSL_FAMILY = [
-  'OpenSSL',
-  'LibreSSL',
-  'BoringSSL',
-  'AWS-LC',
-  'quictls',
-] as const;
-
-/** What `curl -V` says about the library and its TLS backends. */
-export interface CurlVersionInfo {
-  /** libcurl's version, `[major, minor, patch]`, or null when unreadable. */
-  readonly libcurl: readonly [number, number, number] | null;
-  /** The TLS backends listed; in a multi-backend build parenthesised ones are not the default. */
-  readonly backends: readonly { readonly name: string; readonly selected: boolean }[];
-}
-
-const LIBCURL_RE = /\blibcurl\/(\d+)\.(\d+)\.(\d+)/;
-
-/** Read `curl -V`'s first line. Pure. */
-export function parseCurlVersion(text: string): CurlVersionInfo {
-  const first = String(text).split('\n', 1)[0] ?? '';
-  const match = LIBCURL_RE.exec(first);
-  const libcurl: [number, number, number] | null = match
-    ? [Number(match[1]), Number(match[2]), Number(match[3])]
-    : null;
-  const backends: { name: string; selected: boolean }[] = [];
-  const after = match ? first.slice(match.index + match[0].length) : '';
-  for (const token of after.trim().split(/\s+/)) {
-    if (token === '') continue;
-    const selected = !(token.startsWith('(') && token.endsWith(')'));
-    const bare = selected ? token : token.slice(1, -1);
-    const name = bare.split('/', 1)[0] ?? '';
-    if (name !== '') backends.push({ name, selected });
-  }
-  return { libcurl, backends };
-}
-
-function compareVersion(a: readonly number[], b: string): number {
-  const parts = b.split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    const d = (a[i] ?? 0) - (parts[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
-/**
- * Why a curl, by its `curl -V` output, must not be given a client
- * certificate — it would present it before verifying the server — or null
- * when it verifies the server in the handshake. Fails closed: an output it
- * cannot read is refused. Every OpenSSL-family backend listed counts, the
- * default or not (`CURL_SSL_BACKEND` selects one at run time). Pure; the
- * desktop app's Rust twin reads the same cases
- * (`test/fixtures/curl-tls-cases.json`).
- */
-export function curlClientCertificateRefusal(versionOutput: string): string | null {
-  const { libcurl, backends } = parseCurlVersion(versionOutput);
-  if (libcurl === null) {
-    return 'Could not read which curl this is (`curl -V`), so it cannot be trusted to verify the panel before presenting the client certificate.';
-  }
-  const family = backends.find((b) =>
-    (CURL_OPENSSL_FAMILY as readonly string[]).some(
-      (name) => b.name.toLowerCase() === name.toLowerCase(),
-    ),
-  );
-  if (!family) return null;
-  if (
-    compareVersion(libcurl, CURL_DEFERRED_VERIFY_FIRST) < 0 ||
-    compareVersion(libcurl, CURL_DEFERRED_VERIFY_FIXED) >= 0
-  ) {
-    return null;
-  }
-  return (
-    `curl ${libcurl.join('.')} with ${family.name} verifies the panel only after the TLS handshake, ` +
-    "so it would present this machine's client certificate to whatever answers before checking it is " +
-    `the panel. Lamaste does not use it to call the panel. Install curl ${CURL_DEFERRED_VERIFY_FIXED} or later ` +
-    `(or a curl built with another TLS library) and retry.`
-  );
-}
-
-/** Thrown when the installed curl would present the client certificate before verifying the panel. */
-export class CurlTlsRefusedError extends Error {
-  readonly code = 'curl_verifies_after_handshake';
-  constructor(message: string) {
-    super(message);
-    this.name = 'CurlTlsRefusedError';
-  }
-}
-
-const verdicts = new Map<string, Promise<string | null>>();
-
-/**
- * Throw {@link CurlTlsRefusedError} unless `curl` (default: the one on the
- * PATH) verifies the server in the handshake. Runs `curl -V` once per
- * process and binary. Call it before every curl invocation that presents a
- * client certificate.
- */
-export async function assertCurlVerifiesInHandshake(curl = 'curl'): Promise<void> {
-  let verdict = verdicts.get(curl);
-  if (!verdict) {
-    verdict = new Promise<string | null>((resolve) => {
-      execFile(curl, ['-V'], { timeout: 10_000 }, (err, stdout) => {
-        if (err) {
-          resolve(
-            `Could not run \`${curl} -V\` (${err.message}), so curl cannot be trusted to verify the panel.`,
-          );
-          return;
-        }
-        resolve(curlClientCertificateRefusal(String(stdout)));
-      });
-    });
-    verdicts.set(curl, verdict);
-  }
-  const refusal = await verdict;
-  if (refusal !== null) throw new CurlTlsRefusedError(refusal);
-}
-
-/** Forget the cached `curl -V` verdicts (tests). */
-export function resetCurlTlsVerdicts(): void {
-  verdicts.clear();
-}
 
 /**
  * The pin of a certificate's public key: base64 SHA-256 of its

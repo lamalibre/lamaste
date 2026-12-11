@@ -34,7 +34,6 @@ import {
 import { addServer } from './registry.js';
 import { readPanelKeyPin } from './panel-pin.js';
 import { CleanupStack } from './cleanup.js';
-import { curlClientCertificateRefusal } from '@lamalibre/lamaste';
 import { LAMASTE_DIR, serverDataDir, tmpDir } from '@lamalibre/lamaste/agent';
 
 const execFileAsync = promisify(execFile);
@@ -240,19 +239,52 @@ async function sshCurl(
   return { status: httpStatus, body: lines.join('\n') };
 }
 
+/** The last line of `lamaste-server curl-check --json`, or null when unreadable. */
+function parseCurlCheckReport(stdout: string): { ok?: unknown; refusal?: unknown } | null {
+  try {
+    const parsed: unknown = JSON.parse(stdout.trim().split('\n').pop() ?? '');
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as { ok?: unknown; refusal?: unknown })
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Refuse to give the droplet's curl the admin certificate when it verifies
- * the panel only after the TLS handshake (core
- * `curlClientCertificateRefusal`: 8.17.0 up to 8.24.0 with OpenSSL).
+ * Refuse to give the droplet's curl the admin certificate unless it was seen
+ * to verify the panel inside the TLS handshake: `lamaste-server curl-check`
+ * on the server probes it (core `probeCurl`). Fails closed on any answer it
+ * cannot read.
  */
 async function assertRemoteCurlVerifiesInHandshake(
   ip: string,
   keyPath: string,
   knownHostsPath: string,
 ): Promise<void> {
-  const { stdout } = await sshExec(ip, keyPath, 'curl -V', 15_000, knownHostsPath);
-  const refusal = curlClientCertificateRefusal(stdout);
-  if (refusal !== null) throw new CloudError(`On the new server: ${refusal}`);
+  let stdout = '';
+  try {
+    ({ stdout } = await sshExec(
+      ip,
+      keyPath,
+      'lamaste-server curl-check --json',
+      60_000,
+      knownHostsPath,
+    ));
+  } catch (err) {
+    const out = (err as { stdout?: unknown }).stdout;
+    if (typeof out !== 'string') {
+      throw new CloudError(
+        `On the new server: could not check its curl (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+    stdout = out;
+  }
+  const report = parseCurlCheckReport(stdout);
+  if (report?.ok === true) return;
+  throw new CloudError(
+    `On the new server: ${typeof report?.refusal === 'string' ? report.refusal : 'its curl could not be checked (lamaste-server curl-check gave no verdict)'}`,
+  );
 }
 
 /**

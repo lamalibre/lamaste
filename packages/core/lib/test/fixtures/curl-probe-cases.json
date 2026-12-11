@@ -1,0 +1,223 @@
+{
+  "description": "Probe outcomes (one per protocol run: did the listener see a ClientHello, a non-empty client Certificate, curl's exit code, a failure of the run) and the verdict: null when curl verifies the server inside the handshake, else the problem. Read by core test/curl-probe.test.js and the desktop app's curl_tls.rs.",
+  "cases": [
+    {
+      "name": "verifies over both protocols",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": null
+    },
+    {
+      "name": "presents its certificate over TLS 1.2",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 0,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "certificate_presented"
+    },
+    {
+      "name": "presents its certificate over TLS 1.3 only",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "certificate_presented"
+    },
+    {
+      "name": "presents its certificate and still exits 60",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "certificate_presented"
+    },
+    {
+      "name": "a presented certificate outweighs a failed run",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": false,
+          "certificatePresented": false,
+          "curlExit": null,
+          "failure": "timeout"
+        }
+      ],
+      "problem": "certificate_presented"
+    },
+    {
+      "name": "accepted a server it could not verify",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 0,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 0,
+          "failure": null
+        }
+      ],
+      "problem": "unexpected_exit"
+    },
+    {
+      "name": "another exit than 60",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 35,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "unexpected_exit"
+    },
+    {
+      "name": "never connected",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": false,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": false,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "no_handshake"
+    },
+    {
+      "name": "killed (no exit code)",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": null,
+          "failure": null
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "unexpected_exit"
+    },
+    {
+      "name": "the listener failed",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": false,
+          "certificatePresented": false,
+          "curlExit": null,
+          "failure": "the listener did not start"
+        },
+        {
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "probe_failed"
+    },
+    {
+      "name": "TLS 1.3 not probed",
+      "outcomes": [
+        {
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "protocol_missing"
+    },
+    {
+      "name": "nothing probed",
+      "outcomes": [],
+      "problem": "protocol_missing"
+    }
+  ]
+}

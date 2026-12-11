@@ -15,9 +15,9 @@
  * certificate: an IP panel with its own certificate, fetched through the pin
  * on a connection that presents nothing, as the only CA (`--cacert`) — never
  * `-k`, and never `--pinnedpubkey` alone, which curl checks only after the
- * handshake. A curl that verifies after the handshake whatever it is given
- * (8.17.0 up to 8.24.0 with OpenSSL) is refused before it runs (core
- * `assertCurlVerifiesInHandshake`).
+ * handshake. A curl not seen to verify in the handshake (curl 8.17–8.23
+ * with OpenSSL presents its certificate first) is refused before it runs
+ * (core `assertCurlVerifiesInHandshake`, a behavioural probe).
  */
 
 import { X509Certificate, createHash, randomBytes } from 'node:crypto';

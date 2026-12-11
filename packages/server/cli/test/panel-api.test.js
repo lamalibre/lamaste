@@ -386,16 +386,29 @@ test('a listener offering only RSA key exchange never gets the client certificat
   });
 });
 
-test('a curl that verifies the panel only after the handshake is never run with the certificate', async () => {
-  // A stand-in curl that reports itself as an affected release and records
-  // how it is called: the CLI asks its version, refuses with the documented
-  // error, and never runs it with the client certificate.
+test('a curl that presents its certificate before verifying is never run with the admin certificate', async () => {
+  // A stand-in curl that presents its client certificate to a server it
+  // cannot verify (what curl 8.17–8.23 with OpenSSL does) and records how it
+  // is called: the CLI probes it, refuses with the documented error, and
+  // never runs it against the panel.
   const dir = await mkdtemp(path.join(tmpdir(), 'lamaste-cli-fake-curl-'));
   const log = path.join(dir, 'calls');
   const fake = path.join(dir, 'curl');
   await writeFile(
     fake,
-    `#!/bin/sh\necho "$@" >> '${log}'\necho 'curl 8.18.0 (x86_64-pc-linux-gnu) libcurl/8.18.0 OpenSSL/3.5.5 zlib/1.3.1'\n`,
+    `#!${process.execPath}
+const fs = require('node:fs');
+const tls = require('node:tls');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] === '-V') { console.log('curl 8.18.0 (x86_64-pc-linux-gnu) libcurl/8.18.0 OpenSSL/3.5.5 zlib/1.3.1'); process.exit(0); }
+const get = (flag) => args[args.indexOf(flag) + 1];
+const url = new URL(args[args.length - 1]);
+const socket = tls.connect({ host: url.hostname, port: Number(url.port), rejectUnauthorized: false,
+  cert: fs.readFileSync(get('--cert')), key: fs.readFileSync(get('--key')) });
+socket.on('secureConnect', () => { socket.end(); setTimeout(() => process.exit(60), 50); });
+socket.on('error', () => process.exit(60));
+`,
     { mode: 0o755 },
   );
   const script = `
@@ -414,16 +427,19 @@ test('a curl that verifies the panel only after the handshake is never run with 
     const refused = JSON.parse(result.stdout.trim());
     assert.equal(refused.name, 'CurlTlsRefusedError');
     assert.equal(refused.code, 'curl_verifies_after_handshake');
-    assert.match(
-      refused.message,
-      /^curl 8\.18\.0 with OpenSSL verifies the panel only after the TLS handshake/,
-    );
-    assert.match(refused.message, /Install curl 8\.24\.0 or later/);
-    assert.deepEqual(
-      (await readFile(log, 'utf8')).trim().split('\n'),
-      ['-V'],
-      'only asked its version',
-    );
+    assert.match(refused.message, /curl 8\.18\.0, OpenSSL\/3\.5\.5/);
+    assert.match(refused.message, /presented a client certificate to a server it could not verify/);
+    assert.match(refused.message, /curl 8\.24\.0 or later/);
+    const calls = (await readFile(log, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(calls[0], ['-V']);
+    assert.equal(calls.length, 3, 'its version, then one probe per protocol');
+    for (const call of calls.slice(1)) {
+      assert.match(call[call.length - 1], /^https:\/\/127\.0\.0\.1:\d+\/$/);
+      assert.ok(!call.includes('-K'), 'never with the admin certificate');
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
     resetCurlTlsVerdicts();

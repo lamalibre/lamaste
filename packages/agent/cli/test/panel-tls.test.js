@@ -15,11 +15,7 @@ import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
-import {
-  CurlTlsRefusedError,
-  curlClientCertificateRefusal,
-  panelKeyPinOf,
-} from '@lamalibre/lamaste';
+import { CurlTlsRefusedError, probeCurl, panelKeyPinOf } from '@lamalibre/lamaste';
 import { authenticatedTlsArgs, ensurePanelCertificate } from '../src/lib/panel-api.js';
 import { PanelCertificateError, runWithPanelCurlTls } from '@lamalibre/lamaste/agent';
 
@@ -57,12 +53,10 @@ const PIN = panelKeyPinOf(panel.cert);
 
 /**
  * On a curl that verifies only after the handshake (core
- * `curlClientCertificateRefusal`), no TLS arguments are given at all: the
+ * `probeCurl`), no TLS arguments are given at all: the
  * call is refused with the documented error.
  */
-const CURL_REFUSAL = curlClientCertificateRefusal(
-  execFileSync('curl', ['-V'], { encoding: 'utf8' }),
-);
+const CURL_REFUSAL = (await probeCurl('curl')).refusal;
 async function refusedOnThisCurl(call) {
   if (CURL_REFUSAL === null) return false;
   await assert.rejects(
