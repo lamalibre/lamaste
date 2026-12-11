@@ -89,6 +89,22 @@ let watchesUsersFile = realWatches;
 let usersFileDirty = false;
 /** The reload touch's delay; null: none (tests unless they ask). */
 let touchDelayMs = USERS_FILE_TOUCH_DELAY_MS;
+/**
+ * What schedules the reload touch. `set`'s callback returns the touch's
+ * promise, so a test's timer can fire it and wait for it — replaced in tests.
+ *
+ * @typedef {{ set: (fire: () => Promise<void>, ms: number) => unknown, clear: (handle: unknown) => void }} TouchTimers
+ * @type {TouchTimers}
+ */
+const realTouchTimers = {
+  set: (fire, ms) => {
+    const timer = setTimeout(fire, ms);
+    timer.unref();
+    return timer;
+  },
+  clear: (timer) => clearTimeout(/** @type {NodeJS.Timeout} */ (timer)),
+};
+let touchTimers = realTouchTimers;
 /** Store a TOTP secret in Authelia's database — replaced in tests. */
 let totpWriter = writeRealTotp;
 /** Authelia's per-user storage — replaced in tests. */
@@ -108,10 +124,11 @@ let mailWriter = updateRealMail;
  * Point the users file, the Authelia restart, the TOTP writer, the
  * per-user storage and the domain rendering elsewhere (tests); `null`
  * restores Authelia's. The reload touch is off in tests unless
- * `touchDelayMs` asks for it. The owned groups the last rendering decided
+ * `touchDelayMs` asks for it, on `touchTimers` when given (a test's own
+ * clock). The owned groups the last rendering decided
  * are forgotten either way.
  *
- * @param {{ usersFile?: string, restart?: () => Promise<unknown>, watchesUsersFile?: () => Promise<boolean>, writeTotp?: (username: string, secret: string) => Promise<void>, userStorage?: { purgeSecondFactors: (username: string) => Promise<void>, holdsOidcIdentifier: (username: string) => Promise<boolean>, verifyTotp?: (username: string, code: string) => Promise<{ ok: boolean, step?: number }> }, domainAccess?: (access: object) => Promise<{ changed: boolean }>, oidcProvider?: (domains: object[], clients: object[], options: object) => Promise<{ changed: boolean, clients: number }>, mail?: (settings: object) => Promise<{ changed: boolean }>, touchDelayMs?: number | null } | null} overrides
+ * @param {{ usersFile?: string, restart?: () => Promise<unknown>, watchesUsersFile?: () => Promise<boolean>, writeTotp?: (username: string, secret: string) => Promise<void>, userStorage?: { purgeSecondFactors: (username: string) => Promise<void>, holdsOidcIdentifier: (username: string) => Promise<boolean>, verifyTotp?: (username: string, code: string) => Promise<{ ok: boolean, step?: number }> }, domainAccess?: (access: object) => Promise<{ changed: boolean }>, oidcProvider?: (domains: object[], clients: object[], options: object) => Promise<{ changed: boolean, clients: number }>, mail?: (settings: object) => Promise<{ changed: boolean }>, touchDelayMs?: number | null, touchTimers?: TouchTimers } | null} overrides
  */
 export function setAutheliaForTests(overrides) {
   usersFile = overrides?.usersFile ?? AUTHELIA_USERS;
@@ -125,8 +142,9 @@ export function setAutheliaForTests(overrides) {
         ? null
         : USERS_FILE_TOUCH_DELAY_MS;
   ownedGroups = null;
-  if (touchTimer) clearTimeout(touchTimer);
+  if (touchTimer) touchTimers.clear(touchTimer);
   touchTimer = null;
+  touchTimers = overrides?.touchTimers ?? realTouchTimers;
   totpWriter = overrides?.writeTotp ?? writeRealTotp;
   userStorage = overrides?.userStorage ?? realUserStorage;
   domainAccessWriter = overrides?.domainAccess ?? updateRealDomainAccess;
@@ -246,13 +264,27 @@ async function readCurrentLocked() {
     if (content.trim().length > 0 || attempt >= EMPTY_READ_RETRIES) {
       return readAutheliaUsersRaw(usersFile);
     }
-    await new Promise((resolve) => setTimeout(resolve, EMPTY_READ_RETRY_MS));
+    await emptyReadWait(EMPTY_READ_RETRY_MS);
   }
 }
 
 /** How often an empty users.yml is read again before a write believes it, and how far apart. */
-const EMPTY_READ_RETRIES = 3;
-const EMPTY_READ_RETRY_MS = 50;
+export const EMPTY_READ_RETRIES = 3;
+export const EMPTY_READ_RETRY_MS = 50;
+
+const realEmptyReadWait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The wait before an empty users.yml is read again — replaced in tests. */
+let emptyReadWait = realEmptyReadWait;
+
+/**
+ * Replace the wait before an empty users.yml is read again (a test that
+ * refills the file at that moment); `null` restores the real one.
+ *
+ * @param {((ms: number) => Promise<void>) | null} wait
+ */
+export function setEmptyReadWaitForTests(wait) {
+  emptyReadWait = wait ?? realEmptyReadWait;
+}
 
 /**
  * Write users.yml (holding the file lock) and schedule the reload touch
@@ -268,15 +300,14 @@ async function writeUsersLocked(usersData, current) {
 
 function scheduleTouch() {
   if (touchDelayMs === null) return;
-  if (touchTimer) clearTimeout(touchTimer);
-  touchTimer = setTimeout(() => {
+  if (touchTimer) touchTimers.clear(touchTimer);
+  touchTimer = touchTimers.set(() => {
     touchTimer = null;
-    void usersFileMutex.run(touchUsersFileLocked).catch(() => {
+    return usersFileMutex.run(touchUsersFileLocked).catch(() => {
       // The file went or cannot be read (tests): the next write, the tick or
       // the next start touches again.
     });
   }, touchDelayMs);
-  touchTimer.unref();
 }
 
 /**

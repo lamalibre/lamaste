@@ -107,7 +107,6 @@ const idOf = async (username) => (await lib.findDirectoryUser(username))?.userId
 const projection = async () =>
   JSON.parse(await readFile(path.join(stateDir, 'domains.json'), 'utf-8'));
 const audits = (action) => lib.listAudit({ action, limit: 200 });
-const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
 
 before(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'lamaste-external-'));
@@ -410,7 +409,7 @@ test('the groups Lamaste owns: hidden from every answer, kept by every edit, a s
   assert.equal(restarts, 2, 'nothing narrowed: no restart');
 });
 
-test('host groups: an external member granted a restricted tunnel holds its group — directly or through a Lamaste group', async () => {
+test('host groups: an external member granted a restricted tunnel holds its group — directly or through a Lamaste group', async (t) => {
   const tunnel = (id, fqdn, accessMode) => ({
     id,
     subdomain: fqdn.split('.')[0],
@@ -474,28 +473,33 @@ test('host groups: an external member granted a restricted tunnel holds its grou
     'back once it answers',
   );
 
-  // The tunnel no longer restricted: its group goes, without being asked.
+  const hostRender = manualTimers();
+  lib.setHostRenderTimersForTests(hostRender);
+  t.after(() => lib.setHostRenderTimersForTests(null));
+  // The tunnel no longer restricted: its group goes, without being asked —
+  // by the host render writing tunnels.json schedules (fired here, on the
+  // test's own timer).
   await lib.writeTunnels([
     tunnel('t-corral', 'corral.samplepark.tr', 'authenticated'),
     tunnel('t-wiki', 'wiki.samplepark.tr', 'authenticated'),
   ]);
-  await settle();
+  await hostRender.fire();
   assert.deepEqual(await groupsOf('ext'), [EXTERNAL]);
   await lib.writeTunnels([tunnel('t-corral', 'corral.samplepark.tr', 'restricted')]);
-  await settle();
+  await hostRender.fire();
   assert.deepEqual(await groupsOf('ext'), ['corral.samplepark.tr', EXTERNAL]);
   // A disabled tunnel serves nobody: its grants name no one (a web surface
   // moved off a tunnel leaves it disabled on the same hostname).
   await lib.writeTunnels([
     { ...tunnel('t-corral', 'corral.samplepark.tr', 'restricted'), enabled: false },
   ]);
-  await settle();
+  await hostRender.fire();
   assert.deepEqual(await groupsOf('ext'), [EXTERNAL]);
   // A tunnel without an access mode is restricted, as Gatekeeper reads it.
   const legacy = tunnel('t-corral', 'corral.samplepark.tr', 'restricted');
   delete legacy.accessMode;
   await lib.writeTunnels([legacy]);
-  await settle();
+  await hostRender.fire();
   assert.deepEqual(await groupsOf('ext'), ['corral.samplepark.tr', EXTERNAL]);
   assert.equal(restarts, 2, 'no host grant or tunnel change restarts Authelia');
 });
@@ -661,24 +665,75 @@ test('registry tokens: revoked when no sign-in client of the registry admits the
   }
 });
 
+/**
+ * A timer run by the test (the users.yml touch's, the host render's): it
+ * records what was scheduled and fires it — waiting for what it runs — only
+ * when told to, so no assertion depends on how fast the machine is.
+ */
+function manualTimers() {
+  let pending = null;
+  return {
+    set(fire, ms) {
+      pending = { fire, ms };
+      return pending;
+    },
+    clear(handle) {
+      if (pending === handle) pending = null;
+    },
+    get pending() {
+      return pending;
+    },
+    async fire() {
+      const scheduled = pending;
+      assert.ok(scheduled, 'a touch is scheduled');
+      pending = null;
+      await scheduled.fire();
+    },
+  };
+}
+
 test('every write of users.yml is touched once Authelia’s reload cooldown has passed — a hand edit gets the owned groups back', async () => {
+  const timers = manualTimers();
   lib.setAutheliaForTests({
     usersFile,
-    touchDelayMs: 20,
+    touchDelayMs: lib.USERS_FILE_TOUCH_DELAY_MS,
+    touchTimers: timers,
     restart: async () => {
       restarts += 1;
     },
     domainAccess: async () => ({ changed: false }),
   });
   try {
+    // A rendering that writes nothing schedules nothing …
     await lib.syncDomainAccess({ logger: quietLog });
+    assert.equal(timers.pending, null, 'nothing written, nothing to touch');
+    // … one that gives a group back writes users.yml: touched later.
+    const stripped = { users: await usersNow() };
+    stripped.users.onur.groups = [];
+    await writeFile(usersFile, yaml.dump(stripped));
+    await lib.syncDomainAccess({ logger: quietLog });
+    assert.deepEqual(await groupsOf('onur'), [MEMBER]);
+    assert.equal(
+      timers.pending?.ms,
+      lib.USERS_FILE_TOUCH_DELAY_MS,
+      'the rendering’s write is touched',
+    );
+    await timers.fire();
     const { ino: first } = await stat(usersFile);
     await lib.writeUsers({ users: await usersNow() });
     const { ino: written } = await stat(usersFile);
     assert.notEqual(written, first, 'written by a rename');
-    await settle(80);
+    assert.equal(timers.pending?.ms, lib.USERS_FILE_TOUCH_DELAY_MS, 'a touch after the cooldown');
+    // Another write before it fires: one touch, after the last write.
+    const firstTouch = timers.pending;
+    await lib.writeUsers({ users: await usersNow() });
+    const { ino: rewritten } = await stat(usersFile);
+    assert.notEqual(timers.pending, firstTouch, 'the earlier touch is replaced');
+    assert.equal((await stat(usersFile)).ino, rewritten, 'nothing touched before the timer fires');
+    await timers.fire();
     const { ino: touched } = await stat(usersFile);
-    assert.notEqual(touched, written, 'written again: Authelia reloads after its cooldown');
+    assert.notEqual(touched, rewritten, 'written again: Authelia reloads after its cooldown');
+    assert.equal(timers.pending, null, 'the touch schedules no other');
     // Changed by something else meanwhile (a hand edit dropping a group of
     // Lamaste's): touched all the same, the edit kept, the group back.
     await lib.writeUsers({ users: await usersNow() });
@@ -687,7 +742,7 @@ test('every write of users.yml is touched once Authelia’s reload cooldown has 
     changed.users.onur.groups = [];
     await writeFile(usersFile, yaml.dump(changed));
     const { ino: theirs } = await stat(usersFile);
-    await settle(80);
+    await timers.fire();
     assert.notEqual((await stat(usersFile)).ino, theirs);
     assert.equal((await usersNow()).onur.displayname, 'Onur V');
     assert.deepEqual(await groupsOf('onur'), [MEMBER]);
@@ -886,8 +941,17 @@ test('a users file read empty mid-write is read again before a write believes it
   // Truncated by another writer for a moment: the write reads again, sees
   // every user, and refuses to drop one it was not told to delete.
   await writeFile(usersFile, '');
-  setTimeout(() => void writeFile(usersFile, full), 30);
-  await assert.rejects(lib.writeUsers(partial), /would remove users/);
+  const waits = [];
+  lib.setEmptyReadWaitForTests(async (ms) => {
+    waits.push(ms);
+    await writeFile(usersFile, full); // the other writer done
+  });
+  try {
+    await assert.rejects(lib.writeUsers(partial), /would remove users/);
+  } finally {
+    lib.setEmptyReadWaitForTests(null);
+  }
+  assert.deepEqual(waits, [lib.EMPTY_READ_RETRY_MS], 'read empty once, then again');
   assert.ok((await usersNow()).mert);
 });
 
