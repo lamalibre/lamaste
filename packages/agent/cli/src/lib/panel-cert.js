@@ -106,7 +106,12 @@ export async function fetchPanelServerCertDigests(panelUrl, options = {}) {
           // ad-hoc Node-specific shape.
           const subject = x509.subject || '';
 
-          finish(null, { pubkeySha256Base64, certSha256Hex, subject });
+          finish(null, {
+            pubkeySha256Base64,
+            certSha256Hex,
+            subject,
+            certificatePem: x509.toString(),
+          });
         } catch (err) {
           finish(err);
         }

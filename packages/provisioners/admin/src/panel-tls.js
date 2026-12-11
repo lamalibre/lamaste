@@ -10,14 +10,22 @@
  * for, so the panel is verified by the pin of its public key — the pin the
  * desktop app passes (`--panel-pin`), or, run by hand, the key the panel
  * presents, shown before the operator confirms (compare it with
- * `sudo lamaste-server panel-pin` on the server). curl gets the pin with
- * `-k`: that waives only the CA and name checks a self-signed certificate
- * cannot pass; a different key fails before curl sends anything.
+ * `sudo lamaste-server panel-pin` on the server). Either way curl checks
+ * the panel inside the TLS handshake, before it presents the admin
+ * certificate: an IP panel with its own certificate, fetched through the pin
+ * on a connection that presents nothing, as the only CA (`--cacert`) — never
+ * `-k`, and never `--pinnedpubkey` alone, which curl checks only after the
+ * handshake. A curl not seen to verify in the handshake (curl 8.17–8.23
+ * with OpenSSL presents its certificate first) is refused before it runs
+ * (core `assertCurlVerifiesInHandshake`, a behavioural probe).
  */
 
-import { X509Certificate, createHash } from 'node:crypto';
+import { X509Certificate, createHash, randomBytes } from 'node:crypto';
+import { unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import { join } from 'node:path';
 import tls from 'node:tls';
+import { assertCurlVerifiesInHandshake, fetchPanelCertificate } from '@lamalibre/lamaste';
 
 /**
  * Whether the panel at `panelUrl` is reached at an IP address (and so is
@@ -50,21 +58,40 @@ export function normalizePin(pin) {
 }
 
 /**
- * curl's arguments verifying the panel: none for a domain, the pin for an
- * IP address — which then needs one: never `-k` alone.
+ * curl's arguments verifying the panel inside the TLS handshake, for calls
+ * that present the admin certificate: none for a domain (the system's CAs);
+ * for an IP address — which then needs a pin — the panel's certificate whose
+ * key has the pin as the only CA, written 0600 to `dir`, plus the pin.
+ * Refuses a curl not seen to verify in the handshake. Resolves with the
+ * arguments, the verified curl every call must execute (`curl.command`:
+ * its absolute path, `-q` first) and a cleanup that removes the CA file.
  *
  * @param {string} panelUrl
  * @param {string | undefined} pin
- * @returns {string[]}
+ * @param {string} dir - A private directory for the CA file
+ * @param {{ fetchCertificate?: typeof fetchPanelCertificate }} [deps]
+ * @returns {Promise<{ args: string[], curl: import('@lamalibre/lamaste').VerifiedCurl, cleanup: () => Promise<void> }>}
  */
-export function panelTlsArgs(panelUrl, pin) {
-  if (!panelNeedsPin(panelUrl)) return [];
+export async function panelTlsArgs(panelUrl, pin, dir, deps = {}) {
+  const curl = await assertCurlVerifiesInHandshake();
+  if (!panelNeedsPin(panelUrl)) return { args: [], curl, cleanup: async () => {} };
   if (!pin) {
     throw new Error(
       `The panel at ${panelUrl} is reached at its IP address: its TLS key pin is required (--panel-pin)`,
     );
   }
-  return ['-k', '--pinnedpubkey', `sha256//${normalizePin(pin)}`];
+  const bare = normalizePin(pin);
+  const certificate = await (deps.fetchCertificate ?? fetchPanelCertificate)(
+    new URL(panelUrl).origin,
+    bare,
+  );
+  const caPath = join(dir, `panel-ca-${randomBytes(8).toString('hex')}.pem`);
+  await writeFile(caPath, certificate, { flag: 'wx', mode: 0o600 });
+  return {
+    args: ['--cacert', caPath, '--pinnedpubkey', `sha256//${bare}`],
+    curl,
+    cleanup: () => unlink(caPath).catch(() => {}),
+  };
 }
 
 /**

@@ -125,30 +125,6 @@ export async function extractPemFromP12(p12Path, p12Password) {
 }
 
 /**
- * Build TLS options for a WebSocket connection using the extracted PEM files.
- * @param {{ certPath: string, keyPath: string, caPath: string | null }} pem
- * @returns {{ cert: Buffer, key: Buffer, rejectUnauthorized: boolean }}
- */
-export function buildWsTlsOptions(pem) {
-  const cert = readFileSync(pem.certPath);
-  const key = readFileSync(pem.keyPath);
-
-  // The panel uses a self-signed TLS server certificate that is separate from
-  // the mTLS CA used to sign client certificates. The CA cert extracted from
-  // the P12 (mTLS CA) cannot verify the server's TLS cert. Until proper server
-  // certificate distribution is implemented, we must skip server TLS verification.
-  // The mTLS client cert still authenticates the agent to the panel.
-  //
-  // TODO: Implement server certificate distribution during setup so we can
-  // enable rejectUnauthorized: true with the correct server CA.
-  return {
-    cert,
-    key,
-    rejectUnauthorized: false,
-  };
-}
-
-/**
  * Build WebSocket URL from panel URL.
  * Converts https:// to wss:// and http:// to ws://.
  * @param {string} panelUrl

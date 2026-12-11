@@ -1372,6 +1372,8 @@ pub async fn check_server_health(server_id: String) -> Result<ServerHealth, Stri
     // Validate stored URL before making requests
     validate_panel_url(&server.panel_url)?;
     let health_url = format!("{}/api/health", server.panel_url);
+    let panel_url = server.panel_url.clone();
+    let stored_pin = server.panel_server_pubkey_sha256.clone();
 
     // Build admin cert args for mTLS — nginx requires a client cert even
     // though the panel exempts /api/health from mTLS validation.
@@ -1383,6 +1385,9 @@ pub async fn check_server_health(server_id: String) -> Result<ServerHealth, Stri
 
     let result = tokio::task::spawn_blocking(move || -> Result<std::process::Output, String> {
         let cfg = admin_cfg?;
+        // A curl that would present the client certificate before verifying
+        // the panel is not used at all (see curl_tls).
+        let curl = crate::curl_tls::assert_curl_verifies_in_handshake()?;
         // The panel verified before the client certificate is presented.
         let tls = crate::api::admin_tls_args(&cfg)?;
         let mut args = vec![
@@ -1392,16 +1397,14 @@ pub async fn check_server_health(server_id: String) -> Result<ServerHealth, Stri
         ];
         args.extend(tls);
 
-        // Attach client cert if available (required for nginx mTLS)
-        let _auth_guard;
-        if let Ok(auth) = crate::api::build_curl_auth_for_server(&cfg) {
-            args.extend(auth.auth_args());
-            _auth_guard = Some(auth);
-        }
+        // Attach client cert if available (required for nginx mTLS); the
+        // verified curl, `-q` first, either way.
+        let auth = crate::api::build_curl_auth_for_server(&cfg).ok();
+        let mut command = auth.as_ref().map_or_else(|| curl.command(), |a| a.command());
 
         args.push(health_url);
 
-        std::process::Command::new("curl")
+        command
             .args(&args)
             .output()
             .map_err(|e| format!("Failed to run curl: {}", e))
@@ -1409,27 +1412,36 @@ pub async fn check_server_health(server_id: String) -> Result<ServerHealth, Stri
     .await
     .map_err(|e| format!("Task failed: {}", e))?;
 
-    match result {
-        Ok(output) if output.status.success() => {
+    if let Ok(output) = &result {
+        if output.status.success() {
             let body = String::from_utf8_lossy(&output.stdout);
             let status = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(String::from));
-            Ok(ServerHealth {
+            return Ok(ServerHealth {
                 online: true,
                 status,
-            })
+            });
         }
-        // CURLE_SSL_PINNEDPUBKEYNOTMATCH: the card offers a re-pin.
-        Ok(output) if output.status.code() == Some(90) => Ok(ServerHealth {
-            online: false,
-            status: Some(HEALTH_KEY_MISMATCH.to_string()),
-        }),
-        _ => Ok(ServerHealth {
-            online: false,
-            status: None,
-        }),
     }
+
+    // Not reached (a curl refused by `curl_tls` included). An IP panel that
+    // now presents another key than the pinned one — refused while its
+    // certificate was read through the pin, or by curl in the handshake — is
+    // told apart, so the card offers a re-pin: one more handshake, presenting
+    // nothing.
+    let key_mismatch = match stored_pin {
+        Some(pin) if panel_tls::needs_pin(&panel_url).unwrap_or(false) => {
+            tokio::task::spawn_blocking(move || panel_tls::presents_other_key(&panel_url, &pin))
+                .await
+                .unwrap_or(false)
+        }
+        _ => false,
+    };
+    Ok(ServerHealth {
+        online: false,
+        status: key_mismatch.then(|| HEALTH_KEY_MISMATCH.to_string()),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1520,7 +1532,8 @@ pub async fn inspect_panel_key(server_id: String) -> Result<PanelKeyCheck, Strin
     tokio::task::spawn_blocking(move || {
         validate_server_id(&server_id)?;
         let server = pinnable_server(&load_servers_registry()?, &server_id)?;
-        let presented = panel_tls::fetch_pin(&server.panel_url)?;
+        // Read only: the certificate is kept once the user accepts its key.
+        let (presented, _) = panel_tls::fetch_certificate(&server.panel_url)?;
         let matches = server.panel_server_pubkey_sha256.as_deref() == Some(presented.as_str());
         Ok(PanelKeyCheck {
             pinned: server
@@ -1548,12 +1561,16 @@ pub async fn repin_panel_key(server_id: String, pin: String) -> Result<ServerEnt
         let _guard = PIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut servers = load_servers_registry()?;
         let panel_url = pinnable_server(&servers, &server_id)?.panel_url;
-        if panel_tls::fetch_pin(&panel_url)? != pin {
+        let (presented, certificate) = panel_tls::fetch_certificate(&panel_url)?;
+        if presented != pin {
             return Err(
                 "The panel's key changed since it was shown; check it again before re-pinning"
                     .to_string(),
             );
         }
+        // Kept for curl (`--cacert`) under the new pin; were this to fail,
+        // the next use would read it through the pin again.
+        let _ = panel_tls::store_certificate(&panel_tls::certificate_dir(), &pin, &certificate);
         let server = servers
             .iter_mut()
             .find(|s| s.id == server_id)
@@ -2013,6 +2030,9 @@ pub async fn check_panel_update(server_id: String) -> Result<PanelUpdateInfo, St
         let health_url = format!("{}/api/health", server.panel_url);
 
         let admin_cfg = build_server_admin_config(&server.id, server)?;
+        // A curl that would present the client certificate before verifying
+        // the panel is not used at all (see curl_tls).
+        let curl = crate::curl_tls::assert_curl_verifies_in_handshake()?;
 
         let mut args = vec![
             "-s".to_string(), "-f".to_string(),
@@ -2021,15 +2041,12 @@ pub async fn check_panel_update(server_id: String) -> Result<PanelUpdateInfo, St
         ];
         args.extend(crate::api::admin_tls_args(&admin_cfg)?);
 
-        let _auth_guard;
-        if let Ok(auth) = crate::api::build_curl_auth_for_server(&admin_cfg) {
-            args.extend(auth.auth_args());
-            _auth_guard = Some(auth);
-        }
+        let auth = crate::api::build_curl_auth_for_server(&admin_cfg).ok();
+        let mut command = auth.as_ref().map_or_else(|| curl.command(), |a| a.command());
 
         args.push(health_url);
 
-        let output = std::process::Command::new("curl")
+        let output = command
             .args(&args)
             .output()
             .map_err(|e| format!("Failed to run curl: {}", e))?;
@@ -2136,11 +2153,10 @@ pub async fn update_panel_server(
             "-X".to_string(), "POST".to_string(),
         ];
         args.extend(crate::api::admin_tls_args(&admin_cfg)?);
-        args.extend(auth.auth_args());
         args.push(update_url.clone());
 
         // The body reaches curl on stdin, never in its arguments.
-        let output = crate::api::run_curl(&args, crate::api::CurlStdin::JsonBody(&body))?;
+        let output = auth.run(&args, crate::api::CurlStdin::JsonBody(&body))?;
 
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2181,6 +2197,7 @@ pub async fn update_panel_server(
 
         // The update keeps the panel's certificate; its pin still holds.
         let admin_cfg = build_server_admin_config(&server.id, server)?;
+        let curl = crate::curl_tls::assert_curl_verifies_in_handshake()?;
         let tls = crate::api::admin_tls_args(&admin_cfg)?;
 
         for i in 0..max_retries {
@@ -2193,15 +2210,12 @@ pub async fn update_panel_server(
             ];
             args.extend(tls.iter().cloned());
 
-            let _auth_guard;
-            if let Ok(auth) = crate::api::build_curl_auth_for_server(&admin_cfg) {
-                args.extend(auth.auth_args());
-                _auth_guard = Some(auth);
-            }
+            let auth = crate::api::build_curl_auth_for_server(&admin_cfg).ok();
+            let mut command = auth.as_ref().map_or_else(|| curl.command(), |a| a.command());
 
             args.push(health_url);
 
-            if let Ok(output) = std::process::Command::new("curl").args(&args).output() {
+            if let Ok(output) = command.args(&args).output() {
                 if output.status.success() {
                     let body = String::from_utf8_lossy(&output.stdout);
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {

@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/lamaste-tickets",
-  "version": "4.16.0",
+  "version": "5.0.0",
   "description": "SDK for Lamaste ticket system — panel-mediated agent-to-agent authorization",
   "type": "module",
   "exports": {
@@ -13,7 +13,8 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": ">=20.0.0"
