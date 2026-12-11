@@ -842,6 +842,37 @@ function methodsOverlap(a: PeerEndpointMethod, b: PeerEndpointMethod): boolean {
   return pair.has('GET') && pair.has('HEAD');
 }
 
+/**
+ * Whether one request could match both endpoints: the same method (`GET`
+ * and `HEAD` count as one) and paths that overlap ({@link peerPatternsOverlap}).
+ * Takes endpoints as a manifest declares them (`{ method: 'GET', path:
+ * '/units/:unitId' }`). Stable API: the one implementation of the overlap
+ * rule, for SDKs and tests that check a declaration before it is installed.
+ *
+ * @throws TypeError when a method is not one of {@link PEER_ENDPOINT_METHODS}
+ *   or a path is not an endpoint path ({@link parsePeerEndpointPath}) — an
+ *   invalid declaration is never answered "no overlap".
+ */
+export function peerEndpointsOverlap(
+  a: Pick<PeerEndpoint, 'method' | 'path'>,
+  b: Pick<PeerEndpoint, 'method' | 'path'>,
+): boolean {
+  const pa = endpointPatternOrThrow(a);
+  const pb = endpointPatternOrThrow(b);
+  return methodsOverlap(a.method, b.method) && peerPatternsOverlap(pa, pb);
+}
+
+function endpointPatternOrThrow(
+  endpoint: Pick<PeerEndpoint, 'method' | 'path'>,
+): readonly PeerPatternSegment[] {
+  if (!(PEER_ENDPOINT_METHODS as readonly string[]).includes(endpoint?.method)) {
+    throw new TypeError(`Not a peer endpoint method: ${JSON.stringify(endpoint?.method)}`);
+  }
+  const pattern = parsePeerEndpointPath(endpoint.path);
+  if ('error' in pattern) throw new TypeError(pattern.error);
+  return pattern;
+}
+
 /** Two endpoints, under two scopes of one plugin, that some request could match both of. */
 export interface PeerScopeAmbiguity {
   readonly first: { readonly scope: string; readonly endpoint: string };
@@ -862,6 +893,10 @@ export interface PeerScopeAmbiguity {
  * Within one scope overlaps stay allowed: the most specific endpoint wins
  * (see the module comment). Deterministic: scopes and endpoints are taken
  * in sorted order, so the same block always names the same pairs.
+ *
+ * Stable API: SDKs call it on a manifest's `peers.provides` at start-up
+ * and in tests to refuse what an install would refuse. Endpoints whose
+ * path does not parse are skipped here (the manifest schema refuses them).
  */
 export function peerScopeAmbiguities(
   provides: Readonly<

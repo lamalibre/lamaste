@@ -495,6 +495,7 @@ export {
   PEER_PATH_SEGMENT_MAX_LENGTH,
   peerRequestPathProblem,
   peerPatternsOverlap,
+  peerEndpointsOverlap,
   peerScopeAmbiguities,
   describePeerScopeAmbiguities,
   normalizePeersBlock,
