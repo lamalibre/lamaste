@@ -9,6 +9,7 @@
  */
 
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { writeFile, mkdir, readFile, unlink, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +34,7 @@ import {
 import { addServer } from './registry.js';
 import { readPanelKeyPin } from './panel-pin.js';
 import { CleanupStack } from './cleanup.js';
+import { curlClientCertificateRefusal } from '@lamalibre/lamaste';
 import { LAMASTE_DIR, serverDataDir, tmpDir } from '@lamalibre/lamaste/agent';
 
 const execFileAsync = promisify(execFile);
@@ -193,12 +195,13 @@ async function sshCurl(
   body?: string,
   timeoutMs = 30_000,
 ): Promise<{ status: string; body: string }> {
-  // Use nginx (port 9292) with the admin P12 cert for mTLS.
-  // The P12 and its password are on the server filesystem from the installer.
-  // `-k` here is curl on the droplet itself, as root, minutes after it was
-  // created: no other account exists that could listen on 9292, and nginx
-  // holds it (panel 2FA, which would release it, cannot be on yet). The
-  // desktop's own calls verify the panel by its key pin (readPanelKeyPin).
+  // Use nginx (port 9292) with the admin P12 cert for mTLS, on the droplet
+  // itself. curl verifies the panel inside the TLS handshake, before it
+  // presents the admin certificate: the panel's self-signed certificate
+  // (SAN `IP:<ip>`, made by the installer) is the only CA, reached on
+  // loopback with `--connect-to`, as `lamaste-server` does — never `-k`.
+  // The droplet's curl was checked to verify in the handshake
+  // (`assertRemoteCurlVerifiesInHandshake`) before the first call.
   //
   // Security: the P12 password MUST NOT appear in the curl argv on the remote
   // host (it would be visible in `ps`). We write it into a curl config file
@@ -208,7 +211,8 @@ async function sshCurl(
   // The password is read from /etc/lamalibre/lamaste/pki/.p12-password (root-readable
   // file already on the box) into the config file via output redirection;
   // it is never substituted into an exec'd argv.
-  const url = `https://127.0.0.1:9292${path}`;
+  if (net.isIPv4(ip) === false) throw new CloudError(`Not an IPv4 address: ${ip}`);
+  const url = `https://${ip}:9292${path}`;
   const buildBase = (extra = '') =>
     `TMP=$(mktemp -t lamaste-curl-XXXXXX) || exit 1; ` +
     `chmod 600 "$TMP"; ` +
@@ -216,7 +220,8 @@ async function sshCurl(
     `printf 'cert-type=P12\\ncert=/etc/lamalibre/lamaste/pki/client.p12:%s\\n' ` +
     `"$(cat /etc/lamalibre/lamaste/pki/.p12-password)" > "$TMP"; ` +
     `${extra}` +
-    `curl -sS --max-time 15 -k -K "$TMP" -w '\\n%{http_code}' -X ${method} `;
+    `curl -sS --max-time 15 --cacert /etc/lamalibre/lamaste/pki/self-signed.pem ` +
+    `--connect-to ${ip}:9292:127.0.0.1:9292 --noproxy '*' -K "$TMP" -w '\\n%{http_code}' -X ${method} `;
 
   let cmd: string;
   if (body) {
@@ -236,6 +241,21 @@ async function sshCurl(
 }
 
 /**
+ * Refuse to give the droplet's curl the admin certificate when it verifies
+ * the panel only after the TLS handshake (core
+ * `curlClientCertificateRefusal`: 8.17.0 up to 8.24.0 with OpenSSL).
+ */
+async function assertRemoteCurlVerifiesInHandshake(
+  ip: string,
+  keyPath: string,
+  knownHostsPath: string,
+): Promise<void> {
+  const { stdout } = await sshExec(ip, keyPath, 'curl -V', 15_000, knownHostsPath);
+  const refusal = curlClientCertificateRefusal(stdout);
+  if (refusal !== null) throw new CloudError(`On the new server: ${refusal}`);
+}
+
+/**
  * Complete the full onboarding flow (domain → DNS verify → provision) via SSH.
  *
  * For cloud-provisioned servers with DNS records already created, this avoids
@@ -248,6 +268,7 @@ async function completeOnboarding(
   domain: string,
   email: string,
 ): Promise<void> {
+  await assertRemoteCurlVerifiesInHandshake(ip, keyPath, knownHostsPath);
   // Step 1: Set domain (FRESH → DOMAIN_SET)
   const domainPayload = JSON.stringify({ domain, email });
   const domainResult = await sshCurl(

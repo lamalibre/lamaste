@@ -7,11 +7,12 @@ import { homedir } from 'node:os';
 import { Listr } from 'listr2';
 import chalk from 'chalk';
 import { execa } from 'execa';
+import { authenticatedPanelCurlTls, loadAgentConfig } from '@lamalibre/lamaste/agent';
 
 // ---------------------------------------------------------------------------
 // Branded identifiers — single source of truth for this package.
-// Mirrors `ORG` / `PROJECT` in @lamalibre/lamaste/agent. Inlined (rather
-// than imported) so this provisioner stays free of the core lib dep.
+// Mirrors `ORG` / `PROJECT` in @lamalibre/lamaste/agent (its temporary
+// directory; the panel is verified with the core library's helpers).
 // ---------------------------------------------------------------------------
 const ORG = process.env.LAMALIBRE_ORG ?? 'lamalibre';
 const PROJECT = process.env.LAMALIBRE_PROJECT ?? 'lamaste';
@@ -200,6 +201,27 @@ async function updateLocalAgentAuth(label, keychainIdentity) {
 }
 
 /**
+ * curl's TLS arguments for the panel calls of the upgrade, which present the
+ * agent's certificate and receive its new certificate and the CA the login
+ * keychain will trust: the panel is verified inside the TLS handshake as the
+ * agent on this machine verifies it (core `authenticatedPanelCurlTls`: a
+ * domain by the system's CAs, an IP address by the panel's own certificate,
+ * stored with or fetched through the agent's pin) — never `-k`. A panel URL
+ * other than the agent's own has no pin here, so an IP panel is refused.
+ *
+ * @param {{ label: string, panelUrl: string }} ctx
+ * @param {string} dir - A private directory for the panel's CA file
+ */
+async function agentPanelTls(ctx, dir) {
+  const config = await loadAgentConfig(ctx.label);
+  const own =
+    config &&
+    typeof config.panelUrl === 'string' &&
+    config.panelUrl.replace(/\/+$/, '') === ctx.panelUrl;
+  return authenticatedPanelCurlTls(`${ctx.panelUrl}/`, own ? config : null, dir);
+}
+
+/**
  * Run the agent hardware-bound certificate upgrade flow.
  */
 export async function upgrade() {
@@ -262,8 +284,17 @@ export async function upgrade() {
   const tasks = new Listr(
     [
       {
+        title: 'Extracting agent label from certificate',
+        task: async (_ctx, task) => {
+          ctx.label = await extractLabelFromP12(ctx.p12Path, ctx.p12Password);
+          task.output = `Agent label: ${ctx.label}`;
+        },
+        rendererOptions: { persistentOutput: true },
+      },
+      {
         title: 'Verifying panel connectivity',
         task: async (_ctx, task) => {
+          const panelTls = await agentPanelTls(ctx, tmpDir);
           const configPath = await createCurlConfig(ctx.p12Path, ctx.p12Password);
           try {
             const { stdout } = await execa('curl', [
@@ -273,22 +304,15 @@ export async function upgrade() {
               '-f',
               '--max-time',
               '30',
-              '-k',
+              ...panelTls.args,
               `${ctx.panelUrl}/api/health`,
             ]);
             const health = JSON.parse(stdout);
             task.output = `Panel reachable (status: ${health.status || 'ok'})`;
           } finally {
             await unlink(configPath).catch(() => {});
+            await panelTls.cleanup();
           }
-        },
-        rendererOptions: { persistentOutput: true },
-      },
-      {
-        title: 'Extracting agent label from certificate',
-        task: async (_ctx, task) => {
-          ctx.label = await extractLabelFromP12(ctx.p12Path, ctx.p12Password);
-          task.output = `Agent label: ${ctx.label}`;
         },
         rendererOptions: { persistentOutput: true },
       },
@@ -319,6 +343,7 @@ export async function upgrade() {
       {
         title: 'Upgrading agent certificate on panel',
         task: async (_ctx, task) => {
+          const panelTls = await agentPanelTls(ctx, tmpDir);
           const configPath = await createCurlConfig(ctx.p12Path, ctx.p12Password);
           try {
             const { stdout } = await execa('curl', [
@@ -328,7 +353,7 @@ export async function upgrade() {
               '-f',
               '--max-time',
               '60',
-              '-k',
+              ...panelTls.args,
               '-X',
               'POST',
               '-H',
@@ -346,6 +371,7 @@ export async function upgrade() {
             task.output = `Certificate signed (serial: ${result.serial}, expires: ${result.expiresAt})`;
           } finally {
             await unlink(configPath).catch(() => {});
+            await panelTls.cleanup();
           }
         },
         rendererOptions: { persistentOutput: true },

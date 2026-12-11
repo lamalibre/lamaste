@@ -321,7 +321,11 @@ pub(crate) struct CurlAuth {
 }
 
 impl CurlAuth {
+    /// The only way a client certificate reaches curl: refused when the curl
+    /// on this machine would present it before verifying the panel
+    /// (`curl_tls`).
     fn create(cert: &ClientCert, session_cookie: Option<&str>) -> Result<Self, String> {
+        crate::curl_tls::assert_curl_verifies_in_handshake()?;
         Ok(Self {
             file: CurlConfigFile::create(&curl_auth_config(cert, session_cookie)?)?,
         })
@@ -363,9 +367,11 @@ pub(crate) fn build_curl_auth_for_server(cfg: &config::AdminApiConfig) -> Result
 }
 
 /// curl's TLS arguments for a call to the panel of an admin config: none
-/// for a domain (its CA verifies it), the pinned key for an IP panel — read
-/// from the panel and stored with the server on first use when the server
-/// has none yet (see `panel_tls`).
+/// for a domain (its CA verifies it); for an IP panel its own certificate as
+/// the CA, read through the pinned key — the pin itself read from the panel
+/// and stored with the server on first use when the server has none yet
+/// (see `panel_tls`). Blocking: may connect to the panel (no client
+/// certificate, no request).
 pub(crate) fn admin_tls_args(cfg: &config::AdminApiConfig) -> Result<Vec<String>, String> {
     if !panel_tls::needs_pin(&cfg.panel_url)? {
         return Ok(Vec::new());
@@ -378,9 +384,10 @@ pub(crate) fn admin_tls_args(cfg: &config::AdminApiConfig) -> Result<Vec<String>
     panel_tls::tls_args(&cfg.panel_url, Some(&pin))
 }
 
-/// curl's TLS arguments for an agent's call to its panel: the key the agent
-/// pinned when it enrolled (`lamaste-agent setup`, `panel reset-pin`). The
-/// app never pins for an agent; it uses the agent's own pin.
+/// curl's TLS arguments for an agent's call to its panel: the panel's
+/// certificate as the CA, read through the key the agent pinned when it
+/// enrolled (`lamaste-agent setup`, `panel reset-pin`). The app never pins
+/// for an agent; it uses the agent's own pin.
 fn agent_tls_args(cfg: &config::AgentConfig) -> Result<Vec<String>, String> {
     panel_tls::tls_args(&cfg.panel_url, cfg.panel_server_pubkey_sha256.as_deref()).map_err(|e| {
         if cfg.panel_server_pubkey_sha256.is_none() {
@@ -915,11 +922,6 @@ mod tests {
 
     #[test]
     fn an_agent_call_uses_the_agents_pin_and_never_goes_unverified() {
-        let pin = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        assert_eq!(
-            agent_tls_args(&agent_config("https://203.0.113.42:9292", Some(pin))).unwrap(),
-            strings(&["-k", "--pinnedpubkey", &format!("sha256//{}", pin)])
-        );
         assert!(agent_tls_args(&agent_config("https://panel.example.com", None))
             .unwrap()
             .is_empty());
@@ -929,8 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn an_admin_call_uses_the_servers_pin() {
-        let pin = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    fn an_admin_call_without_a_pin_is_refused() {
         let cfg = |url: &str, pin: Option<&str>| config::AdminApiConfig {
             panel_url: url.to_string(),
             auth_method: "p12".to_string(),
@@ -940,10 +941,6 @@ mod tests {
             server_id: None,
             panel_pin: pin.map(String::from),
         };
-        assert_eq!(
-            admin_tls_args(&cfg("https://203.0.113.42:9292", Some(pin))).unwrap(),
-            strings(&["-k", "--pinnedpubkey", &format!("sha256//{}", pin)])
-        );
         assert!(admin_tls_args(&cfg("https://panel.example.com", None)).unwrap().is_empty());
         // Without a pin and without a server to store one with: refused.
         assert!(admin_tls_args(&cfg("https://203.0.113.42:9292", None)).is_err());
@@ -1168,16 +1165,31 @@ mod tests {
 
     #[test]
     fn an_admin_request_answers_the_status_with_the_refusal_and_sends_the_body_on_stdin() {
-        use crate::panel_tls::tests::{openssl_pin, self_signed, temp_dir, tls_one_request_server};
+        use crate::panel_tls::tests::{
+            openssl_pin, self_signed, temp_dir, tls_one_request_server, use_certificate_dir,
+        };
         let dir = temp_dir();
         let (cert, key) = self_signed(&dir, "panel");
+        // The panel's certificate, already kept for its pin (as after its
+        // first use): curl takes it as the CA.
+        use_certificate_dir(&dir.join("panel-certificates"));
+        let der = rustls_pemfile::certs(&mut &std::fs::read(&cert).unwrap()[..])
+            .next()
+            .unwrap()
+            .unwrap();
+        crate::panel_tls::store_certificate(
+            &crate::panel_tls::certificate_dir(),
+            &openssl_pin(&cert),
+            der.as_ref(),
+        )
+        .unwrap();
         let (base, server) = tls_one_request_server(
             &cert,
             &key,
             "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: 49\r\nConnection: close\r\n\r\n{\"error\":\"Invalid settings\",\"errors\":{\"a\":\"Bad\"}}",
         );
         // The admin's P12 (3DES/SHA-1, which every curl build reads), and
-        // the panel verified by its pinned key.
+        // the panel verified by its own certificate, kept for its pin.
         let (client_cert, client_key) = self_signed(&dir, "client");
         let p12 = dir.join("client.p12");
         let made = std::process::Command::new("openssl")

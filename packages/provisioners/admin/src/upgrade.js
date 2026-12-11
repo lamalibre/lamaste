@@ -120,7 +120,9 @@ async function runUpgradeSteps(ctx, onStep) {
   try {
     // Every call verifies the panel: what it answers is the admin
     // certificate and the CA the login keychain will trust.
-    const tlsArgs = panelTlsArgs(ctx.panelUrl, ctx.panelPin);
+    await mkdir(tmpDir, { recursive: true, mode: 0o700 });
+    // The panel's CA file is removed with the directory (`cleanup`).
+    const { args: tlsArgs } = await panelTlsArgs(ctx.panelUrl, ctx.panelPin, tmpDir);
 
     // Step 1: Verify panel connectivity
     onStep('verify-panel', 'running');

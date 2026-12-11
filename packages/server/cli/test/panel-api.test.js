@@ -8,18 +8,23 @@
  * file inside a private directory that is gone afterwards — also when the
  * CLI is interrupted. The panel is verified against its own certificate:
  * a listener on its port that cannot present it receives no request and
- * not even the client certificate, and curl is never run with `-k`.
+ * not even the client certificate — read from the listener's own TLS trace,
+ * so a certificate presented in a handshake that then failed counts too —
+ * and curl is never run with `-k`. A curl that verifies the panel only
+ * after the handshake (`CURL_REFUSAL`) is refused before it runs: on such a
+ * curl the tests that expect an answer expect that refusal.
  */
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readdir, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execa } from 'execa';
+import { execa, execaSync } from 'execa';
+import { CurlTlsRefusedError, resetCurlTlsVerdicts } from '@lamalibre/lamaste';
 
 import {
   buildPanelCurlRequest,
@@ -29,13 +34,33 @@ import {
   parsePanelResponse,
   withCurlConfig,
 } from '../src/panel-api.js';
+import { CURL_REFUSAL } from './curl-verdict.js';
 import { standInPanel } from './stand-in-panel.js';
+import { traceListener } from './trace-listener.js';
 import { PANEL_ADDRESS, makeTlsFixtures } from './tls-fixtures.js';
 
 const identity = { certPath: '/pki/self-signed.pem', address: PANEL_ADDRESS, port: 9292 };
 const base = { identity, p12Path: '/pki/client.p12', configPath: '/tmp/curl-cfg' };
 const TOKEN = 'feria_tok_0123456789abcdefSECRET';
 const P12_PASSWORD = 'p12-pa"ss\\word-SECRET';
+
+/**
+ * On a curl the CLI refuses: `call` is refused with the documented error and
+ * nothing reached `panel`. Returns true then, for the test to stop there.
+ */
+async function refusedOnThisCurl(call, panel) {
+  if (CURL_REFUSAL === null) return false;
+  await assert.rejects(call(), (err) => {
+    assert.ok(err instanceof CurlTlsRefusedError, err.message);
+    assert.equal(err.message, CURL_REFUSAL);
+    return true;
+  });
+  if (panel) {
+    assert.deepEqual(panel.seen, [], 'no request reached the panel');
+    assert.deepEqual(panel.handshakes, [], 'no handshake: no client certificate');
+  }
+  return true;
+}
 
 /** @type {Awaited<ReturnType<typeof makeTlsFixtures>>} */
 let tls;
@@ -215,6 +240,16 @@ test('the registry token reaches the verified panel on stdin; curl shows neither
       registryUrl: 'https://feria.example.com',
       auth: { kind: 'token', token: TOKEN },
     };
+    const call = () =>
+      curlPanelRequest({
+        identity: panel.identity,
+        method: 'PUT',
+        path: '/api/registry-credential',
+        body,
+        p12Path: tls.p12Path,
+        p12Password: P12_PASSWORD,
+      });
+    if (await refusedOnThisCurl(call, panel)) return;
     const result = await curlPanelRequest({
       identity: panel.identity,
       method: 'PUT',
@@ -260,6 +295,9 @@ test('a body-less request sends no body and no content type; a refusal keeps its
       p12Path: tls.p12Path,
       p12Password: P12_PASSWORD,
     };
+    const del = () =>
+      curlPanelRequest({ ...options, method: 'DELETE', path: '/api/registry-credential' });
+    if (await refusedOnThisCurl(del, panel)) return;
     assert.deepEqual(
       await curlPanelRequest({ ...options, method: 'DELETE', path: '/api/registry-credential' }),
       { configured: false, removed: true },
@@ -282,50 +320,58 @@ test('a body-less request sends no body and no content type; a refusal keeps its
 });
 
 /**
- * Make one request with the registry token to `listener` and expect it to be
- * refused before anything reached it: no request and no completed
- * handshake, so no client certificate either.
+ * Make one request with the registry token to a listener that is not the
+ * panel (it presents `presented`, or the panel's certificate with `tlsOptions`
+ * the CLI must refuse) and expect it refused before anything reached it: no
+ * application data, and no client certificate in any handshake — read from
+ * the listener's TLS trace. On a curl the CLI refuses, the refusal comes
+ * first; the listener must still have received nothing.
  */
-async function expectRefusedBefore(listener) {
-  await assert.rejects(
-    curlPanelRequest({
-      identity: listener.identity,
-      method: 'PUT',
-      path: '/api/registry-credential',
-      body: { auth: { kind: 'token', token: TOKEN } },
-      p12Path: tls.p12Path,
-      p12Password: P12_PASSWORD,
-    }),
-    (err) => {
-      assert.ok(
-        err.message.startsWith(
-          `The listener on 127.0.0.1:${listener.identity.port} did not prove it is the panel: ` +
-            `it must present ${tls.panel.certPath}. Nothing was sent to it.`,
-        ),
-        err.message,
-      );
-      assert.ok(!err.message.includes(TOKEN));
-      return true;
-    },
-  );
-  assert.deepEqual(listener.seen, [], 'no request reached it');
-  assert.deepEqual(listener.handshakes, [], 'no handshake completed: no client certificate');
+async function expectRefusedBefore(presented, tlsOptions = {}) {
+  const listener = await traceListener(presented, tlsOptions);
+  try {
+    await assert.rejects(
+      curlPanelRequest({
+        identity: { certPath: tls.panel.certPath, address: PANEL_ADDRESS, port: listener.port },
+        method: 'PUT',
+        path: '/api/registry-credential',
+        body: { auth: { kind: 'token', token: TOKEN } },
+        p12Path: tls.p12Path,
+        p12Password: P12_PASSWORD,
+      }),
+      (err) => {
+        if (CURL_REFUSAL !== null) {
+          assert.equal(err.message, CURL_REFUSAL);
+        } else {
+          assert.ok(
+            err.message.startsWith(
+              `The listener on 127.0.0.1:${listener.port} did not prove it is the panel: ` +
+                `it must present ${tls.panel.certPath}. Nothing was sent to it.`,
+            ),
+            err.message,
+          );
+        }
+        assert.ok(!err.message.includes(TOKEN));
+        return true;
+      },
+    );
+    assert.equal(
+      await listener.clientCertificatePresented(),
+      false,
+      'no client certificate reached it, in any handshake',
+    );
+    assert.equal(listener.dataReceived(), false, 'no request reached it');
+  } finally {
+    listener.close();
+  }
 }
 
 test("a listener on the panel's port without the panel's key gets no request and no client certificate", async () => {
   // Someone else's listener on the port nginx does not hold, with a
   // certificate for the same address.
-  const squatter = await standInPanel(
-    tls.impostor,
-    () => ({ status: 200, body: '{"configured":true}' }),
-    {},
-    tls.panel.certPath,
-  );
-  try {
-    await expectRefusedBefore(squatter);
-  } finally {
-    squatter.server.close();
-  }
+  await expectRefusedBefore(tls.impostor);
+  // And one whose certificate names someone else entirely.
+  await expectRefusedBefore(tls.named);
 });
 
 test('a listener offering only RSA key exchange never gets the client certificate', async () => {
@@ -334,14 +380,53 @@ test('a listener offering only RSA key exchange never gets the client certificat
   // the key, so a listener presenting the panel's certificate could collect
   // the admin certificate from the handshake. The CLI offers forward-secret
   // suites only — here even the real key gets no handshake that way.
-  const rsaOnly = await standInPanel(tls.panel, undefined, {
+  await expectRefusedBefore(tls.panel, {
     maxVersion: 'TLSv1.2',
     ciphers: 'AES128-GCM-SHA256:AES256-GCM-SHA384',
   });
+});
+
+test('a curl that verifies the panel only after the handshake is never run with the certificate', async () => {
+  // A stand-in curl that reports itself as an affected release and records
+  // how it is called: the CLI asks its version, refuses with the documented
+  // error, and never runs it with the client certificate.
+  const dir = await mkdtemp(path.join(tmpdir(), 'lamaste-cli-fake-curl-'));
+  const log = path.join(dir, 'calls');
+  const fake = path.join(dir, 'curl');
+  await writeFile(
+    fake,
+    `#!/bin/sh\necho "$@" >> '${log}'\necho 'curl 8.18.0 (x86_64-pc-linux-gnu) libcurl/8.18.0 OpenSSL/3.5.5 zlib/1.3.1'\n`,
+    { mode: 0o755 },
+  );
+  const script = `
+    import { curlPanelRequest } from ${JSON.stringify(panelApiUrl)};
+    try {
+      await curlPanelRequest({ identity: { certPath: '/nonexistent.pem', address: '203.0.113.7', port: 9 },
+        method: 'GET', path: '/api/tunnels', p12Path: '/nonexistent.p12', p12Password: 'x' });
+      console.log('ANSWERED');
+    } catch (err) { console.log(JSON.stringify({ name: err.name, code: err.code, message: err.message })); }
+  `;
   try {
-    await expectRefusedBefore(rsaOnly);
+    const result = await execa(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.dirname(fileURLToPath(import.meta.url)),
+      env: { PATH: `${dir}:${process.env.PATH}` },
+    });
+    const refused = JSON.parse(result.stdout.trim());
+    assert.equal(refused.name, 'CurlTlsRefusedError');
+    assert.equal(refused.code, 'curl_verifies_after_handshake');
+    assert.match(
+      refused.message,
+      /^curl 8\.18\.0 with OpenSSL verifies the panel only after the TLS handshake/,
+    );
+    assert.match(refused.message, /Install curl 8\.24\.0 or later/);
+    assert.deepEqual(
+      (await readFile(log, 'utf8')).trim().split('\n'),
+      ['-V'],
+      'only asked its version',
+    );
   } finally {
-    rsaOnly.server.close();
+    await rm(dir, { recursive: true, force: true });
+    resetCurlTlsVerdicts();
   }
 });
 
@@ -358,7 +443,7 @@ test('the panel certificate for another address is refused too', async () => {
         p12Path: tls.p12Path,
         p12Password: P12_PASSWORD,
       }),
-      /did not prove it is the panel/,
+      CURL_REFUSAL === null ? /did not prove it is the panel/ : CurlTlsRefusedError,
     );
     assert.deepEqual(panel.seen, []);
   } finally {
@@ -381,6 +466,10 @@ test('nothing listening is reported as such', async () => {
       p12Password: P12_PASSWORD,
     }),
     (err) => {
+      if (CURL_REFUSAL !== null) {
+        assert.equal(err.message, CURL_REFUSAL);
+        return true;
+      }
       assert.ok(
         err.message.startsWith(`Nothing listens on 127.0.0.1:${port} — is nginx running?`),
         err.message,
@@ -653,3 +742,53 @@ test("a refused settings change keeps each field's message, the revision and the
       err.errors === undefined && err.revision === undefined && !Object.hasOwn(err, 'hosting'),
   );
 });
+
+test('the trace listener sees a certificate presented in a handshake the client then aborts', async () => {
+  // Node's TLS client checks the server after the handshake: over TLS 1.2 it
+  // presents its certificate to the impostor, then refuses it. The capture
+  // the tests above rely on must see that.
+  const nodeTls = await import('node:tls');
+  const listener = await traceListener(tls.impostor, { maxVersion: 'TLSv1.2' });
+  try {
+    const client = await makeClientPem();
+    await new Promise((resolve) => {
+      const socket = nodeTls.connect({
+        host: '127.0.0.1',
+        port: listener.port,
+        ca: [tls.panel.cert],
+        cert: client.cert,
+        key: client.key,
+        checkServerIdentity: () => undefined,
+      });
+      socket.once('secureConnect', resolve);
+      socket.once('error', resolve);
+    });
+    assert.equal(await listener.clientCertificatePresented(), true);
+  } finally {
+    listener.close();
+  }
+});
+
+/** The admin client certificate and key as PEM (the fixtures keep them in the P12). */
+async function makeClientPem() {
+  const out = await execa(
+    'openssl',
+    ['pkcs12', '-in', tls.p12Path, '-nodes', '-passin', 'stdin', ...legacyFlag()],
+    { input: `${P12_PASSWORD}\n` },
+  );
+  const cert = /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/.exec(out.stdout)?.[0];
+  const key = /-----BEGIN (?:RSA )?PRIVATE KEY-----[\s\S]+?-----END (?:RSA )?PRIVATE KEY-----/.exec(
+    out.stdout,
+  )?.[0];
+  assert.ok(cert && key, 'the P12 holds the certificate and key');
+  return { cert, key };
+}
+
+/** OpenSSL 3 and later need -legacy for the fixtures' SHA-1/3DES P12; LibreSSL has no such flag. */
+function legacyFlag() {
+  return /^OpenSSL [3-9]/.test(execaSyncVersion()) ? ['-legacy'] : [];
+}
+
+function execaSyncVersion() {
+  return execaSync('openssl', ['version']).stdout;
+}

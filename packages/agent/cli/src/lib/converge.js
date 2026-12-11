@@ -2,6 +2,7 @@ import { convergeChiselService, requireAgentConfig } from '@lamalibre/lamaste/ag
 import { createPluginConfigDeliverer, repairAppHostRecord } from './app-host-jobs.js';
 import {
   acknowledgePluginConfig,
+  ensurePanelCertificate,
   fetchAgentConfig,
   fetchChiselCredential,
   fetchPluginConfig,
@@ -20,7 +21,9 @@ import {
  * @returns {Promise<{ result: import('@lamalibre/lamaste/agent').ConvergeResult, response: object, delivered: string[] }>}
  */
 export async function convergeWithPanel(label, options = {}) {
-  const config = await requireAgentConfig(label);
+  // An agent set up before 4.17 stores the panel's certificate first, so
+  // every call below verifies the panel inside the TLS handshake.
+  const config = await ensurePanelCertificate(label, await requireAgentConfig(label));
   const response = await fetchAgentConfig(config);
   // An unreadable record of the agent halves installed here is rebuilt from
   // the helper's owner records; otherwise the config sync fails closed.

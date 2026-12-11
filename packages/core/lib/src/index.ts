@@ -1236,3 +1236,19 @@ export type {
   InvitationRevokeReason,
   InvitationStatus,
 } from './invitations.js';
+
+// Panel TLS: verify the panel in the handshake, before a client certificate goes out
+export {
+  CURL_DEFERRED_VERIFY_FIRST,
+  CURL_DEFERRED_VERIFY_FIXED,
+  CURL_OPENSSL_FAMILY,
+  CurlTlsRefusedError,
+  assertCurlVerifiesInHandshake,
+  curlClientCertificateRefusal,
+  fetchPanelCertificate,
+  isIpPanelUrl,
+  panelKeyPinOf,
+  parseCurlVersion,
+  resetCurlTlsVerdicts,
+} from './panel-tls.js';
+export type { CurlVersionInfo } from './panel-tls.js';

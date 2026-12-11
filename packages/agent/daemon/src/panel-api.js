@@ -14,44 +14,11 @@ import { writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { execa } from 'execa';
 import { isNpmScope } from '@lamalibre/lamaste';
-import { agentDataDir, sweepStaleCurlConfigs } from '@lamalibre/lamaste/agent';
-
-// ---------------------------------------------------------------------------
-// Server cert pinning (B10) — one-shot warning when no pin is on file
-// ---------------------------------------------------------------------------
-
-const _missingPinWarned = new Set();
-function warnMissingPin(panelUrl, log) {
-  const key = panelUrl || '<unknown>';
-  if (_missingPinWarned.has(key)) return;
-  _missingPinWarned.add(key);
-  const msg =
-    `[lamaste-agentd] WARNING: no pinned panel server cert for ${key}. ` +
-    `Falling back to insecure -k. Re-enroll the agent or run ` +
-    `\`lamaste-agent panel reset-pin\` to capture a pin.`;
-  if (log && typeof log.warn === 'function') {
-    log.warn(msg);
-  } else {
-    console.warn(msg);
-  }
-}
-
-/**
- * Build curl TLS verification args based on the agent config's pin.
- * @param {object|null|undefined} pinSource
- * @returns {string[]}
- */
-function tlsVerifyArgs(pinSource) {
-  const pin = pinSource?.panelServerPubkeySha256;
-  if (typeof pin === 'string' && pin.length > 0) {
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(pin)) {
-      throw new Error('panelServerPubkeySha256 contains invalid base64 characters');
-    }
-    return ['--pinnedpubkey', `sha256//${pin}`, '-k'];
-  }
-  warnMissingPin(pinSource?.panelUrl);
-  return ['-k'];
-}
+import {
+  agentDataDir,
+  authenticatedPanelCurlTls,
+  sweepStaleCurlConfigs,
+} from '@lamalibre/lamaste/agent';
 
 // ---------------------------------------------------------------------------
 // Curl config file management
@@ -103,17 +70,18 @@ async function removeCurlConfig(configPath) {
 }
 
 /**
- * Build common curl args for mTLS authentication via config file.
- * Server-side TLS is verified via the pinned public-key digest captured at
- * enrollment (`--pinnedpubkey 'sha256//<base64>'`). Falls back to `-k`
- * with a one-shot warning for legacy agents lacking a pin.
+ * Build common curl args for mTLS authentication via config file. The
+ * panel is verified inside the TLS handshake, before the client certificate
+ * goes out (core `authenticatedPanelCurlTls`: an IP panel by its own
+ * certificate as the only CA, a domain panel by the system's CAs; never
+ * `-k`).
  *
  * @param {string} configPath
- * @param {object|null|undefined} pinSource
+ * @param {string[]} tlsArgs
  * @returns {string[]}
  */
-function certArgs(configPath, pinSource) {
-  return ['-K', configPath, '-s', '-f', '--max-time', '30', ...tlsVerifyArgs(pinSource)];
+function certArgs(configPath, tlsArgs) {
+  return ['-K', configPath, '-s', '-f', '--max-time', '30', ...tlsArgs];
 }
 
 /**
@@ -149,41 +117,51 @@ function extractSafeUrl(args) {
  */
 async function curlWithConfig(baseDir, p12Path, p12Password, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  const configPath = await createCurlConfig(baseDir, p12Path, p12Password);
+  const tls = await authenticatedPanelCurlTls(safeUrl, pinSource, baseDir);
   try {
-    return await execa('curl', [...certArgs(configPath, pinSource), ...preArgs, safeUrl]);
+    const configPath = await createCurlConfig(baseDir, p12Path, p12Password);
+    try {
+      return await execa('curl', [...certArgs(configPath, tls.args), ...preArgs, safeUrl]);
+    } finally {
+      await removeCurlConfig(configPath);
+    }
   } finally {
-    await removeCurlConfig(configPath);
+    await tls.cleanup();
   }
 }
 
 /**
  * Execute curl using a macOS Keychain identity for mTLS.
+ * @param {string} baseDir - Directory for the panel CA file
  * @param {string} keychainIdentity
  * @param {string[]} extraArgs
  * @param {object|null|undefined} [pinSource]
  * @returns {Promise<import('execa').ExecaReturnValue>}
  */
-async function curlWithKeychain(keychainIdentity, extraArgs, pinSource) {
+async function curlWithKeychain(baseDir, keychainIdentity, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return execa('curl', [
-    '--cert',
-    keychainIdentity,
-    '-s',
-    '-f',
-    '--max-time',
-    '30',
-    ...tlsVerifyArgs(pinSource),
-    ...preArgs,
-    safeUrl,
-  ]);
+  const tls = await authenticatedPanelCurlTls(safeUrl, pinSource, baseDir);
+  try {
+    return await execa('curl', [
+      '--cert',
+      keychainIdentity,
+      '-s',
+      '-f',
+      '--max-time',
+      '30',
+      ...tls.args,
+      ...preArgs,
+      safeUrl,
+    ]);
+  } finally {
+    await tls.cleanup();
+  }
 }
 
 /**
  * Execute an authenticated curl command, dispatching to the correct auth
- * method based on the config. The agent config is also the pin source —
- * `panelServerPubkeySha256`, when present, becomes
- * `--pinnedpubkey 'sha256//<base64>'`.
+ * method based on the config. The agent config is also the pin source
+ * (`panelServerPubkeySha256`, `panelServerCertificate`).
  *
  * @param {string} baseDir - Directory for temp files
  * @param {object} config - Agent config object
@@ -192,7 +170,7 @@ async function curlWithKeychain(keychainIdentity, extraArgs, pinSource) {
  */
 async function curlAuthenticated(baseDir, config, extraArgs) {
   if (config.authMethod === 'keychain') {
-    return curlWithKeychain(config.keychainIdentity, extraArgs, config);
+    return curlWithKeychain(baseDir, config.keychainIdentity, extraArgs, config);
   }
   return curlWithConfig(baseDir, config.p12Path, config.p12Password, extraArgs, config);
 }

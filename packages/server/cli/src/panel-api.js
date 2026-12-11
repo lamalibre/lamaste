@@ -9,6 +9,9 @@
  * vhost on loopback only when it should be listening, and checks it presents
  * the panel's own certificate, read from disk (see `panel-identity.js`) —
  * port 9292 is one any local user could listen on when nginx does not.
+ * curl checks that certificate inside the TLS handshake, before it presents
+ * the admin certificate; a curl that checks only afterwards (8.17.0 up to
+ * 8.24.0 with OpenSSL, core `panel-tls.ts`) is refused before it runs.
  *
  * Nothing secret is ever an argument of curl: other local users can read a
  * process's command line (`ps`, `/proc/<pid>/cmdline`). The P12 password is
@@ -22,7 +25,7 @@ import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execa } from 'execa';
-import { SETTINGS_KEY_RE } from '@lamalibre/lamaste';
+import { SETTINGS_KEY_RE, assertCurlVerifiesInHandshake } from '@lamalibre/lamaste';
 import { PKI_DIR, readConfig } from './config.js';
 import { PANEL_LOOPBACK, assertPanelListener, readPanelIdentity } from './panel-identity.js';
 
@@ -376,6 +379,9 @@ export async function curlPanelRequest({
   p12Password,
   timeoutMs = 30000,
 }) {
+  // A curl that verifies the panel only after the handshake would present
+  // the admin certificate to whatever holds the port first: refused.
+  await assertCurlVerifiesInHandshake();
   return withCurlConfig(curlConfigLine('pass', p12Password), async (configPath) => {
     const { args, input } = buildPanelCurlRequest({
       identity,

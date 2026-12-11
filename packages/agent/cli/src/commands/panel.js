@@ -106,6 +106,7 @@ async function resetPin(label, config, isJson) {
     current.panelServerPubkeySha256 = digests.pubkeySha256Base64;
     current.panelServerCertSha256Hex = digests.certSha256Hex;
     current.panelServerCertPinnedAt = new Date().toISOString();
+    current.panelServerCertificate = digests.certificatePem;
     current.updatedAt = new Date().toISOString();
   });
 
