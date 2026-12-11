@@ -1,6 +1,6 @@
 [package]
 name = "lamaste-desktop"
-version = "4.16.0"
+version = "5.0.0"
 edition = "2021"
 
 [dependencies]
