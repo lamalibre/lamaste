@@ -368,15 +368,15 @@ export interface ProbeTrace {
  * - Only the listener's own lines carry `nonce`, chosen by the parent for
  *   this run and given to the listener on its stdin; no client knows it.
  *   They say when a connection was accepted and when it ended, after
- *   everything the listener read from it; and where the listener can
- *   (Node 20.4 on, which it says first): that a ClientHello offering
- *   protocols has been read, and whether a name it offered was not
+ *   everything the listener read from it; that a ClientHello offering
+ *   protocols has been read; and whether a name it offered was not
  *   printable ASCII.
  * - A ClientHello's body is skipped. One that offers protocols, up to the
  *   listener's line that it was read (OpenSSL prints their names after
- *   its line for the extension, so that line is its own); on an older
- *   Node, and for a ClientHello offering none, up to the next record
- *   header.
+ *   its line for the extension, so that line is its own; without the
+ *   listener's line the body never ends, and the handshake is never
+ *   complete); one offering none — it has no text of the client's —, up
+ *   to the next record header.
  * - Only lines of the exact shape OpenSSL prints are read.
  * - Each handshake belongs to the connection the listener accepted last
  *   that has none yet (a second ClientHello before the listener sent its
@@ -384,10 +384,6 @@ export interface ProbeTrace {
  *   complete when the listener sent its Certificate on it and that
  *   connection ended; a handshake no connection accounts for never is.
  *
- * What a client could still write — before the end of a ClientHello's
- * body on an older Node — only adds: a certificate presented, which
- * refuses a curl, or a handshake no connection accounts for, which fails
- * the run. It cannot take away what a connection's own records show.
  */
 export function readProbeTrace(trace: string, nonce: string): ProbeTrace {
   const prefix = `${MARK} ${nonce} `;
@@ -405,7 +401,6 @@ export function readProbeTrace(trace: string, nonce: string): ProbeTrace {
   let received: boolean | null = null;
   let inClientHello = false;
   let untilHello = false;
-  let helloMarked = false;
   let certificatePresented = false;
   let forged = false;
   for (const line of trace.split('\n')) {
@@ -420,8 +415,6 @@ export function readProbeTrace(trace: string, nonce: string): ProbeTrace {
           connection.open = false;
           if (connection.handshake) connection.handshake.ended = true;
         }
-      } else if (what === 'ALPN-CALLBACK' && id === undefined) {
-        helloMarked = true;
       } else if (what === 'HELLO' && id === undefined) {
         inClientHello = false;
         untilHello = false;
@@ -438,7 +431,7 @@ export function readProbeTrace(trace: string, nonce: string): ProbeTrace {
       continue;
     }
     if (inClientHello) {
-      if (helloMarked && ALPN_EXTENSION.test(line)) untilHello = true;
+      if (ALPN_EXTENSION.test(line)) untilHello = true;
       continue;
     }
     const message = HANDSHAKE_MESSAGE.exec(line);
@@ -497,17 +490,21 @@ process.stdin.on('data', (c) => {
   const nl = input.indexOf('\\n');
   if (nl === -1 || globalThis.started) return;
   globalThis.started = true;
+  // ALPNCallback came in Node 20.4; an older Node ignores the option, and
+  // its traces could not be read.
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 20 || (major === 20 && minor < 4)) {
+    process.stdout.write('ERROR NODE_BEFORE_20_4\\n');
+    process.exit(3);
+  }
   const options = JSON.parse(input.slice(0, nl));
   if (!/^[0-9a-f]{32}$/.test(options.nonce)) process.exit(4);
   nonce = options.nonce;
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major > 20 || (major === 20 && minor >= 4)) mark('ALPN-CALLBACK');
   server = tls.createServer({
     cert: options.cert, key: options.key, requestCert: true, rejectUnauthorized: false,
     enableTrace: true, minVersion: options.protocol, maxVersion: options.protocol,
-    // Node 20.4 on (said above): called once a ClientHello offering
-    // protocols has been read (and traced). OpenSSL printed their names as
-    // they are.
+    // Called once a ClientHello offering protocols has been read (and
+    // traced). OpenSSL printed their names as they are.
     ALPNCallback: ({ protocols }) => {
       if (!protocols.every((p) => /^[!-~]+$/.test(p))) mark('FORGED');
       mark('HELLO');

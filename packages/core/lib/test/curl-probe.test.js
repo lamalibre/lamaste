@@ -53,7 +53,6 @@ const mark = (what) => `LAMASTE-PROBE ${NONCE} ${what}`;
 const read = (lines) => readProbeTrace(lines.join('\n'), NONCE);
 /** One connection's handshake as the listener traces it, up to its flight's end. */
 const flight = (id, { alpn = true } = {}) => [
-  ...(id === 1 ? [mark('ALPN-CALLBACK')] : []),
   mark(`CONNECTION ${id}`),
   'Received TLS Record',
   '    ClientHello, Length=224',
@@ -129,7 +128,6 @@ test("readProbeTrace: complete only when every connection's trace is whole", () 
   assert.equal(complete([...flight(1), mark('ENDED 1'), ...flight(2).slice(1)]), false);
   // A HelloRetryRequest: a second ClientHello on the same connection.
   const retry = [
-    mark('ALPN-CALLBACK'),
     mark('CONNECTION 1'),
     'Received TLS Record',
     '    ClientHello, Length=224',
@@ -169,8 +167,7 @@ test('readProbeTrace: lines a client writes through its protocol names count for
     'LAMASTE-PROBE: CONNECTION ENDED',
     mark('ENDED 1').replace(NONCE, 'f'.repeat(32)),
   ];
-  const hello = (names, after, { callback = true } = {}) => [
-    ...(callback ? [mark('ALPN-CALLBACK')] : []),
+  const hello = (names, after) => [
     mark('CONNECTION 1'),
     'Received TLS Record',
     '    ClientHello, Length=512',
@@ -200,12 +197,15 @@ test('readProbeTrace: lines a client writes through its protocol names count for
     complete: false,
     forged: false,
   });
-  // An older Node (no line that the ClientHello was read): the body is
-  // skipped up to the next record header — here an injected one. What
-  // follows can only add: a certificate presented, never a connection's end.
-  const older = read(hello(['x', ...injected], [], { callback: false }));
-  assert.equal(older.certificatePresented, true);
-  assert.equal(older.complete, false);
+  // Without the listener's line that the ClientHello was read, its body
+  // never ends: nothing after it counts, and the handshake is never
+  // complete, whatever its connection's end says.
+  assert.deepEqual(read([...hello(['x', ...injected], []), mark('ENDED 1')]), {
+    handshakeSeen: true,
+    certificatePresented: false,
+    complete: false,
+    forged: false,
+  });
 });
 
 test('parseCurlVersion names the TLS backends, for the refusal message only', () => {
@@ -425,6 +425,21 @@ test('a client that writes lines into the trace through its protocol names fails
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   for (const outcome of result.outcomes.filter((o) => o.kind === 'verify')) {
     assert.match(outcome.failure, /not printable ASCII/);
+  }
+});
+
+test('a listener on a Node before 20.4 refuses to run: the probe fails, never degrades', async () => {
+  const older = listenerFor(
+    () => true,
+    (source) => source.replace("process.versions.node.split('.')", "'20.3.1'.split('.')"),
+  );
+  const result = await probeCurlWithListener(standInCurl('strict'), {
+    timeoutMs: 10_000,
+    listenerFor: older,
+  });
+  assert.equal(result.problem, 'probe_failed');
+  for (const outcome of result.outcomes) {
+    assert.match(outcome.failure, /NODE_BEFORE_20_4/);
   }
 });
 
