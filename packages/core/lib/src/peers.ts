@@ -389,6 +389,12 @@ export const PEER_PATH_PROBLEMS = [
   'encoded_percent',
   /** A `%` not followed by two hex digits, or escapes that are not UTF-8. */
   'bad_escape',
+  /**
+   * A segment longer than {@link PEER_PATH_SEGMENT_MAX_LENGTH} once decoded:
+   * Fastify's router gives up on a longer parameter and falls back to a `*`
+   * sibling, where the relay matched the parameter.
+   */
+  'segment_too_long',
   /** A control character (C0, DEL or C1), raw or percent-encoded. */
   'control',
   /**
@@ -400,6 +406,15 @@ export const PEER_PATH_PROBLEMS = [
 ] as const;
 
 export type PeerPathProblem = (typeof PEER_PATH_PROBLEMS)[number];
+
+/**
+ * The longest a path segment may be once percent-decoded, in UTF-16 code
+ * units (JavaScript string length — what find-my-way counts): Fastify's
+ * default `maxParamLength`. A provider's router must accept parameters at
+ * least this long (`peerSurface` refuses to start otherwise), so a segment
+ * the relay matched as a parameter is never routed elsewhere.
+ */
+export const PEER_PATH_SEGMENT_MAX_LENGTH = 100;
 
 /**
  * The characters RFC 3986 allows raw in a path segment (`pchar`, less
@@ -461,7 +476,8 @@ function rawCharProblem(part: string, extra: string): PeerPathProblem | null {
  * `%2E`, … — a decoding router would read `/units/%65xport` as the literal
  * `/units/export`, where the relay matched a parameter); no `%2F`, `%5C`
  * or `%25` (in either case); no control character, raw or encoded (C1
- * included); every segment percent-decodes to UTF-8. What remains decodes
+ * included); every segment percent-decodes to UTF-8, at most
+ * {@link PEER_PATH_SEGMENT_MAX_LENGTH} UTF-16 code units long. What remains decodes
  * only to characters a literal segment can never hold, so a literal is
  * matched byte for byte on both sides, and a parameter or `*` — whose
  * value the router decodes — is the only place an escape can be. Encoded
@@ -504,6 +520,7 @@ export function peerRequestPathProblem(target: unknown): PeerPathProblem | null 
     for (const ch of decoded) {
       if (isControl(ch.codePointAt(0) ?? 0)) return 'control';
     }
+    if (decoded.length > PEER_PATH_SEGMENT_MAX_LENGTH) return 'segment_too_long';
   }
   return rawCharProblem(queryPart, '/?');
 }

@@ -46,6 +46,7 @@ import type { PeerCallerIdentity, VerifiedCallerAssertion } from '../caller-asse
 import {
   AGENT_HALF_PEERS_EVENTS_PULL_PATH,
   AGENT_HALF_PEERS_PATH,
+  PEER_PATH_SEGMENT_MAX_LENGTH,
   PEER_PROTOCOL_VERSION,
   peerEndpointAdmitsRoute,
   peerRequestPathProblem,
@@ -187,6 +188,29 @@ function peerSurfacePathProblem(url: string): string | null {
   return peerRequestPathProblem(url.slice(AGENT_HALF_PEER_PREFIX.length));
 }
 
+/**
+ * Why an instance's router would read a path otherwise than the relay
+ * matched it, or null. The relay matches case-sensitively and admits
+ * segments up to {@link PEER_PATH_SEGMENT_MAX_LENGTH} decoded code units;
+ * a router that folds case, or gives up on a shorter parameter (and falls
+ * back to a `*` sibling), would run another endpoint than the one asserted.
+ * Fastify 5 takes these from `routerOptions` when given, else from the
+ * top-level options — read both, `routerOptions` first.
+ */
+export function peerRouterMismatch(initialConfig: unknown): string | null {
+  const config = (initialConfig ?? {}) as Record<string, unknown>;
+  const router = (config['routerOptions'] ?? {}) as Record<string, unknown>;
+  const caseSensitive = router['caseSensitive'] ?? config['caseSensitive'] ?? true;
+  const maxParamLength = router['maxParamLength'] ?? config['maxParamLength'] ?? 100;
+  if (caseSensitive !== true) {
+    return 'peerSurface needs a case-sensitive router (Fastify caseSensitive: true, the default)';
+  }
+  if (typeof maxParamLength !== 'number' || maxParamLength < PEER_PATH_SEGMENT_MAX_LENGTH) {
+    return `peerSurface needs a router maxParamLength of at least ${PEER_PATH_SEGMENT_MAX_LENGTH} (Fastify's default), the longest segment the relay admits`;
+  }
+  return null;
+}
+
 /** What Fastify's `printRoutes()` answers for an instance with no route. */
 const EMPTY_ROUTE_TREE = '(empty tree)';
 
@@ -274,6 +298,10 @@ export function createPeerAdminHandler(opts: PeerSurfaceOptions): {
  * Register the peer surface on a Fastify instance — not encapsulated, so its
  * guard covers every `/peer` route of the instance: `fastify.register(peerSurface(opts))`.
  *
+ * **Its router must read paths as the relay does:** case-sensitive, and
+ * parameters up to `PEER_PATH_SEGMENT_MAX_LENGTH` (Fastify's defaults) —
+ * registering it on an instance configured otherwise fails.
+ *
  * **Register it before any `/peer` route.** Fastify gives a hook only to
  * the contexts created after it, so a `/peer` route registered earlier would
  * be out of the guard's reach: registering it after one fails (and when the
@@ -286,6 +314,8 @@ export function createPeerAdminHandler(opts: PeerSurfaceOptions): {
 export function peerSurface(opts: PeerSurfaceOptions): (fastify: FastifyInstance) => Promise<void> {
   const admin = createPeerAdminHandler(opts);
   const plugin = async (fastify: FastifyInstance): Promise<void> => {
+    const mismatch = peerRouterMismatch(fastify.initialConfig);
+    if (mismatch !== null) throw new Error(mismatch);
     const existing = routedPaths(fastify.printRoutes());
     if (existing === null) {
       throw new Error("peerSurface could not read the instance's routes; register it first");

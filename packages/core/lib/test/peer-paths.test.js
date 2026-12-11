@@ -129,6 +129,12 @@ const ATTACKS = [
   ['/units/a%2eb', 'encoded_unreserved'],
   ['/units/%2e%2e%2e', 'encoded_unreserved'],
   ['/units/...%2e', 'encoded_unreserved'],
+  // A segment longer than 100 code units once decoded: Fastify's router
+  // falls back from `/units/:id` to `/units/*` (the fuzz counter-example).
+  [`/units/${'x'.repeat(101)}`, 'segment_too_long'],
+  [`/units/${'%C3%A9'.repeat(101)}`, 'segment_too_long'],
+  [`/units/${'%F0%9F%98%80'.repeat(51)}`, 'segment_too_long'], // 102 UTF-16 code units
+  [`/${'a'.repeat(101)}/1`, 'segment_too_long'],
   // A semicolon in the path: a router that delimits on it would cut there.
   ['/units/export;x', 'bad_char'],
   ['/units/42;jsessionid=1', 'bad_char'],
@@ -223,6 +229,9 @@ const LEGITIMATE = [
   ['/units/...', ['units', '...']],
   ['/units/.hidden', ['units', '.hidden']],
   ['/units/v1.2.3~rc_1-x', ['units', 'v1.2.3~rc_1-x']],
+  [`/units/${'x'.repeat(100)}`, ['units', 'x'.repeat(100)]],
+  [`/units/${'%C3%A9'.repeat(100)}`, ['units', 'é'.repeat(100)]],
+  [`/units/${'%F0%9F%98%80'.repeat(50)}`, ['units', '😀'.repeat(50)]],
 ];
 
 test('peerRequestPathProblem: every attack path is refused, with its reason', () => {
@@ -293,6 +302,9 @@ const TOKENS = [
   'export',
   'expor',
   'b',
+  // Near the segment limit, so long segments land on both sides of it.
+  'y'.repeat(48),
+  '%C3%A9'.repeat(30),
   '%20',
   '\\',
   ' ',
@@ -361,6 +373,7 @@ test("fuzz: whatever passes is routed by the provider's router (find-my-way) to 
     '/units/export',
     '/units/:a',
     '/units/export/:b',
+    '/units/*',
     '/a/b',
     '/a/:b',
     '/export',

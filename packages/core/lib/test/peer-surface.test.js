@@ -25,6 +25,7 @@ import {
   peerCallerOf,
   peerContextOf,
   peerRoute,
+  peerRouterMismatch,
   peerSurface,
 } from '../dist/agent/index.js';
 
@@ -474,4 +475,41 @@ test('a target the relay would refuse is answered 400 before any route runs, the
   assert.equal(ok.statusCode, 200);
   assert.equal(ok.json().unit, 'Jürgen');
   await app.close();
+});
+
+test('peerSurface refuses a router that reads paths otherwise than the relay: case-folding, or short parameters', async () => {
+  const { verifier } = countingVerifier();
+  for (const options of [
+    { caseSensitive: false },
+    { maxParamLength: 50 },
+    { routerOptions: { caseSensitive: false } },
+    { routerOptions: { maxParamLength: 99 } },
+  ]) {
+    const app = Fastify(options);
+    await assert.rejects(
+      app.register(peerSurface({ verifier })).ready(),
+      /case-sensitive router|maxParamLength of at least 100/,
+      JSON.stringify(options),
+    );
+    await app.close().catch(() => {});
+  }
+  for (const options of [{}, { maxParamLength: 500 }, { routerOptions: { maxParamLength: 100 } }]) {
+    const app = Fastify(options);
+    await app.register(peerSurface({ verifier }));
+    app.get(
+      '/peer/x',
+      peerRoute(async () => ({})),
+    );
+    await app.ready();
+    await app.close();
+  }
+  // routerOptions win over the top-level options, as in Fastify 5.
+  assert.equal(
+    peerRouterMismatch({ maxParamLength: 10, routerOptions: { maxParamLength: 200 } }),
+    null,
+  );
+  assert.match(
+    peerRouterMismatch({ caseSensitive: true, routerOptions: { caseSensitive: false } }),
+    /case-sensitive/,
+  );
 });

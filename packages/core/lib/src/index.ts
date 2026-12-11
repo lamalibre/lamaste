@@ -492,6 +492,7 @@ export {
   matchPeerEndpoint,
   peerEndpointAdmitsRoute,
   PEER_PATH_PROBLEMS,
+  PEER_PATH_SEGMENT_MAX_LENGTH,
   peerRequestPathProblem,
   peerPatternsOverlap,
   peerScopeAmbiguities,
