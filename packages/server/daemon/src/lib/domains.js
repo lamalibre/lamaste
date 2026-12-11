@@ -1098,8 +1098,37 @@ export function scheduleRenderRetry(logger) {
 }
 
 /** How long a change of tunnels or sites waits before the hosts it names are rendered. */
-const HOST_RENDER_DELAY_MS = 100;
+export const HOST_RENDER_DELAY_MS = 100;
 let hostRenderTimer = null;
+
+/**
+ * What schedules the host render. `set`'s callback returns the render's
+ * promise, so a test's timer can fire it and wait for it.
+ *
+ * @typedef {{ set: (fire: () => Promise<void>, ms: number) => unknown, clear: (handle: unknown) => void }} HostRenderTimers
+ * @type {HostRenderTimers}
+ */
+const realHostRenderTimers = {
+  set: (fire, ms) => {
+    const timer = setTimeout(fire, ms);
+    timer.unref();
+    return timer;
+  },
+  clear: (timer) => clearTimeout(/** @type {NodeJS.Timeout} */ (timer)),
+};
+let hostRenderTimers = realHostRenderTimers;
+
+/**
+ * Schedule the host render on a test's own timers; `null` restores the real
+ * ones. A pending render is dropped either way.
+ *
+ * @param {HostRenderTimers | null} timers
+ */
+export function setHostRenderTimersForTests(timers) {
+  if (hostRenderTimer) hostRenderTimers.clear(hostRenderTimer);
+  hostRenderTimer = null;
+  hostRenderTimers = timers ?? realHostRenderTimers;
+}
 
 /**
  * After tunnels.json or sites.json changed (lib/state.js): render the
@@ -1111,9 +1140,9 @@ let hostRenderTimer = null;
  */
 export function scheduleHostRender() {
   if (hostRenderTimer) return;
-  hostRenderTimer = setTimeout(() => {
+  hostRenderTimer = hostRenderTimers.set(() => {
     hostRenderTimer = null;
-    void (async () => {
+    return (async () => {
       const db = await getStateDb();
       if (!db.prepare("SELECT 1 FROM domain_members WHERE kind = 'external' LIMIT 1").get()) return;
       await syncDomainAccess();
@@ -1121,7 +1150,6 @@ export function scheduleHostRender() {
       // Audited by the rendering itself; the identity tick renders again.
     });
   }, HOST_RENDER_DELAY_MS);
-  hostRenderTimer.unref();
 }
 
 /** Audit and notify the start and the end of a failure streak (steps only, never members). */

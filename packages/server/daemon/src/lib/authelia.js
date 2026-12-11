@@ -264,13 +264,27 @@ async function readCurrentLocked() {
     if (content.trim().length > 0 || attempt >= EMPTY_READ_RETRIES) {
       return readAutheliaUsersRaw(usersFile);
     }
-    await new Promise((resolve) => setTimeout(resolve, EMPTY_READ_RETRY_MS));
+    await emptyReadWait(EMPTY_READ_RETRY_MS);
   }
 }
 
 /** How often an empty users.yml is read again before a write believes it, and how far apart. */
-const EMPTY_READ_RETRIES = 3;
-const EMPTY_READ_RETRY_MS = 50;
+export const EMPTY_READ_RETRIES = 3;
+export const EMPTY_READ_RETRY_MS = 50;
+
+const realEmptyReadWait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The wait before an empty users.yml is read again — replaced in tests. */
+let emptyReadWait = realEmptyReadWait;
+
+/**
+ * Replace the wait before an empty users.yml is read again (a test that
+ * refills the file at that moment); `null` restores the real one.
+ *
+ * @param {((ms: number) => Promise<void>) | null} wait
+ */
+export function setEmptyReadWaitForTests(wait) {
+  emptyReadWait = wait ?? realEmptyReadWait;
+}
 
 /**
  * Write users.yml (holding the file lock) and schedule the reload touch
