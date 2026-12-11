@@ -895,8 +895,12 @@ export interface PeerScopeAmbiguity {
  * in sorted order, so the same block always names the same pairs.
  *
  * Stable API: SDKs call it on a manifest's `peers.provides` at start-up
- * and in tests to refuse what an install would refuse. Endpoints whose
- * path does not parse are skipped here (the manifest schema refuses them).
+ * and in tests to refuse what an install would refuse.
+ *
+ * @throws TypeError when `provides` is not an object, a scope's entry has no
+ *   `endpoints` array, or an endpoint's method or path is not valid
+ *   ({@link peerEndpointsOverlap}) — what it cannot read is never answered
+ *   "no ambiguity".
  */
 export function peerScopeAmbiguities(
   provides: Readonly<
@@ -912,16 +916,32 @@ export function peerScopeAmbiguities(
     key: string;
     pattern: readonly PeerPatternSegment[];
   }[] = [];
+  if (typeof provides !== 'object' || provides === null || Array.isArray(provides)) {
+    throw new TypeError('peers.provides is an object of scopes');
+  }
   for (const scope of Object.keys(provides).sort()) {
-    const endpoints = [...(provides[scope]?.endpoints ?? [])].sort((x, y) => {
+    const entry: unknown = provides[scope];
+    const listed =
+      typeof entry === 'object' && entry !== null
+        ? (entry as { endpoints?: unknown }).endpoints
+        : undefined;
+    if (!Array.isArray(listed)) {
+      throw new TypeError(`Scope ${JSON.stringify(scope)} has no endpoints array`);
+    }
+    for (const endpoint of listed as unknown[]) {
+      if (typeof endpoint !== 'object' || endpoint === null) {
+        throw new TypeError(
+          `Scope ${JSON.stringify(scope)} declares an endpoint that is not an object`,
+        );
+      }
+    }
+    const endpoints = [...(listed as Pick<PeerEndpoint, 'method' | 'path'>[])].sort((x, y) => {
       const kx = peerEndpointKey(x);
       const ky = peerEndpointKey(y);
       return kx < ky ? -1 : kx > ky ? 1 : 0;
     });
     for (const endpoint of endpoints) {
-      const pattern = parsePeerEndpointPath(endpoint.path);
-      // A path that does not parse is the schema's to refuse; it matches nothing.
-      if ('error' in pattern) continue;
+      const pattern = endpointPatternOrThrow(endpoint);
       declared.push({ scope, method: endpoint.method, key: peerEndpointKey(endpoint), pattern });
     }
   }

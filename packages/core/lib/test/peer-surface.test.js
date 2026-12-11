@@ -477,15 +477,45 @@ test('a target the relay would refuse is answered 400 before any route runs, the
   await app.close();
 });
 
-test('peerSurface refuses a router that reads paths otherwise than the relay: case-folding, or short parameters', async () => {
+// How a plain instance built with these options routes a 100-unit segment
+// and a case variant: what the relay's rule needs the router to do.
+async function routesAsTheRelay(options) {
+  const app = Fastify(options);
+  app.get('/units/:id', async () => 'param');
+  app.get('/units/*', async () => 'rest');
+  app.get('/Cases/x', async () => 'case');
+  const long = await app.inject({ method: 'GET', url: `/units/${'y'.repeat(100)}` });
+  const folded = await app.inject({ method: 'GET', url: '/cases/x' });
+  await app.close();
+  return long.body === 'param' && folded.statusCode === 404;
+}
+
+const REFUSED_ROUTERS = [
+  { caseSensitive: false },
+  { maxParamLength: 50 },
+  { routerOptions: { caseSensitive: false } },
+  { routerOptions: { maxParamLength: 99 } },
+  // A routerOptions object without the key: Fastify's router falls back to
+  // the top-level option, while initialConfig reports the default.
+  { maxParamLength: 30, routerOptions: {} },
+  { caseSensitive: false, routerOptions: {} },
+  { routerOptions: { maxParamLength: 30 }, maxParamLength: 300 },
+];
+const ACCEPTED_ROUTERS = [
+  {},
+  { maxParamLength: 500 },
+  { routerOptions: {} },
+  { routerOptions: { maxParamLength: 100 } },
+  { maxParamLength: 300, routerOptions: { maxParamLength: 300 } },
+];
+
+test('peerSurface refuses, on real instances, every router that reads paths otherwise than the relay', async () => {
   const { verifier } = countingVerifier();
-  for (const options of [
-    { caseSensitive: false },
-    { maxParamLength: 50 },
-    { routerOptions: { caseSensitive: false } },
-    { routerOptions: { maxParamLength: 99 } },
-  ]) {
+  for (const options of REFUSED_ROUTERS) {
+    // The refusal is grounded: such a router really misroutes.
+    assert.equal(await routesAsTheRelay(options), false, `misroutes: ${JSON.stringify(options)}`);
     const app = Fastify(options);
+    assert.match(peerRouterMismatch(app), /case-sensitive router|maxParamLength of at least 100/);
     await assert.rejects(
       app.register(peerSurface({ verifier })).ready(),
       /case-sensitive router|maxParamLength of at least 100/,
@@ -493,8 +523,10 @@ test('peerSurface refuses a router that reads paths otherwise than the relay: ca
     );
     await app.close().catch(() => {});
   }
-  for (const options of [{}, { maxParamLength: 500 }, { routerOptions: { maxParamLength: 100 } }]) {
+  for (const options of ACCEPTED_ROUTERS) {
+    assert.equal(await routesAsTheRelay(options), true, `routes: ${JSON.stringify(options)}`);
     const app = Fastify(options);
+    assert.equal(peerRouterMismatch(app), null, JSON.stringify(options));
     await app.register(peerSurface({ verifier }));
     app.get(
       '/peer/x',
@@ -503,13 +535,21 @@ test('peerSurface refuses a router that reads paths otherwise than the relay: ca
     await app.ready();
     await app.close();
   }
-  // routerOptions win over the top-level options, as in Fastify 5.
-  assert.equal(
-    peerRouterMismatch({ maxParamLength: 10, routerOptions: { maxParamLength: 200 } }),
-    null,
-  );
-  assert.match(
-    peerRouterMismatch({ caseSensitive: true, routerOptions: { caseSensitive: false } }),
-    /case-sensitive/,
-  );
+});
+
+test('peerSurface refuses an instance that rewrites URLs, and a rewritten /peer target never routes', async () => {
+  const { verifier } = countingVerifier();
+  const app = Fastify({ rewriteUrl: (req) => req.url });
+  assert.match(peerRouterMismatch(app), /rewriteUrl/);
+  await assert.rejects(app.register(peerSurface({ verifier })).ready(), /rewriteUrl/);
+  await app.close().catch(() => {});
+  // Encapsulated: the check reads the root's options through the child.
+  const outer = Fastify({ rewriteUrl: (req) => req.url });
+  let seen = null;
+  outer.register(async (child) => {
+    seen = peerRouterMismatch(child);
+  });
+  await outer.ready();
+  assert.match(seen, /rewriteUrl/);
+  await outer.close();
 });

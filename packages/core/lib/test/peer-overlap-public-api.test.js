@@ -65,3 +65,21 @@ test('peerScopeAmbiguities agrees with what an install refuses', () => {
   assert.deepEqual(peerScopeAmbiguities(provides), []);
   assert.equal(typeof validateManifest, 'function');
 });
+
+test('peerScopeAmbiguities fails closed on what it cannot read', () => {
+  const read = { description: 'R', majors: [1], events: [] };
+  for (const provides of [
+    null,
+    'x',
+    [],
+    { 'plugin-a:read': { endpoints: 'x' } },
+    { 'plugin-a:read': {} },
+    { 'plugin-a:read': null },
+    { 'plugin-a:read': { ...read, endpoints: [null] } },
+    { 'plugin-a:read': { ...read, endpoints: [{ method: 'GET', path: 'units' }] } },
+    { 'plugin-a:read': { ...read, endpoints: [{ method: 'TRACE', path: '/units' }] } },
+  ]) {
+    assert.throws(() => peerScopeAmbiguities(provides), TypeError, JSON.stringify(provides));
+  }
+  assert.deepEqual(peerScopeAmbiguities({}), []);
+});

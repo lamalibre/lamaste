@@ -169,7 +169,20 @@ function sharedEvents(a, b) {
  * @param {{ peers?: { provides?: object } }} plugin
  */
 function ambiguitiesOf(plugin) {
-  return peerScopeAmbiguities(plugin.peers?.provides ?? {});
+  try {
+    return peerScopeAmbiguities(plugin.peers?.provides ?? {});
+  } catch (err) {
+    // A stored block the rule cannot read is withheld like an ambiguous one.
+    return [
+      {
+        first: {
+          scope: '(unreadable)',
+          endpoint: err instanceof Error ? err.message : 'unreadable',
+        },
+        second: { scope: '(unreadable)', endpoint: '' },
+      },
+    ];
+  }
 }
 
 /**

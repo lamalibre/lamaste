@@ -189,19 +189,28 @@ function peerSurfacePathProblem(url: string): string | null {
 }
 
 /**
- * Why an instance's router would read a path otherwise than the relay
- * matched it, or null. The relay matches case-sensitively and admits
- * segments up to {@link PEER_PATH_SEGMENT_MAX_LENGTH} decoded code units;
- * a router that folds case, or gives up on a shorter parameter (and falls
- * back to a `*` sibling), would run another endpoint than the one asserted.
- * Fastify 5 takes these from `routerOptions` when given, else from the
- * top-level options — read both, `routerOptions` first.
+ * The options a Fastify instance built its router from (`routerOptions` as
+ * Fastify completed them, `rewriteUrl`), or null when this Fastify keeps
+ * them elsewhere. Fastify does not expose them: they are read from the
+ * instance's `fastify.options` slot, where Fastify 5 stores the object it
+ * hands its router — through the prototype chain, as an encapsulated
+ * instance inherits it.
  */
-export function peerRouterMismatch(initialConfig: unknown): string | null {
-  const config = (initialConfig ?? {}) as Record<string, unknown>;
-  const router = (config['routerOptions'] ?? {}) as Record<string, unknown>;
-  const caseSensitive = router['caseSensitive'] ?? config['caseSensitive'] ?? true;
-  const maxParamLength = router['maxParamLength'] ?? config['maxParamLength'] ?? 100;
+function routerInputOf(fastify: object): Record<string, unknown> | null {
+  for (let o: object | null = fastify; o !== null; o = Object.getPrototypeOf(o) as object | null) {
+    for (const symbol of Object.getOwnPropertySymbols(o)) {
+      if (symbol.description !== 'fastify.options') continue;
+      const value: unknown = (fastify as Record<symbol, unknown>)[symbol];
+      return typeof value === 'object' && value !== null
+        ? (value as Record<string, unknown>)
+        : null;
+    }
+  }
+  return null;
+}
+
+/** Why one set of router settings reads paths otherwise than the relay, or null. */
+function routerSettingsProblem(caseSensitive: unknown, maxParamLength: unknown): string | null {
   if (caseSensitive !== true) {
     return 'peerSurface needs a case-sensitive router (Fastify caseSensitive: true, the default)';
   }
@@ -209,6 +218,48 @@ export function peerRouterMismatch(initialConfig: unknown): string | null {
     return `peerSurface needs a router maxParamLength of at least ${PEER_PATH_SEGMENT_MAX_LENGTH} (Fastify's default), the longest segment the relay admits`;
   }
   return null;
+}
+
+/**
+ * Why an instance's router would read a path otherwise than the relay
+ * matched it, or null. The relay matches case-sensitively, admits segments
+ * up to {@link PEER_PATH_SEGMENT_MAX_LENGTH} decoded code units, and
+ * forwards the target as it matched it: a router that folds case, gives up
+ * on a shorter parameter (and falls back to a `*` sibling), or an instance
+ * that rewrites URLs before routing (`rewriteUrl`) would run another
+ * endpoint than the one asserted.
+ *
+ * Read from what the router was built with (Fastify's own completed
+ * `routerOptions`: a key the caller's `routerOptions` lacks falls back to
+ * the top-level option), and — so that a Fastify that completes them
+ * otherwise cannot pass unseen — both `initialConfig` readings must pass
+ * too: its `routerOptions` and its top-level options. A Fastify whose
+ * router input cannot be read is refused.
+ */
+export function peerRouterMismatch(fastify: FastifyInstance): string | null {
+  const input = routerInputOf(fastify);
+  const router = input?.['routerOptions'];
+  if (input === null || typeof router !== 'object' || router === null) {
+    return "peerSurface cannot read this Fastify version's router options, so it cannot prove its router matches paths as the relay does";
+  }
+  if (input['rewriteUrl'] !== undefined && input['rewriteUrl'] !== null) {
+    return 'peerSurface refuses an instance with rewriteUrl: the relay asserts the target it matched, and a rewrite would route another one';
+  }
+  const built = router as Record<string, unknown>;
+  const config = (fastify.initialConfig ?? {}) as Record<string, unknown>;
+  const configured = (config['routerOptions'] ?? {}) as Record<string, unknown>;
+  return (
+    // find-my-way's own defaults: case-sensitive, 100.
+    routerSettingsProblem(built['caseSensitive'] ?? true, built['maxParamLength'] ?? 100) ??
+    routerSettingsProblem(
+      configured['caseSensitive'] ?? true,
+      configured['maxParamLength'] ?? PEER_PATH_SEGMENT_MAX_LENGTH,
+    ) ??
+    routerSettingsProblem(
+      config['caseSensitive'] ?? true,
+      config['maxParamLength'] ?? PEER_PATH_SEGMENT_MAX_LENGTH,
+    )
+  );
 }
 
 /** What Fastify's `printRoutes()` answers for an instance with no route. */
@@ -314,7 +365,7 @@ export function createPeerAdminHandler(opts: PeerSurfaceOptions): {
 export function peerSurface(opts: PeerSurfaceOptions): (fastify: FastifyInstance) => Promise<void> {
   const admin = createPeerAdminHandler(opts);
   const plugin = async (fastify: FastifyInstance): Promise<void> => {
-    const mismatch = peerRouterMismatch(fastify.initialConfig);
+    const mismatch = peerRouterMismatch(fastify);
     if (mismatch !== null) throw new Error(mismatch);
     const existing = routedPaths(fastify.printRoutes());
     if (existing === null) {
@@ -348,6 +399,17 @@ export function peerSurface(opts: PeerSurfaceOptions): (fastify: FastifyInstance
     });
 
     fastify.addHook('onRequest', async (request, reply) => {
+      // Refused at start too; a rewrite added some other way still never
+      // routes a target the relay did not match.
+      const originalUrl = (request.raw as { originalUrl?: unknown }).originalUrl;
+      if (
+        typeof originalUrl === 'string' &&
+        originalUrl !== request.url &&
+        (isUnderAgentHalfPeer(originalUrl) || isUnderAgentHalfPeer(request.url))
+      ) {
+        await refuseBeforeBody(request, reply, 400, { error: 'Not a path on the peer surface' });
+        return;
+      }
       if (!isUnderAgentHalfPeer(request.url)) return;
       // The relay refuses such a target before matching; refused here too,
       // before any route's hook, so no path the relay would not have matched
