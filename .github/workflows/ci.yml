@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 permissions:
   contents: read
@@ -41,3 +41,61 @@ jobs:
 
       - name: Build all packages
         run: npm run build
+
+  # Lamaste's clients verify the panel inside the TLS handshake, before they
+  # present a client certificate. Which curl and OpenSSL a runner has decides
+  # whether curl may be given the certificate at all (core `panel-tls.ts`:
+  # curl 8.17.0 up to 8.24.0 with OpenSSL verifies only after the handshake
+  # and is refused), so these tests run where both answers occur: Ubuntu
+  # 24.04 (curl 8.5.0), Ubuntu 26.04 (curl 8.18.0) and macOS. The listeners
+  # standing in for an impostor record any client certificate from their own
+  # TLS trace and must record none.
+  client-tls:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: TLS libraries of this runner
+        run: |
+          curl -V | head -1
+          openssl version
+          node -p "'node ' + process.version + ', OpenSSL ' + process.versions.openssl"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build the core library and the SDKs
+        run: npm run build -w packages/core/lib -w packages/sdks/tickets -w packages/sdks/identity
+
+      - name: Core (the curl rule, fetching a panel certificate through its pin)
+        run: node --test test/panel-tls.test.js
+        working-directory: packages/core/lib
+
+      - name: lamaste-server (curl with the admin certificate)
+        run: node --test test/panel-api.test.js test/plugin-settings.test.js
+        working-directory: packages/server/cli
+
+      - name: lamaste-agent (TLS arguments, the stored panel certificate)
+        run: node --test test/panel-tls.test.js
+        working-directory: packages/agent/cli
+
+      - name: create-lamaste-admin
+        run: node --test test/panel-tls.test.js
+        working-directory: packages/provisioners/admin
+
+      - name: Tickets and identity SDKs
+        run: |
+          npm test -w packages/sdks/tickets
+          npm test -w packages/sdks/identity
