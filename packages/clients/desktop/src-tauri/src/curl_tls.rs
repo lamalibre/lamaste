@@ -16,17 +16,31 @@
 //! certificate and a throwaway client certificate, once over TLS 1.2 and
 //! once over TLS 1.3, and records whether the server saw a ClientHello and a
 //! client certificate. A curl that verifies in the handshake aborts before
-//! its Certificate message and exits 60. Anything else is refused (fails
-//! closed). Such a curl is never handed a client certificate
-//! (`assert_curl_verifies_in_handshake`, called by `api::CurlAuth`, which
-//! every request presenting one goes through, and by the cloud commands).
+//! its Certificate message and exits 60. A **control run** per protocol then
+//! gives curl the server's own certificate as its CA: curl trusts it and
+//! must be seen presenting its certificate, or the probe refuses
+//! (`probe_failed`) — silence from the server's side is never read as a
+//! pass. Anything else is refused (fails closed).
+//!
+//! Every curl call that presents a client certificate, and every probe run,
+//! is built by `curl_command`: the verified binary's absolute path, `-q`
+//! first so no `.curlrc` applies. `assert_curl_verifies_in_handshake`
+//! returns the `VerifiedCurl` to run; `api::CurlAuth` carries it, so a
+//! certificate reaches only that binary.
 //!
 //! This is the twin of the core library's `curl-probe.ts`; both read the
 //! shared verdict cases in `packages/core/lib/test/fixtures/curl-probe-cases.json`.
-//! Verdicts are kept per curl binary (resolved path, device, inode, size,
-//! mtime, `curl -V`, `CURL_SSL_BACKEND`) in memory, and — only definite ones,
-//! for a day — in `~/.lamalibre/lamaste/desktop-curl-verdicts.json` (0600,
-//! written atomically).
+//! Verdicts are keyed per curl binary (resolved path, device, inode, size,
+//! mtime, `curl -V`, `CURL_SSL_BACKEND`) and, on Linux, per shared object the
+//! probed curl had mapped (`/proc/<pid>/maps`, read while it ran), each by
+//! device, inode, size and mtime. On macOS the system libraries live in the
+//! dyld shared cache, not in files of their own, so the binary's identity
+//! stands for them (an OS update replaces the binary too). Every assertion
+//! re-resolves the PATH and re-checks those identities (a stat each and one
+//! `curl -V`), probing again on any change. A verdict is trusted for an
+//! hour, in memory and in `~/.lamalibre/lamaste/desktop-curl-verdicts.json`
+//! alike (only definite ones are kept on disk: 0600, written atomically,
+//! read only when owned by this user and not group- or world-writable).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -46,13 +60,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Bumped whenever the probe changes what it proves: older verdicts are not reused.
-pub(crate) const CURL_PROBE_VERSION: u32 = 1;
+pub(crate) const CURL_PROBE_VERSION: u32 = 2;
 /// The upstream fix, for the refusal message.
 pub(crate) const CURL_FIX_COMMIT: &str = "22a680d";
 pub(crate) const CURL_FIX_ISSUE: &str = "https://github.com/curl/curl/issues/23762";
 pub(crate) const CURL_FIX_FIRST_RELEASE: &str = "8.24.0";
-/// How long a verdict kept on disk is trusted.
-const VERDICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a verdict is trusted, in memory and on disk.
+const VERDICT_TTL: Duration = Duration::from_secs(60 * 60);
 const VERDICTS_FILE: &str = "desktop-curl-verdicts.json";
 const MAX_KEPT: usize = 16;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,6 +79,8 @@ const PROTOCOLS: [&str; 2] = ["TLSv1.2", "TLSv1.3"];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProbeOutcome {
+    /// `verify`: curl cannot verify the server. `control`: curl trusts it.
+    pub kind: String,
     pub protocol: String,
     pub handshake_seen: bool,
     pub certificate_presented: bool,
@@ -73,13 +89,16 @@ pub(crate) struct ProbeOutcome {
 }
 
 /// The verdict on a set of probe outcomes: None when curl verifies the
-/// server inside the handshake, else the problem. Pure.
+/// server inside the handshake, else the problem. A certificate presented
+/// in a verify run wins; a control run that did not see the certificate
+/// presented is `probe_failed`. Pure.
 pub(crate) fn curl_probe_verdict(outcomes: &[ProbeOutcome]) -> Option<&'static str> {
-    if outcomes.iter().any(|o| o.certificate_presented) {
+    let verify: Vec<&ProbeOutcome> = outcomes.iter().filter(|o| o.kind == "verify").collect();
+    if verify.iter().any(|o| o.certificate_presented) {
         return Some("certificate_presented");
     }
     for protocol in PROTOCOLS {
-        let runs: Vec<&ProbeOutcome> = outcomes.iter().filter(|o| o.protocol == protocol).collect();
+        let runs: Vec<&&ProbeOutcome> = verify.iter().filter(|o| o.protocol == protocol).collect();
         if runs.is_empty() {
             return Some("protocol_missing");
         }
@@ -95,7 +114,53 @@ pub(crate) fn curl_probe_verdict(outcomes: &[ProbeOutcome]) -> Option<&'static s
             }
         }
     }
+    for protocol in PROTOCOLS {
+        let controls: Vec<&ProbeOutcome> = outcomes
+            .iter()
+            .filter(|o| o.kind == "control" && o.protocol == protocol)
+            .collect();
+        if controls.is_empty() {
+            return Some("protocol_missing");
+        }
+        if controls
+            .iter()
+            .any(|c| c.failure.is_some() || !c.handshake_seen || !c.certificate_presented)
+        {
+            return Some("probe_failed");
+        }
+    }
     None
+}
+
+// ---------------------------------------------------------------------------
+// The one command builder
+// ---------------------------------------------------------------------------
+
+/// `curl` (an absolute path) with `-q` first, so no `.curlrc` applies. Every
+/// curl call that presents a client certificate, and every probe run, is
+/// built here.
+pub(crate) fn curl_command(curl: &Path) -> Command {
+    let mut command = Command::new(curl);
+    command.arg("-q");
+    command
+}
+
+/// A curl seen to verify the server inside the handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedCurl {
+    path: PathBuf,
+}
+
+impl VerifiedCurl {
+    /// The binary probed: a call runs exactly this file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `curl_command` for this binary.
+    pub(crate) fn command(&self) -> Command {
+        curl_command(&self.path)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +361,10 @@ fn self_signed(name: &str) -> Result<Identity, String> {
         .map_err(|e| format!("probe key: {}", e))?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
         .map_err(|e| format!("probe certificate: {}", e))?;
+    // A curl given this certificate as its CA also accepts the address.
+    params.subject_alt_names = vec![rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+        std::net::Ipv4Addr::LOCALHOST,
+    ))];
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, name);
@@ -358,19 +427,35 @@ struct ProbeFiles {
     client_key: PathBuf,
 }
 
-/// One probe run over `protocol`.
-fn probe_once(curl: &Path, protocol: &'static str, files: &ProbeFiles) -> ProbeOutcome {
+/// One probe run over `protocol`: `verify` (curl given another CA) or
+/// `control` (curl given the server's own certificate).
+fn probe_once(
+    curl: &Path,
+    kind: &'static str,
+    protocol: &'static str,
+    files: &ProbeFiles,
+    dir: &TempDir,
+) -> ProbeOutcome {
     let seen = Arc::new(Seen::default());
     let outcome = |curl_exit: Option<i32>, failure: Option<String>| ProbeOutcome {
+        kind: kind.to_string(),
         protocol: protocol.to_string(),
         handshake_seen: seen.hello.load(Ordering::SeqCst),
         certificate_presented: seen.certificate.load(Ordering::SeqCst),
         curl_exit,
         failure,
     };
-    let server = match self_signed("lamaste curl probe: a server curl cannot verify") {
+    let server = match self_signed("lamaste curl probe: listener") {
         Ok(s) => s,
         Err(e) => return outcome(None, Some(e)),
+    };
+    let ca = if kind == "control" {
+        match dir.write(&format!("control-{}.pem", protocol), &server.cert_pem) {
+            Ok(p) => p,
+            Err(e) => return outcome(None, Some(e)),
+        }
+    } else {
+        files.anchor.clone()
     };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let signing_key = match provider.key_provider.load_private_key(PrivateKeyDer::Pkcs8(
@@ -430,19 +515,11 @@ fn probe_once(curl: &Path, protocol: &'static str, files: &ProbeFiles) -> ProbeO
         }
         let _ = sock.shutdown(std::net::Shutdown::Both);
     });
-    let child = Command::new(curl)
-        .args([
-            "-q",
-            "-s",
-            "-o",
-            "/dev/null",
-            "--noproxy",
-            "*",
-            "--max-time",
-        ])
+    let child = curl_command(curl)
+        .args(["-s", "-o", "/dev/null", "--noproxy", "*", "--max-time"])
         .arg(PROBE_TIMEOUT.as_secs().to_string())
         .arg("--cacert")
-        .arg(&files.anchor)
+        .arg(&ca)
         .arg("--cert")
         .arg(&files.client_cert)
         .arg("--key")
@@ -489,8 +566,136 @@ pub(crate) struct ProbeResult {
     pub curl_path: String,
     pub version: String,
     pub outcomes: Vec<ProbeOutcome>,
+    /// The shared objects the probed curl had mapped (Linux).
+    pub libraries: Vec<FileIdentity>,
     pub problem: Option<&'static str>,
     pub refusal: Option<String>,
+}
+
+/// A file's identity: device, inode, size, mtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileIdentity {
+    pub path: String,
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: String,
+}
+
+fn identity_of(path: &Path) -> Result<FileIdentity, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(FileIdentity {
+        path: path.display().to_string(),
+        dev,
+        ino,
+        size: meta.len(),
+        mtime_ns: mtime_ns.to_string(),
+    })
+}
+
+/// The shared objects a `/proc/<pid>/maps` lists, by path. Pure.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+pub(crate) fn shared_objects_of_maps(maps: &str) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for line in maps.lines() {
+        // address perms offset dev inode path
+        let mut fields = line
+            .splitn(6, char::is_whitespace)
+            .filter(|f| !f.is_empty());
+        let (Some(_), Some(_), Some(_), Some(_), Some(inode)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        if inode == "0" {
+            continue;
+        }
+        let Some(start) = line.find(" /") else {
+            continue;
+        };
+        let file = line[start + 1..].trim_end();
+        let file = file.strip_suffix(" (deleted)").unwrap_or(file);
+        let name = file.rsplit('/').next().unwrap_or("");
+        if name.ends_with(".so") || name.contains(".so.") {
+            found.insert(file.to_string());
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The shared objects `curl` maps while it runs, on Linux: curl is pointed
+/// at a loopback socket that accepts and never answers, and its
+/// `/proc/<pid>/maps` is read while it waits. Elsewhere none (macOS keeps
+/// its system libraries in the dyld shared cache).
+#[cfg(target_os = "linux")]
+fn shared_objects_of(curl: &Path) -> Result<Vec<FileIdentity>, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("listener: {}", e))?;
+    let address = listener
+        .local_addr()
+        .map_err(|e| format!("listener: {}", e))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("listener: {}", e))?;
+    let mut child = curl_command(curl)
+        .args(["-s", "-o", "/dev/null", "--noproxy", "*", "--max-time"])
+        .arg(PROBE_TIMEOUT.as_secs().to_string())
+        .arg(format!("https://{}/", address))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not run curl: {}", e))?;
+    let result = (|| {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let _socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return Err("curl ended before connecting".to_string());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("curl did not connect".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("listener: {}", e)),
+            }
+        };
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.id()))
+            .map_err(|e| format!("maps: {}", e))?;
+        let objects = shared_objects_of_maps(&maps);
+        if objects.is_empty() {
+            return Err("no shared objects mapped".to_string());
+        }
+        objects.iter().map(|o| identity_of(Path::new(o))).collect()
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+#[cfg(not(target_os = "linux"))]
+fn shared_objects_of(_curl: &Path) -> Result<Vec<FileIdentity>, String> {
+    Ok(Vec::new())
 }
 
 /// `curl` as the PATH resolves it (or a path as given), to its real file.
@@ -539,9 +744,11 @@ fn failed_probe(curl_path: &str, version: &str, detail: &str) -> ProbeResult {
     ProbeResult {
         curl_path: curl_path.to_string(),
         version: version.to_string(),
-        outcomes: PROTOCOLS
+        outcomes: ["verify", "control"]
             .iter()
-            .map(|p| ProbeOutcome {
+            .flat_map(|k| PROTOCOLS.iter().map(move |p| (k, p)))
+            .map(|(k, p)| ProbeOutcome {
+                kind: k.to_string(),
                 protocol: p.to_string(),
                 handshake_seen: false,
                 certificate_presented: false,
@@ -549,6 +756,7 @@ fn failed_probe(curl_path: &str, version: &str, detail: &str) -> ProbeResult {
                 failure: Some(detail.to_string()),
             })
             .collect(),
+        libraries: Vec::new(),
         problem: Some("probe_failed"),
         refusal: Some(curl_probe_refusal(
             "probe_failed",
@@ -561,6 +769,16 @@ fn failed_probe(curl_path: &str, version: &str, detail: &str) -> ProbeResult {
 
 fn probe_resolved(curl: &Path, version: String) -> ProbeResult {
     let curl_path = curl.display().to_string();
+    let libraries = match shared_objects_of(curl) {
+        Ok(l) => l,
+        Err(e) => {
+            return failed_probe(
+                &curl_path,
+                &version,
+                &format!("reading its shared objects: {}", e),
+            )
+        }
+    };
     let prepared = (|| -> Result<(TempDir, ProbeFiles), String> {
         let dir = TempDir::new()?;
         let anchor = self_signed("lamaste curl probe: the CA curl is given")?;
@@ -572,24 +790,35 @@ fn probe_resolved(curl: &Path, version: String) -> ProbeResult {
         };
         Ok((dir, files))
     })();
-    let (_dir, files) = match prepared {
+    let (dir, files) = match prepared {
         Ok(p) => p,
         Err(e) => return failed_probe(&curl_path, &version, &e),
     };
-    let outcomes: Vec<ProbeOutcome> = PROTOCOLS
-        .iter()
-        .map(|protocol| probe_once(curl, protocol, &files))
-        .collect();
+    let mut outcomes: Vec<ProbeOutcome> = Vec::new();
+    for kind in ["verify", "control"] {
+        for protocol in PROTOCOLS {
+            outcomes.push(probe_once(curl, kind, protocol, &files, &dir));
+        }
+    }
     let problem = curl_probe_verdict(&outcomes);
     let detail = match problem {
         Some("unexpected_exit") => Some(
             outcomes
                 .iter()
+                .filter(|o| o.kind == "verify")
                 .map(|o| format!("{} {:?}", o.protocol, o.curl_exit))
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-        Some("probe_failed") => outcomes.iter().find_map(|o| o.failure.clone()),
+        Some("probe_failed") => Some(
+            outcomes
+                .iter()
+                .find_map(|o| o.failure.clone())
+                .unwrap_or_else(|| {
+                    "the control run (curl trusting the server) showed no client certificate"
+                        .to_string()
+                }),
+        ),
         _ => None,
     };
     ProbeResult {
@@ -597,6 +826,7 @@ fn probe_resolved(curl: &Path, version: String) -> ProbeResult {
         curl_path,
         version,
         outcomes,
+        libraries,
         problem,
     }
 }
@@ -620,6 +850,7 @@ pub(crate) fn probe_curl(curl: &str) -> ProbeResult {
 struct KeptVerdict {
     refusal: Option<String>,
     checked_at: u64,
+    libraries: Vec<FileIdentity>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -635,28 +866,16 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The binary's identity: what a verdict is keyed by.
 fn verdict_key(curl: &Path, version: &str) -> Result<String, String> {
-    let meta = std::fs::metadata(curl).map_err(|e| format!("{}: {}", curl.display(), e))?;
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let id = identity_of(curl)?;
     let key = serde_json::json!({
         "probe": CURL_PROBE_VERSION,
-        "path": curl.display().to_string(),
-        "dev": dev,
-        "ino": ino,
-        "size": meta.len(),
-        "mtimeNs": mtime_ns.to_string(),
+        "path": id.path,
+        "dev": id.dev,
+        "ino": id.ino,
+        "size": id.size,
+        "mtimeNs": id.mtime_ns,
         "version": version,
         "backend": std::env::var("CURL_SSL_BACKEND").ok(),
     });
@@ -664,7 +883,35 @@ fn verdict_key(curl: &Path, version: &str) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
+/// Whether a verdict still applies: within the TTL and its shared objects unchanged.
+fn still_holds(kept: &KeptVerdict) -> bool {
+    let now = now_ms();
+    if kept.checked_at > now || now - kept.checked_at >= VERDICT_TTL.as_millis() as u64 {
+        return false;
+    }
+    kept.libraries
+        .iter()
+        .all(|lib| identity_of(Path::new(&lib.path)).is_ok_and(|now| &now == lib))
+}
+
+/// The verdicts kept in `file` — none unless it is a regular file owned by
+/// this user and not writable by group or others.
 fn read_kept(file: &Path) -> KeptVerdicts {
+    let Ok(meta) = std::fs::symlink_metadata(file) else {
+        return KeptVerdicts::default();
+    };
+    if !meta.file_type().is_file() {
+        return KeptVerdicts::default();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            return KeptVerdicts::default();
+        }
+    }
     std::fs::read_to_string(file)
         .ok()
         .and_then(|s| serde_json::from_str::<KeptVerdicts>(&s).ok())
@@ -705,34 +952,32 @@ fn write_kept(file: &Path, kept: &KeptVerdicts) -> Result<(), String> {
     result
 }
 
-/// The verdict on `curl`, from `state_dir` when kept there, else probed.
-fn verdict_for(curl: &str, state_dir: Option<&Path>) -> Option<String> {
-    let resolved = resolve_curl(curl).and_then(|p| curl_version(&p).map(|v| (p, v)));
-    let Ok((path, version)) = resolved else {
-        return probe_curl(curl).refusal;
+/// Verdicts of this process, by binary key.
+type VerdictMemo = Mutex<HashMap<String, KeptVerdict>>;
+
+fn memo() -> &'static VerdictMemo {
+    static MEMO: OnceLock<VerdictMemo> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Probe `path` and keep the verdict: in memory always (for the TTL), on
+/// disk in `file` only when definite.
+fn probe_and_keep(path: &Path, version: String, key: &str, file: Option<&Path>) -> KeptVerdict {
+    let result = probe_resolved(path, version);
+    let verdict = KeptVerdict {
+        refusal: result.refusal.clone(),
+        checked_at: now_ms(),
+        libraries: result.libraries.clone(),
     };
-    let file = state_dir.map(|d| d.join(VERDICTS_FILE));
-    let key = verdict_key(&path, &version).ok();
-    if let (Some(file), Some(key)) = (&file, &key) {
-        if let Some(kept) = read_kept(file).entries.get(key) {
-            let now = now_ms();
-            if kept.checked_at <= now && now - kept.checked_at < VERDICT_TTL.as_millis() as u64 {
-                return kept.refusal.clone();
-            }
-        }
-    }
-    let result = probe_resolved(&path, version);
+    memo()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key.to_string(), verdict.clone());
     let definite = matches!(result.problem, None | Some("certificate_presented"));
-    if let (Some(file), Some(key), true) = (&file, &key, definite) {
+    if let (Some(file), true) = (file, definite) {
         let mut kept = read_kept(file);
         kept.v = 1;
-        kept.entries.insert(
-            key.clone(),
-            KeptVerdict {
-                refusal: result.refusal.clone(),
-                checked_at: now_ms(),
-            },
-        );
+        kept.entries.insert(key.to_string(), verdict.clone());
         if kept.entries.len() > MAX_KEPT {
             let mut by_age: Vec<(String, u64)> = kept
                 .entries
@@ -746,42 +991,61 @@ fn verdict_for(curl: &str, state_dir: Option<&Path>) -> Option<String> {
         }
         let _ = write_kept(file, &kept);
     }
-    result.refusal
+    verdict
 }
 
-/// Verdicts of this process, per (curl, state directory).
-type VerdictMemo = Mutex<HashMap<(String, Option<PathBuf>), Option<String>>>;
-
-fn memo() -> &'static VerdictMemo {
-    static MEMO: OnceLock<VerdictMemo> = OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// An error unless `curl` was seen to verify the server inside the TLS
-/// handshake. Probes once per process and binary (blocking: call it where
-/// subprocesses run, inside `spawn_blocking`), reusing a definite verdict
-/// kept in `state_dir` for a day.
-fn assert_curl_with(curl: &str, state_dir: Option<&Path>) -> Result<(), String> {
-    let key = (curl.to_string(), state_dir.map(Path::to_path_buf));
-    let mut memo = memo().lock().unwrap_or_else(|p| p.into_inner());
-    let verdict = match memo.get(&key) {
-        Some(v) => v.clone(),
+/// Resolve `curl` and return it as a `VerifiedCurl`, or the refusal unless
+/// it was seen to verify the server inside the TLS handshake. Every call
+/// re-resolves the PATH and re-checks the binary (stat, `curl -V`) and its
+/// shared objects against the verdict, probing again when anything changed
+/// or the verdict is older than an hour. Blocking: call it where
+/// subprocesses run, inside `spawn_blocking`.
+fn assert_curl_with(curl: &str, state_dir: Option<&Path>) -> Result<VerifiedCurl, String> {
+    let resolved = resolve_curl(curl).and_then(|p| {
+        let version = curl_version(&p)?;
+        let key = verdict_key(&p, &version)?;
+        Ok((p, version, key))
+    });
+    let (path, version, key) = match resolved {
+        Ok(r) => r,
+        Err(e) => return Err(probe_curl(curl).refusal.unwrap_or(e)),
+    };
+    let file = state_dir.map(|d| d.join(VERDICTS_FILE));
+    let in_memory = memo()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .cloned()
+        .filter(still_holds);
+    let verdict = match in_memory {
+        Some(v) => v,
         None => {
-            let v = verdict_for(curl, state_dir);
-            memo.insert(key, v.clone());
-            v
+            let kept = file
+                .as_deref()
+                .and_then(|f| read_kept(f).entries.remove(&key))
+                .filter(still_holds);
+            match kept {
+                Some(v) => {
+                    memo()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(key.clone(), v.clone());
+                    v
+                }
+                None => probe_and_keep(&path, version, &key, file.as_deref()),
+            }
         }
     };
-    match verdict {
-        None => Ok(()),
+    match verdict.refusal {
+        None => Ok(VerifiedCurl { path }),
         Some(refusal) => Err(refusal),
     }
 }
 
-/// An error unless the curl on the PATH verifies the panel inside the TLS
-/// handshake. Call it before every curl invocation that presents a client
-/// certificate.
-pub(crate) fn assert_curl_verifies_in_handshake() -> Result<(), String> {
+/// The curl on the PATH as a `VerifiedCurl` — the binary every call that
+/// presents a client certificate runs (`VerifiedCurl::command`) — or the
+/// refusal unless it verifies the panel inside the TLS handshake.
+pub(crate) fn assert_curl_verifies_in_handshake() -> Result<VerifiedCurl, String> {
     let state = crate::branding::user_product_root();
     assert_curl_with("curl", state.as_deref().filter(|d| d.is_dir()))
 }
@@ -841,24 +1105,36 @@ mod tests {
         );
     }
 
-    /// A stand-in curl: `-V` answers an affected version; a probe call is
-    /// counted in `<file>.calls`, then `openssl s_client` connects without
-    /// verifying and presents the client certificate (`leaky`), or the
-    /// stand-in exits 60 without connecting (`never`).
+    /// A stand-in curl: `-V` answers an affected version; every other call
+    /// records its arguments in `<file>.calls` (one line each). A call
+    /// without `--cacert` (reading the shared objects, Linux) connects and
+    /// waits. A probe call then, through `openssl s_client`:
+    /// - `leaky`: presents the client certificate without verifying;
+    /// - `strict`: verifies in the handshake (`-verify_return_error`),
+    ///   exits 60 when that fails, presents its certificate otherwise;
+    /// - `never`: exits 60 without connecting.
     fn stand_in(dir: &Path, mode: &str) -> PathBuf {
         let file = dir.join(format!("curl-{}-{}", mode, uuid::Uuid::new_v4().simple()));
         let calls = format!("{}.calls", file.display());
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "-V" ]; then echo 'curl 8.18.0 (x) libcurl/8.18.0 OpenSSL/3.5.5'; exit 0; fi
-printf x >> '{calls}'
+echo "$*" >> '{calls}'
 [ '{mode}' = never ] && exit 60
-cert=; key=; url=
+ca=; cert=; key=; url=
 while [ $# -gt 0 ]; do
-  case "$1" in --cert) cert=$2; shift;; --key) key=$2; shift;; https://*) url=$1;; esac
+  case "$1" in --cacert) ca=$2; shift;; --cert) cert=$2; shift;; --key) key=$2; shift;; https://*) url=$1;; esac
   shift
 done
 hostport=${{url#https://}}; hostport=${{hostport%/}}
+if [ -z "$ca" ]; then
+  openssl s_client -connect "$hostport" </dev/null >/dev/null 2>&1
+  exit 28
+fi
+if [ '{mode}' = strict ]; then
+  openssl s_client -connect "$hostport" -CAfile "$ca" -verify_return_error -cert "$cert" -key "$key" </dev/null >/dev/null 2>&1 || exit 60
+  exit 0
+fi
 openssl s_client -connect "$hostport" -cert "$cert" -key "$key" </dev/null >/dev/null 2>&1
 exit 60
 "#
@@ -872,11 +1148,15 @@ exit 60
         file
     }
 
-    fn calls_of(file: &Path) -> usize {
+    fn calls_of(file: &Path) -> Vec<String> {
         std::fs::read_to_string(format!("{}.calls", file.display()))
-            .map(|s| s.len())
-            .unwrap_or(0)
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
     }
+
+    /// curl calls in one probe: two verify runs, two control runs, and
+    /// (Linux) one reading its shared objects.
+    const PER_PROBE: usize = if cfg!(target_os = "linux") { 5 } else { 4 };
 
     #[test]
     fn a_curl_that_presents_its_certificate_is_refused_and_kept() {
@@ -892,34 +1172,115 @@ exit 60
         for o in &result.outcomes {
             assert!(o.handshake_seen && o.certificate_presented, "{:?}", o);
         }
-        // Kept on disk, 0600, reused by the next process (memory not consulted).
+        // Kept on disk, 0600, reused by the next process (memory forgotten).
         let state = dir.0.join("state");
         std::fs::create_dir(&state).unwrap();
-        assert!(verdict_for(leaky.to_str().unwrap(), Some(&state)).is_some());
-        let calls = calls_of(&leaky);
-        assert!(verdict_for(leaky.to_str().unwrap(), Some(&state)).is_some());
-        assert_eq!(calls_of(&leaky), calls, "the kept verdict, no probe");
+        let leaky_path = std::fs::canonicalize(&leaky).unwrap();
+        let leaky_name = leaky_path.to_str().unwrap();
+        assert!(assert_curl_with(leaky_name, Some(&state)).is_err());
+        let calls = calls_of(&leaky).len();
+        memo().lock().unwrap().clear();
+        assert!(assert_curl_with(leaky_name, Some(&state)).is_err());
+        assert_eq!(calls_of(&leaky).len(), calls, "the kept verdict, no probe");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(state.join(VERDICTS_FILE))
-                .unwrap()
-                .permissions()
-                .mode();
+            let file = state.join(VERDICTS_FILE);
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            // A kept file others may write is not read: probed again.
+            memo().lock().unwrap().clear();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o620)).unwrap();
+            assert!(assert_curl_with(leaky_name, Some(&state)).is_err());
+            assert_eq!(calls_of(&leaky).len(), calls + PER_PROBE);
         }
-        // Not definite: never kept.
+        // The binary changed, memory kept: rechecked, probed again.
+        let before = calls_of(&leaky).len();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&leaky)
+            .unwrap();
+        f.write_all(b"\n# changed\n").unwrap();
+        drop(f);
+        assert!(assert_curl_with(leaky_name, Some(&state)).is_err());
+        assert_eq!(calls_of(&leaky).len(), before + PER_PROBE);
+
+        // Not definite: kept in memory, never on disk.
         let never = stand_in(&dir.0, "never");
-        assert!(verdict_for(never.to_str().unwrap(), Some(&state)).is_some());
-        assert!(verdict_for(never.to_str().unwrap(), Some(&state)).is_some());
-        assert_eq!(calls_of(&never), 4);
+        let never_name = std::fs::canonicalize(&never).unwrap();
+        let never_name = never_name.to_str().unwrap();
+        assert!(assert_curl_with(never_name, Some(&state)).is_err());
+        let first = calls_of(&never).len();
+        assert!(assert_curl_with(never_name, Some(&state)).is_err());
+        assert_eq!(calls_of(&never).len(), first);
+        memo().lock().unwrap().clear();
+        assert!(assert_curl_with(never_name, Some(&state)).is_err());
+        assert_eq!(calls_of(&never).len(), 2 * first);
         assert_eq!(
-            probe_curl(never.to_str().unwrap()).problem,
-            Some("no_handshake")
+            probe_curl(never_name).problem,
+            Some(if cfg!(target_os = "linux") {
+                "probe_failed"
+            } else {
+                "no_handshake"
+            })
         );
         assert_eq!(
             probe_curl("/nonexistent/curl").problem,
             Some("probe_failed")
+        );
+    }
+
+    #[test]
+    fn a_curl_that_verifies_passes_its_control_runs_and_is_run_with_q_first() {
+        let dir = TempDir::new().unwrap();
+        let strict = stand_in(&dir.0, "strict");
+        let result = probe_curl(strict.to_str().unwrap());
+        assert_eq!(result.problem, None, "{:?}", result.outcomes);
+        let seen: Vec<String> = result
+            .outcomes
+            .iter()
+            .map(|o| format!("{} {} {}", o.kind, o.protocol, o.certificate_presented))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "verify TLSv1.2 false",
+                "verify TLSv1.3 false",
+                "control TLSv1.2 true",
+                "control TLSv1.3 true"
+            ]
+        );
+        assert_eq!(result.libraries.is_empty(), !cfg!(target_os = "linux"));
+        let calls = calls_of(&strict);
+        assert_eq!(calls.len(), PER_PROBE);
+        for call in calls {
+            assert!(call.starts_with("-q "), "{}", call);
+        }
+        let real = std::fs::canonicalize(&strict).unwrap();
+        let verified = assert_curl_with(real.to_str().unwrap(), None).unwrap();
+        assert_eq!(verified.path(), real.as_path());
+        let command = verified.command();
+        assert_eq!(command.get_program(), real.as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["-q"]);
+    }
+
+    #[test]
+    fn shared_objects_of_maps_lists_each_once() {
+        let maps = "55d0c000-55d0d000 r--p 00000000 08:01 1234 /usr/bin/curl\n\
+            7f00a000-7f00b000 r-xp 00000000 08:01 2222 /usr/lib/x86_64-linux-gnu/libcurl.so.4.8.0\n\
+            7f00b000-7f00c000 r--p 00001000 08:01 2222 /usr/lib/x86_64-linux-gnu/libcurl.so.4.8.0\n\
+            7f00c000-7f00d000 r-xp 00000000 08:01 3333 /usr/lib/x86_64-linux-gnu/libssl.so.3\n\
+            7f00d000-7f00e000 r-xp 00000000 08:01 4444 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 (deleted)\n\
+            7f00e000-7f00f000 rw-p 00000000 00:00 0 \n\
+            7ffd0000-7ffd1000 rw-p 00000000 00:00 0                          [stack]\n\
+            7f00f000-7f010000 r--p 00000000 08:01 5555 /usr/lib/locale/C.utf8/LC_CTYPE\n";
+        assert_eq!(
+            shared_objects_of_maps(maps),
+            [
+                "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+                "/usr/lib/x86_64-linux-gnu/libcurl.so.4.8.0",
+                "/usr/lib/x86_64-linux-gnu/libssl.so.3"
+            ]
         );
     }
 

@@ -1,10 +1,11 @@
 {
-  "description": "Probe outcomes (one per protocol run: did the listener see a ClientHello, a non-empty client Certificate, curl's exit code, a failure of the run) and the verdict: null when curl verifies the server inside the handshake, else the problem. Read by core test/curl-probe.test.js and the desktop app's curl_tls.rs.",
+  "description": "Probe outcomes and the verdict. Each outcome is one run of curl at a loopback listener: kind `verify` (curl cannot verify the listener) or `control` (curl is given the listener's own certificate and must be seen presenting its client certificate, which proves the listener's view works); whether the listener saw a ClientHello and a non-empty client Certificate; curl's exit code; a failure of the run. The verdict is null when curl verifies the server inside the handshake, else the problem. Read by core test/curl-probe.test.js and the desktop app's curl_tls.rs.",
   "cases": [
     {
       "name": "verifies over both protocols",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": false,
@@ -12,10 +13,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": false,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -25,6 +43,7 @@
       "name": "presents its certificate over TLS 1.2",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": true,
@@ -32,10 +51,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": false,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -45,6 +81,7 @@
       "name": "presents its certificate over TLS 1.3 only",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": false,
@@ -52,10 +89,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": true,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -65,6 +119,7 @@
       "name": "presents its certificate and still exits 60",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": true,
@@ -72,10 +127,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": true,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -85,6 +157,7 @@
       "name": "a presented certificate outweighs a failed run",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": true,
@@ -92,11 +165,28 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": false,
           "certificatePresented": false,
           "curlExit": null,
           "failure": "timeout"
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
         }
       ],
       "problem": "certificate_presented"
@@ -105,6 +195,7 @@
       "name": "accepted a server it could not verify",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": false,
@@ -112,10 +203,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": false,
           "curlExit": 0,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -125,6 +233,7 @@
       "name": "another exit than 60",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": false,
@@ -132,10 +241,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": false,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -145,6 +271,7 @@
       "name": "never connected",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": false,
           "certificatePresented": false,
@@ -152,10 +279,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": false,
           "certificatePresented": false,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -165,6 +309,7 @@
       "name": "killed (no exit code)",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": false,
@@ -172,10 +317,27 @@
           "failure": null
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": false,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -185,6 +347,7 @@
       "name": "the listener failed",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": false,
           "certificatePresented": false,
@@ -192,10 +355,27 @@
           "failure": "the listener did not start"
         },
         {
+          "kind": "verify",
           "protocol": "TLSv1.3",
           "handshakeSeen": true,
           "certificatePresented": false,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -205,10 +385,27 @@
       "name": "TLS 1.3 not probed",
       "outcomes": [
         {
+          "kind": "verify",
           "protocol": "TLSv1.2",
           "handshakeSeen": true,
           "certificatePresented": false,
           "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
           "failure": null
         }
       ],
@@ -218,6 +415,248 @@
       "name": "nothing probed",
       "outcomes": [],
       "problem": "protocol_missing"
+    },
+    {
+      "name": "the control run saw no certificate (the trace could not be read)",
+      "outcomes": [
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 52,
+          "failure": null
+        }
+      ],
+      "problem": "probe_failed"
+    },
+    {
+      "name": "the control run saw no handshake",
+      "outcomes": [
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": false,
+          "certificatePresented": false,
+          "curlExit": 7,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        }
+      ],
+      "problem": "probe_failed"
+    },
+    {
+      "name": "the control run failed",
+      "outcomes": [
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": false,
+          "certificatePresented": false,
+          "curlExit": null,
+          "failure": "the listener did not start"
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        }
+      ],
+      "problem": "probe_failed"
+    },
+    {
+      "name": "no control run for TLS 1.3",
+      "outcomes": [
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 52,
+          "failure": null
+        }
+      ],
+      "problem": "protocol_missing"
+    },
+    {
+      "name": "no control run at all",
+      "outcomes": [
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        }
+      ],
+      "problem": "protocol_missing"
+    },
+    {
+      "name": "a certificate presented in the control run alone is expected",
+      "outcomes": [
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 0,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 0,
+          "failure": null
+        }
+      ],
+      "problem": null
+    },
+    {
+      "name": "a verify run's certificate outweighs a failed control",
+      "outcomes": [
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": true,
+          "curlExit": 0,
+          "failure": null
+        },
+        {
+          "kind": "verify",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 60,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.2",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 52,
+          "failure": null
+        },
+        {
+          "kind": "control",
+          "protocol": "TLSv1.3",
+          "handshakeSeen": true,
+          "certificatePresented": false,
+          "curlExit": 52,
+          "failure": null
+        }
+      ],
+      "problem": "certificate_presented"
     }
   ]
 }

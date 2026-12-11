@@ -32,16 +32,22 @@ export async function runCurlCheck(args, { json }) {
       problem: result.problem,
       refusal: result.refusal,
       outcomes: result.outcomes,
+      libraries: result.libraries,
     });
   } else {
     console.log(`${chalk.bold('curl:')}    ${result.curlPath}`);
     console.log(`${chalk.bold('version:')} ${result.version.split('\n', 1)[0] || '(unreadable)'}`);
+    if (result.libraries.length > 0) {
+      console.log(`${chalk.bold('linked:')}  ${result.libraries.map((l) => l.path).join(', ')}`);
+    }
     for (const o of result.outcomes) {
       const seen = o.failure ?? (o.handshakeSeen ? 'handshake seen' : 'no handshake');
       const presented = o.certificatePresented
         ? chalk.red('client certificate presented')
         : 'nothing presented';
-      console.log(`  ${o.protocol}: ${seen}, ${presented}, curl exit ${String(o.curlExit)}`);
+      console.log(
+        `  ${o.kind} ${o.protocol}: ${seen}, ${presented}, curl exit ${String(o.curlExit)}`,
+      );
     }
     console.log(
       ok

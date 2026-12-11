@@ -22,10 +22,14 @@ const server = tls.createServer({
   enableTrace: true,
   ...JSON.parse(options),
 }, (socket) => {
+  process.stdout.write('PROTOCOL ' + socket.getProtocol() + '\\n');
   socket.on('data', () => process.stdout.write('DATA\\n'));
   socket.on('error', () => {});
 });
-server.on('tlsClientError', () => {});
+server.on('tlsClientError', (err, socket) => {
+  const protocol = socket && socket.getProtocol();
+  if (protocol) process.stdout.write('PROTOCOL ' + protocol + '\\n');
+});
 server.listen(0, '127.0.0.1', () => process.stdout.write('PORT ' + server.address().port + '\\n'));
 `;
 
@@ -80,6 +84,11 @@ export async function traceListener(tlsIdentity, tlsOptions = {}) {
       // Let the child flush the trace of a handshake that just ended.
       await new Promise((resolve) => setTimeout(resolve, 200));
       return traceShowsClientCertificate(trace);
+    },
+    /** The protocols of the handshakes it took part in, as the listener negotiated them. */
+    async negotiatedProtocols() {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return [...out.matchAll(/PROTOCOL (\S+)/g)].map((m) => m[1]);
     },
     /** Whether any application data reached it. */
     dataReceived: () => out.includes('DATA'),

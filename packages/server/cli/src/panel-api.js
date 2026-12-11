@@ -157,7 +157,6 @@ export function buildPanelCurlRequest({
   assertPanelPath(path);
   const { certPath, address, port } = identity;
   const args = [
-    '-q', // No .curlrc — it must be the first argument
     '-K',
     configPath,
     '--cert-type',
@@ -381,7 +380,7 @@ export async function curlPanelRequest({
 }) {
   // A curl that verifies the panel only after the handshake would present
   // the admin certificate to whatever holds the port first: refused.
-  await assertCurlVerifiesInHandshake();
+  const curl = await assertCurlVerifiesInHandshake();
   return withCurlConfig(curlConfigLine('pass', p12Password), async (configPath) => {
     const { args, input } = buildPanelCurlRequest({
       identity,
@@ -391,7 +390,9 @@ export async function curlPanelRequest({
       p12Path,
       configPath,
     });
-    const result = await execa('curl', args, {
+    // The binary the probe saw, `-q` first (no .curlrc): core `curlCommand`.
+    const command = curl.command(args);
+    const result = await execa(command.file, command.args, {
       timeout: timeoutMs,
       reject: false,
       ...(input === undefined ? {} : { input }),

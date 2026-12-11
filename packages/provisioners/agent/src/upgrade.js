@@ -297,7 +297,7 @@ export async function upgrade() {
           const panelTls = await agentPanelTls(ctx, tmpDir);
           const configPath = await createCurlConfig(ctx.p12Path, ctx.p12Password);
           try {
-            const { stdout } = await execa('curl', [
+            const { stdout } = await execaCurl(panelTls.curl, [
               '-K',
               configPath,
               '-s',
@@ -346,7 +346,7 @@ export async function upgrade() {
           const panelTls = await agentPanelTls(ctx, tmpDir);
           const configPath = await createCurlConfig(ctx.p12Path, ctx.p12Password);
           try {
-            const { stdout } = await execa('curl', [
+            const { stdout } = await execaCurl(panelTls.curl, [
               '-K',
               configPath,
               '-s',
@@ -556,4 +556,16 @@ export async function upgrade() {
   console.log(c('  ║') + ' '.repeat(58) + c('║'));
   console.log(c('  ╚══════════════════════════════════════════════════════════╝'));
   console.log('');
+}
+
+/**
+ * Run the verified curl (core `curlCommand`: its absolute path, `-q`
+ * first, so no .curlrc applies) with `args`.
+ *
+ * @param {import('@lamalibre/lamaste').VerifiedCurl} curl
+ * @param {string[]} args
+ */
+function execaCurl(curl, args) {
+  const command = curl.command(args);
+  return execa(command.file, command.args);
 }

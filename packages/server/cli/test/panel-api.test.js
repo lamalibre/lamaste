@@ -24,7 +24,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execa, execaSync } from 'execa';
-import { CurlTlsRefusedError, resetCurlTlsVerdicts } from '@lamalibre/lamaste';
+import { CurlTlsRefusedError, curlCommand, resetCurlTlsVerdicts } from '@lamalibre/lamaste';
 
 import {
   buildPanelCurlRequest,
@@ -80,7 +80,7 @@ test('a request without a body carries no content type and reads nothing on stdi
   assert.equal(input, undefined);
   assert.ok(!args.includes('--data-binary') && !args.includes('@-'));
   assert.ok(!args.some((a) => a.startsWith('Content-Type')));
-  assert.deepEqual(args.slice(0, 5), ['-q', '-K', '/tmp/curl-cfg', '--cert-type', 'P12']);
+  assert.deepEqual(args.slice(0, 4), ['-K', '/tmp/curl-cfg', '--cert-type', 'P12']);
   assert.deepEqual(args.slice(-3), [
     '-w',
     '\n%{http_code}',
@@ -105,8 +105,11 @@ test('a path with a dot segment is refused before curl could resolve it to anoth
 
 test('the panel is verified against its own certificate on loopback, never with -k', () => {
   const { args } = buildPanelCurlRequest({ ...base, method: 'GET', path: '/api/tunnels' });
-  // A .curlrc could switch verification off; -q only works as the first argument.
-  assert.equal(args[0], '-q');
+  // A .curlrc could switch verification off; -q only works as the first
+  // argument, which core's curlCommand puts there (the verified curl runs
+  // `curl.command(args)`), so the request's own arguments carry none.
+  assert.ok(!args.includes('-q'));
+  assert.equal(curlCommand('/usr/bin/curl', args).args[0], '-q');
   for (const insecure of ['-k', '--insecure']) {
     assert.ok(!args.includes(insecure), `${insecure} is never passed`);
   }
@@ -271,7 +274,8 @@ test('the registry token reaches the verified panel on stdin; curl shows neither
     // Where `ps` is available, the live curl process is in it — without the
     // token or the password.
     if (request.commandLines !== null) {
-      assert.ok(request.commandLines.some((line) => line.startsWith('curl ')));
+      // The verified binary, by its absolute path, with -q first (no .curlrc).
+      assert.ok(request.commandLines.some((line) => /^\/\S*\/curl -q /.test(line)));
       for (const line of request.commandLines) {
         assert.ok(!line.includes(TOKEN), 'the token is not on the command line');
         assert.ok(!line.includes('SECRET'), 'no secret is on the command line');
@@ -402,8 +406,14 @@ const tls = require('node:tls');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
 if (args[0] === '-V') { console.log('curl 8.18.0 (x86_64-pc-linux-gnu) libcurl/8.18.0 OpenSSL/3.5.5 zlib/1.3.1'); process.exit(0); }
-const get = (flag) => args[args.indexOf(flag) + 1];
 const url = new URL(args[args.length - 1]);
+if (!args.includes('--cert')) {
+  // Reading its shared objects (Linux): connect and wait.
+  require('node:net').connect(Number(url.port), url.hostname).on('error', () => process.exit(7));
+  setTimeout(() => process.exit(28), 20000);
+  return;
+}
+const get = (flag) => args[args.indexOf(flag) + 1];
 const socket = tls.connect({ host: url.hostname, port: Number(url.port), rejectUnauthorized: false,
   cert: fs.readFileSync(get('--cert')), key: fs.readFileSync(get('--key')) });
 socket.on('secureConnect', () => { socket.end(); setTimeout(() => process.exit(60), 50); });
@@ -435,8 +445,13 @@ socket.on('error', () => process.exit(60));
       .split('\n')
       .map((line) => JSON.parse(line));
     assert.deepEqual(calls[0], ['-V']);
-    assert.equal(calls.length, 3, 'its version, then one probe per protocol');
+    assert.equal(
+      calls.length,
+      1 + (process.platform === 'linux' ? 5 : 4),
+      'its version, then (Linux) its shared objects, a verify and a control run per protocol',
+    );
     for (const call of calls.slice(1)) {
+      assert.equal(call[0], '-q', 'no .curlrc');
       assert.match(call[call.length - 1], /^https:\/\/127\.0\.0\.1:\d+\/$/);
       assert.ok(!call.includes('-K'), 'never with the admin certificate');
     }
@@ -780,7 +795,7 @@ for (const [version, flag] of [
           maxVersion: version,
         });
         try {
-          const out = await execa(
+          await execa(
             'openssl',
             [
               's_client',
@@ -795,7 +810,9 @@ for (const [version, flag] of [
             ],
             { input: '', reject: false, timeout: 10_000 },
           );
-          assert.match(out.stdout + out.stderr, new RegExp(`Protocol\\s*:\\s*${version}`));
+          // The listener's own side, not s_client's text (whose summary
+          // lines differ between OpenSSL releases).
+          assert.deepEqual(await listener.negotiatedProtocols(), [version]);
           assert.equal(
             await listener.clientCertificatePresented(),
             presenting,

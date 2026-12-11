@@ -173,10 +173,12 @@ function extractSafeUrl(args) {
  */
 async function curlWithConfig(p12Path, p12Password, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, async (tlsArgs) => {
+  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, async (tlsArgs, curl) => {
     const configPath = await createCurlConfig(p12Path, p12Password);
     try {
-      return await execa('curl', [...certArgs(configPath, tlsArgs), ...preArgs, safeUrl]);
+      // The binary the probe saw, `-q` first (no .curlrc): core `curlCommand`.
+      const command = curl.command([...certArgs(configPath, tlsArgs), ...preArgs, safeUrl]);
+      return await execa(command.file, command.args);
     } finally {
       await removeCurlConfig(configPath);
     }
@@ -194,8 +196,8 @@ async function curlWithConfig(p12Path, p12Password, extraArgs, pinSource) {
  */
 async function curlWithKeychain(keychainIdentity, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, (tlsArgs) =>
-    execa('curl', [
+  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, (tlsArgs, curl) => {
+    const command = curl.command([
       '--cert',
       keychainIdentity,
       '-s', // silent
@@ -205,8 +207,9 @@ async function curlWithKeychain(keychainIdentity, extraArgs, pinSource) {
       ...tlsArgs,
       ...preArgs,
       safeUrl,
-    ]),
-  );
+    ]);
+    return execa(command.file, command.args);
+  });
 }
 
 /**

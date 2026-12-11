@@ -840,7 +840,8 @@ test("configure: a secret read on stdin reaches the panel in the body, never on 
     // secret or the P12 password.
     for (const request of panel.seen) {
       if (request.commandLines === null) continue;
-      assert.ok(request.commandLines.some((line) => line.startsWith('curl ')));
+      // The verified binary, by its absolute path, with -q first (no .curlrc).
+      assert.ok(request.commandLines.some((line) => /^\/\S*\/curl -q /.test(line)));
       for (const line of request.commandLines) {
         assert.ok(!line.includes(SECRET), 'the secret is not on the command line');
         assert.ok(!line.includes('SECRET'), 'no secret is on the command line');

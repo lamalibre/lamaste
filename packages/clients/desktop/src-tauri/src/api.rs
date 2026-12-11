@@ -161,7 +161,9 @@ fn curl_argv(args: &[String], stdin: &CurlStdin) -> Result<Vec<String>, String> 
             "curl arguments must not read stdin: it carries the request body or config".to_string(),
         );
     }
-    let mut argv: Vec<String> = match stdin {
+    // `-q` first: no .curlrc applies.
+    let mut argv: Vec<String> = vec!["-q".to_string()];
+    argv.extend(match stdin {
         CurlStdin::Nothing => Vec::new(),
         CurlStdin::JsonBody(_) => vec![
             "-H".to_string(),
@@ -170,7 +172,7 @@ fn curl_argv(args: &[String], stdin: &CurlStdin) -> Result<Vec<String>, String> 
             "@-".to_string(),
         ],
         CurlStdin::Config(_) => vec!["-K".to_string(), "-".to_string()],
-    };
+    });
     argv.extend(args.iter().cloned());
     Ok(argv)
 }
@@ -178,7 +180,19 @@ fn curl_argv(args: &[String], stdin: &CurlStdin) -> Result<Vec<String>, String> 
 /// Run curl with `args` and `stdin`, and return its output whatever its exit
 /// status. curl reads a `@-` body or a `-K -` config in full before it
 /// connects, so stdin is written and closed before the output is collected.
+///
+/// For calls that present no client certificate (the local agentd and
+/// plugin host): the curl on the PATH. A call presenting one goes through
+/// `CurlAuth::run`, which runs the verified curl.
 pub(crate) fn run_curl(args: &[String], stdin: CurlStdin) -> Result<std::process::Output, String> {
+    run_curl_program(std::path::Path::new("curl"), args, stdin)
+}
+
+fn run_curl_program(
+    program: &std::path::Path,
+    args: &[String],
+    stdin: CurlStdin,
+) -> Result<std::process::Output, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -188,7 +202,7 @@ pub(crate) fn run_curl(args: &[String], stdin: CurlStdin) -> Result<std::process
         CurlStdin::JsonBody(body) => Some(body.as_bytes()),
         CurlStdin::Config(config) => Some(config.as_bytes()),
     };
-    let mut child = Command::new("curl")
+    let mut child = Command::new(program)
         .args(&argv)
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -318,6 +332,8 @@ fn curl_auth_config(cert: &ClientCert, session_cookie: Option<&str>) -> Result<S
 /// dropping it deletes the file.
 pub(crate) struct CurlAuth {
     file: CurlConfigFile,
+    /// The curl seen to verify in the handshake: the only one given the file.
+    curl: crate::curl_tls::VerifiedCurl,
 }
 
 impl CurlAuth {
@@ -325,9 +341,10 @@ impl CurlAuth {
     /// on this machine would present it before verifying the panel
     /// (`curl_tls`).
     fn create(cert: &ClientCert, session_cookie: Option<&str>) -> Result<Self, String> {
-        crate::curl_tls::assert_curl_verifies_in_handshake()?;
+        let curl = crate::curl_tls::assert_curl_verifies_in_handshake()?;
         Ok(Self {
             file: CurlConfigFile::create(&curl_auth_config(cert, session_cookie)?)?,
+            curl,
         })
     }
 
@@ -351,11 +368,26 @@ impl CurlAuth {
         Self::create(&cert, None)
     }
 
-    pub(crate) fn auth_args(&self) -> Vec<String> {
+    fn auth_args(&self) -> Vec<String> {
         vec![
             "-K".to_string(),
             self.file.path.to_string_lossy().to_string(),
         ]
+    }
+
+    /// The verified curl (`-q` first) with this authentication: for a call
+    /// that collects its own output. Keep `self` alive until curl exits.
+    pub(crate) fn command(&self) -> std::process::Command {
+        let mut command = self.curl.command();
+        command.args(self.auth_args());
+        command
+    }
+
+    /// `run_curl` with the verified curl and this authentication before `args`.
+    pub(crate) fn run(&self, args: &[String], stdin: CurlStdin) -> Result<std::process::Output, String> {
+        let mut argv = self.auth_args();
+        argv.extend(args.iter().cloned());
+        run_curl_program(self.curl.path(), &argv, stdin)
     }
 }
 
@@ -412,11 +444,10 @@ pub(crate) fn curl_panel(
     let auth = CurlAuth::new(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend(["-X".to_string(), method.to_string(), url]);
 
-    let output = run_curl(&args, CurlStdin::json(body))?;
+    let output = auth.run(&args, CurlStdin::json(body))?;
 
     // auth is dropped here (or on early return), deleting its config file
 
@@ -668,13 +699,12 @@ fn run_admin_curl(
     let auth = admin_curl_auth(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend(["-X".to_string(), method.to_string()]);
     args.extend(extra.iter().map(|a| a.to_string()));
     args.push(url);
 
-    let output = run_curl(&args, CurlStdin::json(body))?;
+    let output = auth.run(&args, CurlStdin::json(body))?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Request failed", &cfg.panel_url, &output));
@@ -700,11 +730,10 @@ pub(crate) fn curl_panel_admin_with_headers(
     // `-i` puts the response headers before the body on stdout (`-D -`
     // would too, but a `-` argument is refused: stdin carries the body).
     let mut args = vec!["-s".to_string(), "-i".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend(["-X".to_string(), method.to_string(), url]);
 
-    let output = run_curl(&args, CurlStdin::json(body))?;
+    let output = auth.run(&args, CurlStdin::json(body))?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Request failed", &cfg.panel_url, &output));
@@ -740,7 +769,6 @@ pub(crate) fn curl_panel_admin_binary(
     let auth = admin_curl_auth(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend([
         "-o".to_string(),
@@ -748,7 +776,7 @@ pub(crate) fn curl_panel_admin_binary(
         url,
     ]);
 
-    let output = run_curl(&args, CurlStdin::Nothing)?;
+    let output = auth.run(&args, CurlStdin::Nothing)?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Download failed", &cfg.panel_url, &output));
@@ -775,7 +803,6 @@ pub(crate) fn curl_panel_admin_multipart(
     let auth = admin_curl_auth(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
 
     for file_path in file_paths {
@@ -793,7 +820,7 @@ pub(crate) fn curl_panel_admin_multipart(
 
     args.push(url);
 
-    let output = run_curl(&args, CurlStdin::Nothing)?;
+    let output = auth.run(&args, CurlStdin::Nothing)?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Upload failed", &cfg.panel_url, &output));
@@ -854,6 +881,7 @@ mod tests {
         assert_eq!(
             argv,
             strings(&[
+                "-q",
                 "-H",
                 "Content-Type: application/json",
                 "--data-binary",
@@ -875,9 +903,12 @@ mod tests {
         let argv = curl_argv(&args, &CurlStdin::Config(config)).unwrap();
         assert_eq!(
             argv,
-            strings(&["-K", "-", "-s", "http://127.0.0.1:9393/api/status"])
+            strings(&["-q", "-K", "-", "-s", "http://127.0.0.1:9393/api/status"])
         );
-        assert_eq!(curl_argv(&args, &CurlStdin::Nothing).unwrap(), args);
+        assert_eq!(
+            curl_argv(&args, &CurlStdin::Nothing).unwrap(),
+            strings(&["-q", "-s", "http://127.0.0.1:9393/api/status"])
+        );
         assert!(matches!(CurlStdin::json(None), CurlStdin::Nothing));
         assert!(matches!(
             CurlStdin::json(Some("{}")),

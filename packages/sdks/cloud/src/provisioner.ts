@@ -189,6 +189,7 @@ async function sshCurl(
   ip: string,
   keyPath: string,
   knownHostsPath: string,
+  curl: string,
   method: string,
   path: string,
   body?: string,
@@ -200,7 +201,8 @@ async function sshCurl(
   // (SAN `IP:<ip>`, made by the installer) is the only CA, reached on
   // loopback with `--connect-to`, as `lamaste-server` does — never `-k`.
   // The droplet's curl was checked to verify in the handshake
-  // (`assertRemoteCurlVerifiesInHandshake`) before the first call.
+  // (`assertRemoteCurlVerifiesInHandshake`) before the first call, and that
+  // binary — its absolute path — is the one run.
   //
   // Security: the P12 password MUST NOT appear in the curl argv on the remote
   // host (it would be visible in `ps`). We write it into a curl config file
@@ -211,6 +213,9 @@ async function sshCurl(
   // file already on the box) into the config file via output redirection;
   // it is never substituted into an exec'd argv.
   if (net.isIPv4(ip) === false) throw new CloudError(`Not an IPv4 address: ${ip}`);
+  // The binary `lamaste-server curl-check` verified, `-q` first so no
+  // .curlrc applies (as core `curlCommand` builds every local call).
+  if (!REMOTE_CURL_PATH_RE.test(curl)) throw new CloudError(`Not a curl path: ${curl}`);
   const url = `https://${ip}:9292${path}`;
   const buildBase = (extra = '') =>
     `TMP=$(mktemp -t lamaste-curl-XXXXXX) || exit 1; ` +
@@ -219,7 +224,7 @@ async function sshCurl(
     `printf 'cert-type=P12\\ncert=/etc/lamalibre/lamaste/pki/client.p12:%s\\n' ` +
     `"$(cat /etc/lamalibre/lamaste/pki/.p12-password)" > "$TMP"; ` +
     `${extra}` +
-    `curl -sS --max-time 15 --cacert /etc/lamalibre/lamaste/pki/self-signed.pem ` +
+    `'${curl}' -q -sS --max-time 15 --cacert /etc/lamalibre/lamaste/pki/self-signed.pem ` +
     `--connect-to ${ip}:9292:127.0.0.1:9292 --noproxy '*' -K "$TMP" -w '\\n%{http_code}' -X ${method} `;
 
   let cmd: string;
@@ -239,12 +244,17 @@ async function sshCurl(
   return { status: httpStatus, body: lines.join('\n') };
 }
 
+/** An absolute path the remote shell takes literally inside single quotes. */
+const REMOTE_CURL_PATH_RE = /^\/[A-Za-z0-9._/+-]{1,255}$/;
+
 /** The last line of `lamaste-server curl-check --json`, or null when unreadable. */
-function parseCurlCheckReport(stdout: string): { ok?: unknown; refusal?: unknown } | null {
+function parseCurlCheckReport(
+  stdout: string,
+): { ok?: unknown; refusal?: unknown; curl?: unknown } | null {
   try {
     const parsed: unknown = JSON.parse(stdout.trim().split('\n').pop() ?? '');
     return typeof parsed === 'object' && parsed !== null
-      ? (parsed as { ok?: unknown; refusal?: unknown })
+      ? (parsed as { ok?: unknown; refusal?: unknown; curl?: unknown })
       : null;
   } catch {
     return null;
@@ -254,14 +264,15 @@ function parseCurlCheckReport(stdout: string): { ok?: unknown; refusal?: unknown
 /**
  * Refuse to give the droplet's curl the admin certificate unless it was seen
  * to verify the panel inside the TLS handshake: `lamaste-server curl-check`
- * on the server probes it (core `probeCurl`). Fails closed on any answer it
- * cannot read.
+ * on the server probes it (core `probeCurl`). Resolves with the absolute
+ * path of the curl it verified, which every call then runs. Fails closed on
+ * any answer it cannot read.
  */
 async function assertRemoteCurlVerifiesInHandshake(
   ip: string,
   keyPath: string,
   knownHostsPath: string,
-): Promise<void> {
+): Promise<string> {
   let stdout = '';
   try {
     ({ stdout } = await sshExec(
@@ -281,7 +292,13 @@ async function assertRemoteCurlVerifiesInHandshake(
     stdout = out;
   }
   const report = parseCurlCheckReport(stdout);
-  if (report?.ok === true) return;
+  if (
+    report?.ok === true &&
+    typeof report.curl === 'string' &&
+    REMOTE_CURL_PATH_RE.test(report.curl)
+  ) {
+    return report.curl;
+  }
   throw new CloudError(
     `On the new server: ${typeof report?.refusal === 'string' ? report.refusal : 'its curl could not be checked (lamaste-server curl-check gave no verdict)'}`,
   );
@@ -300,13 +317,14 @@ async function completeOnboarding(
   domain: string,
   email: string,
 ): Promise<void> {
-  await assertRemoteCurlVerifiesInHandshake(ip, keyPath, knownHostsPath);
+  const curl = await assertRemoteCurlVerifiesInHandshake(ip, keyPath, knownHostsPath);
   // Step 1: Set domain (FRESH → DOMAIN_SET)
   const domainPayload = JSON.stringify({ domain, email });
   const domainResult = await sshCurl(
     ip,
     keyPath,
     knownHostsPath,
+    curl,
     'POST',
     '/api/onboarding/domain',
     domainPayload,
@@ -323,6 +341,7 @@ async function completeOnboarding(
       ip,
       keyPath,
       knownHostsPath,
+      curl,
       'POST',
       '/api/onboarding/verify-dns',
     );
@@ -348,6 +367,7 @@ async function completeOnboarding(
     ip,
     keyPath,
     knownHostsPath,
+    curl,
     'POST',
     '/api/onboarding/provision',
   );
@@ -364,6 +384,7 @@ async function completeOnboarding(
       ip,
       keyPath,
       knownHostsPath,
+      curl,
       'GET',
       '/api/onboarding/status',
     );

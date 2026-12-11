@@ -14,11 +14,35 @@
  * distribution's curl that carries the fix under an older version number
  * passes; one that does not is refused, whatever its version.
  *
+ * A **control run** per protocol gives curl the listener's own certificate
+ * as its CA: curl trusts it and must be seen presenting its certificate. A
+ * control that shows nothing means the listener's trace could not be read
+ * (a change in OpenSSL's trace format, say), and the probe refuses rather
+ * than read silence as a pass.
+ *
  * Fails closed: a probe that saw no handshake, a curl that exited other
- * than 60, a listener that failed, a timeout — every one refuses. Verdicts
- * are kept per curl binary (resolved path, device, inode, size, mtime,
- * `curl -V`, `CURL_SSL_BACKEND`) in memory, and on disk when a state
- * directory is given; only definite verdicts are kept on disk, for a day.
+ * than 60, a failed control, a listener that failed, a timeout — every one
+ * refuses.
+ *
+ * **One command builder.** Every curl invocation that presents a client
+ * certificate, and the probe itself, is built by {@link curlCommand}: the
+ * verified binary's absolute path, and `-q` first, so no `.curlrc` (an
+ * `insecure`, `ssl-backend` or `proxy-insecure` line) applies to either.
+ * {@link assertCurlVerifiesInHandshake} returns the {@link VerifiedCurl}
+ * whose path the call must execute.
+ *
+ * **Verdicts** are kept per binary — resolved path, device, inode, size,
+ * mtime, `curl -V`, `CURL_SSL_BACKEND`, the probe version — and, on Linux,
+ * per shared object the probed curl had mapped (read from
+ * `/proc/<pid>/maps` while it ran: libcurl, its TLS library, everything it
+ * links), each by device, inode, size and mtime. On macOS the system curl's
+ * libraries live in the dyld shared cache, not in files of their own, so
+ * only the binary's identity counts there; an OS update replaces the binary
+ * too. Every assertion re-resolves the PATH and re-checks that identity
+ * (a stat per file and one `curl -V`) and probes again on any change. A
+ * verdict is trusted for {@link CURL_VERDICT_TTL_MS} in memory and on disk
+ * alike; only definite verdicts are kept on disk (0600, written atomically,
+ * ignored unless owned by this user and not group- or world-writable).
  *
  * The probe's certificates are made at run time (P-256, self-signed, valid
  * for an hour) and discarded: they identify nothing.
@@ -28,13 +52,14 @@ import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { access, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { atomicWriteJSON } from './file-helpers.js';
 
 /** Bumped whenever the probe changes what it proves: older verdicts are not reused. */
-export const CURL_PROBE_VERSION = 1;
+export const CURL_PROBE_VERSION = 2;
 
 /** The upstream fix: curl/curl#23762, commit 22a680d, first in curl 8.24.0. */
 export const CURL_UPSTREAM_FIX = {
@@ -50,8 +75,12 @@ const CURL_PEER_FAILED_VERIFICATION = 60;
 export const CURL_PROBE_PROTOCOLS = ['TLSv1.2', 'TLSv1.3'] as const;
 export type CurlProbeProtocol = (typeof CURL_PROBE_PROTOCOLS)[number];
 
+/** `verify`: curl cannot verify the listener. `control`: curl trusts it. */
+export type CurlProbeRunKind = 'verify' | 'control';
+
 /** What one probe run saw. */
 export interface CurlProbeOutcome {
+  readonly kind: CurlProbeRunKind;
   readonly protocol: CurlProbeProtocol;
   /** The listener received a ClientHello. */
   readonly handshakeSeen: boolean;
@@ -74,18 +103,29 @@ export type CurlProbeProblem =
 /**
  * The verdict on a set of probe outcomes. Pure; the desktop app's Rust
  * twin reads the same cases (`test/fixtures/curl-probe-cases.json`).
- * `certificate_presented` wins over every other problem: it is the one a
- * retry cannot change.
+ * `certificate_presented` (in a verify run) wins over every other problem:
+ * it is the one a retry cannot change. A control run that did not see the
+ * certificate presented is `probe_failed`.
  */
 export function curlProbeVerdict(outcomes: readonly CurlProbeOutcome[]): CurlProbeProblem | null {
-  if (outcomes.some((o) => o.certificatePresented)) return 'certificate_presented';
+  const verify = outcomes.filter((o) => o.kind === 'verify');
+  if (verify.some((o) => o.certificatePresented)) return 'certificate_presented';
   for (const protocol of CURL_PROBE_PROTOCOLS) {
-    const runs = outcomes.filter((o) => o.protocol === protocol);
+    const runs = verify.filter((o) => o.protocol === protocol);
     if (runs.length === 0) return 'protocol_missing';
     for (const run of runs) {
       if (run.failure !== null) return 'probe_failed';
       if (!run.handshakeSeen) return 'no_handshake';
       if (run.curlExit !== CURL_PEER_FAILED_VERIFICATION) return 'unexpected_exit';
+    }
+  }
+  for (const protocol of CURL_PROBE_PROTOCOLS) {
+    const controls = outcomes.filter((o) => o.kind === 'control' && o.protocol === protocol);
+    if (controls.length === 0) return 'protocol_missing';
+    for (const control of controls) {
+      if (control.failure !== null || !control.handshakeSeen || !control.certificatePresented) {
+        return 'probe_failed';
+      }
     }
   }
   return null;
@@ -181,6 +221,37 @@ export class CurlTlsRefusedError extends Error {
 }
 
 // ---------------------------------------------------------------------------
+// The one command builder
+// ---------------------------------------------------------------------------
+
+/** A curl invocation: the file to execute and its arguments. */
+export interface CurlCommand {
+  readonly file: string;
+  readonly args: string[];
+}
+
+/**
+ * The invocation of `curl` (an absolute path) with `args`: `-q` first, so
+ * no `.curlrc` applies. Every curl call that presents a client
+ * certificate, and every probe run, is built here.
+ */
+export function curlCommand(curl: string, args: readonly string[]): CurlCommand {
+  return { file: curl, args: ['-q', ...args] };
+}
+
+/** A curl seen to verify the server inside the handshake. */
+export interface VerifiedCurl {
+  /** The binary probed, resolved: the call must execute exactly this file. */
+  readonly path: string;
+  /** {@link curlCommand} for this binary. */
+  command(args: readonly string[]): CurlCommand;
+}
+
+function verifiedCurl(curlPath: string): VerifiedCurl {
+  return { path: curlPath, command: (args) => curlCommand(curlPath, args) };
+}
+
+// ---------------------------------------------------------------------------
 // The probe's certificates: a minimal self-signed X.509, made with node:crypto
 // ---------------------------------------------------------------------------
 
@@ -195,6 +266,7 @@ function der(tag: number, ...parts: Buffer[]): Buffer {
 }
 const OID_ECDSA_SHA256 = Buffer.from([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
 const OID_COMMON_NAME = Buffer.from([0x06, 0x03, 0x55, 0x04, 0x03]);
+const OID_SUBJECT_ALT_NAME = Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x11]);
 function derName(cn: string): Buffer {
   return der(0x30, der(0x31, der(0x30, OID_COMMON_NAME, der(0x0c, Buffer.from(cn, 'utf8')))));
 }
@@ -203,13 +275,21 @@ function derTime(date: Date): Buffer {
   const t = `${iso.slice(2, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}Z`;
   return der(0x17, Buffer.from(t, 'ascii'));
 }
+/** subjectAltName = IP:127.0.0.1, so a curl that trusts the certificate also accepts the address. */
+const SAN_LOOPBACK = der(
+  0xa3,
+  der(
+    0x30,
+    der(0x30, OID_SUBJECT_ALT_NAME, der(0x04, der(0x30, der(0x87, Buffer.from([127, 0, 0, 1]))))),
+  ),
+);
 
 interface ProbeIdentity {
   readonly certPem: string;
   readonly keyPem: string;
 }
 
-/** A self-signed P-256 certificate named `cn`, valid for an hour. */
+/** A self-signed P-256 certificate named `cn` (for 127.0.0.1), valid for an hour. */
 function selfSigned(cn: string): ProbeIdentity {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const now = Date.now();
@@ -223,6 +303,7 @@ function selfSigned(cn: string): ProbeIdentity {
     der(0x30, derTime(new Date(now - 60_000)), derTime(new Date(now + 3_600_000))),
     derName(cn),
     publicKey.export({ type: 'spki', format: 'der' }),
+    SAN_LOOPBACK,
   );
   const signature = sign('sha256', tbs, { key: privateKey as KeyObject, dsaEncoding: 'der' });
   const cert = der(
@@ -284,18 +365,63 @@ process.stdin.on('data', (c) => {
 process.stdin.on('end', () => process.exit(0));
 `;
 
-interface RunOptions {
-  readonly timeoutMs: number;
+interface ProbeFiles {
+  readonly anchor: string;
+  readonly clientCert: string;
+  readonly clientKey: string;
+}
+
+/** Wait for `child` to exit, killing it after `timeoutMs`; its exit code, or null. */
+function exitOf(child: ReturnType<typeof spawn>, timeoutMs: number): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.once('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+}
+
+/** The arguments of one probe run of curl at `port`, `ca` its only CA. */
+function probeArgs(port: number, ca: string, files: ProbeFiles, timeoutMs: number): string[] {
+  return [
+    '-s',
+    '-o',
+    '/dev/null',
+    '--noproxy',
+    '*',
+    '--max-time',
+    String(Math.ceil(timeoutMs / 1000)),
+    '--cacert',
+    ca,
+    '--cert',
+    files.clientCert,
+    '--key',
+    files.clientKey,
+    `https://127.0.0.1:${port}/`,
+  ];
 }
 
 /** One probe run: a listener for `protocol`, curl at it, the trace read. */
 async function probeOnce(
   curl: string,
+  kind: CurlProbeRunKind,
   protocol: CurlProbeProtocol,
-  files: { readonly anchor: string; readonly clientCert: string; readonly clientKey: string },
-  server: ProbeIdentity,
-  { timeoutMs }: RunOptions,
+  files: ProbeFiles,
+  dir: string,
+  timeoutMs: number,
 ): Promise<CurlProbeOutcome> {
+  const server = selfSigned('lamaste curl probe: listener');
+  // verify: another certificate as curl's only CA; control: the listener's own.
+  let ca = files.anchor;
+  if (kind === 'control') {
+    ca = path.join(dir, `control-${protocol}.pem`);
+    await writeFile(ca, server.certPem, { mode: 0o600, flag: 'wx' });
+  }
   const listener = spawn(process.execPath, ['-e', LISTENER], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {},
@@ -306,6 +432,7 @@ async function probeOnce(
   listener.stderr.on('data', (c: Buffer) => (trace += c.toString()));
   const exited = new Promise<void>((resolve) => listener.once('exit', () => resolve()));
   const result = (curlExit: number | null, failure: string | null): CurlProbeOutcome => ({
+    kind,
     protocol,
     ...readProbeTrace(trace),
     curlExit,
@@ -327,33 +454,8 @@ async function probeOnce(
       listener.once('exit', () => reject(new Error('the listener ended before listening')));
     });
     clearTimeout(timer);
-    const curlExit = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn(
-        curl,
-        [
-          '-q',
-          '-s',
-          '-o',
-          '/dev/null',
-          '--noproxy',
-          '*',
-          '--max-time',
-          String(Math.ceil(timeoutMs / 1000)),
-          '--cacert',
-          files.anchor,
-          '--cert',
-          files.clientCert,
-          '--key',
-          files.clientKey,
-          `https://127.0.0.1:${port}/`,
-        ],
-        { stdio: 'ignore' },
-      );
-      timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs + 2_000);
-      child.once('error', reject);
-      child.once('exit', (code) => resolve(code));
-    });
-    clearTimeout(timer);
+    const { file, args } = curlCommand(curl, probeArgs(port, ca, files, timeoutMs));
+    const curlExit = await exitOf(spawn(file, args, { stdio: 'ignore' }), timeoutMs + 2_000);
     listener.stdin.end();
     await Promise.race([exited, new Promise((r) => setTimeout(r, 2_000))]);
     return result(curlExit, null);
@@ -365,6 +467,102 @@ async function probeOnce(
   }
 }
 
+// ---------------------------------------------------------------------------
+// The shared objects a curl runs with (Linux)
+// ---------------------------------------------------------------------------
+
+/** A file's identity: device, inode, size, mtime. */
+export interface FileIdentity {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+async function identityOf(file: string): Promise<FileIdentity> {
+  const s = await stat(file);
+  return { path: file, dev: s.dev, ino: s.ino, size: s.size, mtimeMs: s.mtimeMs };
+}
+
+function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
+  return (
+    a.path === b.path &&
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs
+  );
+}
+
+/** The shared objects a `/proc/<pid>/maps` lists, by path. Pure; exported for tests. */
+export function sharedObjectsOfMaps(maps: string): string[] {
+  const found = new Set<string>();
+  for (const line of maps.split('\n')) {
+    // address perms offset dev inode path
+    const match = /^\S+\s+\S+\s+\S+\s+\S+\s+(\d+)\s+(\/.*)$/.exec(line);
+    if (!match || match[1] === '0') continue;
+    const file = (match[2] ?? '').replace(/ \(deleted\)$/, '');
+    if (/\.so(\.|$)/.test(path.basename(file))) found.add(file);
+  }
+  return [...found].sort();
+}
+
+/**
+ * The shared objects `curl` maps while it runs, on Linux: curl is pointed
+ * at a loopback socket that accepts and never answers, and its
+ * `/proc/<pid>/maps` is read while it waits. Elsewhere: none (macOS's
+ * system libraries are in the dyld shared cache).
+ */
+async function sharedObjectsOf(curl: string, timeoutMs: number): Promise<FileIdentity[]> {
+  if (process.platform !== 'linux') return [];
+  const server = net.createServer();
+  const accepted = new Promise<net.Socket>((resolve) => server.once('connection', resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const { port } = server.address() as net.AddressInfo;
+  const { file, args } = curlCommand(curl, [
+    '-s',
+    '-o',
+    '/dev/null',
+    '--noproxy',
+    '*',
+    '--max-time',
+    String(Math.ceil(timeoutMs / 1000)),
+    `https://127.0.0.1:${port}/`,
+  ]);
+  const child = spawn(file, args, { stdio: 'ignore' });
+  const exited = exitOf(child, timeoutMs + 2_000).catch(() => null);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const socket = await Promise.race([
+      accepted,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('curl did not connect')), timeoutMs);
+      }),
+      exited.then(() => {
+        throw new Error('curl ended before connecting');
+      }),
+    ]);
+    const maps = await readFile(`/proc/${String(child.pid)}/maps`, 'utf8');
+    socket.destroy();
+    const objects = sharedObjectsOfMaps(maps);
+    if (objects.length === 0) throw new Error('no shared objects mapped');
+    return await Promise.all(objects.map(identityOf));
+  } finally {
+    clearTimeout(timer);
+    child.kill('SIGKILL');
+    server.close();
+    await exited;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Probing
+// ---------------------------------------------------------------------------
+
 /** The result of probing one curl. */
 export interface CurlProbeResult {
   /** The curl binary probed, resolved. */
@@ -372,6 +570,8 @@ export interface CurlProbeResult {
   /** `curl -V`, as it answered. */
   readonly version: string;
   readonly outcomes: readonly CurlProbeOutcome[];
+  /** The shared objects the probed curl had mapped (Linux), by identity. */
+  readonly libraries: readonly FileIdentity[];
   readonly problem: CurlProbeProblem | null;
   /** The refusal message, or null when curl verifies in the handshake. */
   readonly refusal: string | null;
@@ -411,34 +611,28 @@ export async function resolveCurlBinary(curl = 'curl'): Promise<string> {
   throw new Error(`${curl} was not found on the PATH`);
 }
 
-/** Probe `curl` over every protocol of {@link CURL_PROBE_PROTOCOLS}. Never cached. */
-export async function probeCurl(
-  curl = 'curl',
-  { timeoutMs = 10_000 }: { timeoutMs?: number } = {},
-): Promise<CurlProbeResult> {
-  let curlPath = curl;
-  let version = '';
-  try {
-    curlPath = await resolveCurlBinary(curl);
-    version = await runCapture(curlPath, ['-V'], timeoutMs);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    const outcomes = CURL_PROBE_PROTOCOLS.map((protocol) => ({
-      protocol,
-      handshakeSeen: false,
-      certificatePresented: false,
-      curlExit: null,
-      failure: detail,
-    }));
-    return {
-      curlPath,
-      version,
-      outcomes,
-      problem: 'probe_failed',
-      refusal: curlProbeRefusal('probe_failed', curlPath, version, detail),
-    };
+function failedProbe(curlPath: string, version: string, detail: string): CurlProbeResult {
+  const outcomes: CurlProbeOutcome[] = [];
+  for (const kind of ['verify', 'control'] as const) {
+    for (const protocol of CURL_PROBE_PROTOCOLS) {
+      outcomes.push({
+        kind,
+        protocol,
+        handshakeSeen: false,
+        certificatePresented: false,
+        curlExit: null,
+        failure: detail,
+      });
+    }
   }
-  return probeResolved(curlPath, version, timeoutMs);
+  return {
+    curlPath,
+    version,
+    outcomes,
+    libraries: [],
+    problem: 'probe_failed',
+    refusal: curlProbeRefusal('probe_failed', curlPath, version, detail),
+  };
 }
 
 async function probeResolved(
@@ -446,6 +640,16 @@ async function probeResolved(
   version: string,
   timeoutMs: number,
 ): Promise<CurlProbeResult> {
+  let libraries: FileIdentity[];
+  try {
+    libraries = await sharedObjectsOf(curlPath, timeoutMs);
+  } catch (err) {
+    return failedProbe(
+      curlPath,
+      version,
+      `reading its shared objects: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   const dir = await mkdtemp(path.join(tmpdir(), 'lamaste-curl-probe-'));
   try {
     const anchor = selfSigned('lamaste curl probe: the CA curl is given');
@@ -459,21 +663,25 @@ async function probeResolved(
     await writeFile(files.clientCert, client.certPem, { mode: 0o600, flag: 'wx' });
     await writeFile(files.clientKey, client.keyPem, { mode: 0o600, flag: 'wx' });
     const outcomes: CurlProbeOutcome[] = [];
-    for (const protocol of CURL_PROBE_PROTOCOLS) {
-      const server = selfSigned('lamaste curl probe: a server curl cannot verify');
-      outcomes.push(await probeOnce(curlPath, protocol, files, server, { timeoutMs }));
+    for (const kind of ['verify', 'control'] as const) {
+      for (const protocol of CURL_PROBE_PROTOCOLS) {
+        outcomes.push(await probeOnce(curlPath, kind, protocol, files, dir, timeoutMs));
+      }
     }
     const problem = curlProbeVerdict(outcomes);
+    const verify = outcomes.filter((o) => o.kind === 'verify');
     const detail =
       problem === 'unexpected_exit'
-        ? `exit ${outcomes.map((o) => `${o.protocol} ${String(o.curlExit)}`).join(', ')}`
+        ? `exit ${verify.map((o) => `${o.protocol} ${String(o.curlExit)}`).join(', ')}`
         : problem === 'probe_failed'
-          ? (outcomes.find((o) => o.failure !== null)?.failure ?? undefined)
+          ? (outcomes.find((o) => o.failure !== null)?.failure ??
+            'the control run (curl trusting the listener) showed no client certificate')
           : undefined;
     return {
       curlPath,
       version,
       outcomes,
+      libraries,
       problem,
       refusal: problem === null ? null : curlProbeRefusal(problem, curlPath, version, detail),
     };
@@ -482,21 +690,39 @@ async function probeResolved(
   }
 }
 
+/** Probe `curl` (a name on the PATH, or a path). Never cached. */
+export async function probeCurl(
+  curl = 'curl',
+  { timeoutMs = 10_000 }: { timeoutMs?: number } = {},
+): Promise<CurlProbeResult> {
+  let curlPath = curl;
+  let version = '';
+  try {
+    curlPath = await resolveCurlBinary(curl);
+    version = await runCapture(curlPath, ['-V'], timeoutMs);
+  } catch (err) {
+    return failedProbe(curlPath, version, err instanceof Error ? err.message : String(err));
+  }
+  return probeResolved(curlPath, version, timeoutMs);
+}
+
 // ---------------------------------------------------------------------------
-// The gate: verdicts kept per binary
+// The gate: verdicts kept per binary and its shared objects
 // ---------------------------------------------------------------------------
 
-/** How long a verdict kept on disk is trusted (a library under the binary can change). */
-export const CURL_VERDICT_TTL_MS = 24 * 60 * 60 * 1000;
+/** How long a verdict is trusted, in memory and on disk. */
+export const CURL_VERDICT_TTL_MS = 60 * 60 * 1000;
 const VERDICTS_FILE = 'curl-verdicts.json';
 const MAX_KEPT = 16;
 
 interface KeptVerdict {
   readonly refusal: string | null;
   readonly checkedAt: number;
+  readonly libraries: readonly FileIdentity[];
 }
 
-async function verdictKey(curlPath: string, version: string): Promise<string> {
+/** The binary's identity: what a verdict is keyed by. */
+async function binaryKey(curlPath: string, version: string): Promise<string> {
   const s = await stat(curlPath);
   return createHash('sha256')
     .update(
@@ -514,8 +740,42 @@ async function verdictKey(curlPath: string, version: string): Promise<string> {
     .digest('hex');
 }
 
+/** Whether a kept verdict still applies: within the TTL and its shared objects unchanged. */
+async function stillHolds(kept: KeptVerdict): Promise<boolean> {
+  const now = Date.now();
+  if (kept.checkedAt > now || now - kept.checkedAt >= CURL_VERDICT_TTL_MS) return false;
+  for (const lib of kept.libraries) {
+    try {
+      if (!sameIdentity(await identityOf(lib.path), lib)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isIdentity(v: unknown): v is FileIdentity {
+  const o = v as Record<string, unknown> | null;
+  return (
+    typeof o === 'object' &&
+    o !== null &&
+    typeof o['path'] === 'string' &&
+    typeof o['dev'] === 'number' &&
+    typeof o['ino'] === 'number' &&
+    typeof o['size'] === 'number' &&
+    typeof o['mtimeMs'] === 'number'
+  );
+}
+
+/**
+ * The verdicts kept in `file` — none unless it is a regular file owned by
+ * this user and not writable by group or others.
+ */
 async function readKept(file: string): Promise<Record<string, KeptVerdict>> {
   try {
+    const s = await lstat(file);
+    if (!s.isFile() || (s.mode & 0o022) !== 0) return {};
+    if (typeof process.getuid === 'function' && s.uid !== process.getuid()) return {};
     const parsed: unknown = JSON.parse(await readFile(file, 'utf8'));
     const entries = (parsed as { v?: unknown; entries?: unknown } | null)?.entries;
     if ((parsed as { v?: unknown }).v !== 1 || typeof entries !== 'object' || entries === null) {
@@ -523,13 +783,15 @@ async function readKept(file: string): Promise<Record<string, KeptVerdict>> {
     }
     const out: Record<string, KeptVerdict> = {};
     for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
-      const v = value as { refusal?: unknown; checkedAt?: unknown } | null;
+      const v = value as { refusal?: unknown; checkedAt?: unknown; libraries?: unknown } | null;
       if (
         v &&
         (v.refusal === null || typeof v.refusal === 'string') &&
-        typeof v.checkedAt === 'number'
+        typeof v.checkedAt === 'number' &&
+        Array.isArray(v.libraries) &&
+        v.libraries.every(isIdentity)
       ) {
-        out[key] = { refusal: v.refusal, checkedAt: v.checkedAt };
+        out[key] = { refusal: v.refusal, checkedAt: v.checkedAt, libraries: v.libraries };
       }
     }
     return out;
@@ -538,7 +800,10 @@ async function readKept(file: string): Promise<Record<string, KeptVerdict>> {
   }
 }
 
-const verdicts = new Map<string, Promise<string | null>>();
+/** This process's verdicts, by binary key. */
+const verdicts = new Map<string, KeptVerdict>();
+/** Probes in flight, by binary key, so concurrent calls share one. */
+const probing = new Map<string, Promise<KeptVerdict>>();
 
 /** Where to keep verdicts between processes. */
 export interface CurlVerdictOptions {
@@ -546,28 +811,25 @@ export interface CurlVerdictOptions {
   readonly stateDir?: string;
 }
 
-async function verdictFor(curl: string, stateDir: string | undefined): Promise<string | null> {
-  let curlPath: string;
-  let version: string;
-  try {
-    curlPath = await resolveCurlBinary(curl);
-    version = await runCapture(curlPath, ['-V'], 10_000);
-  } catch {
-    return (await probeCurl(curl)).refusal;
-  }
-  const key = await verdictKey(curlPath, version);
-  const file = stateDir ? path.join(stateDir, VERDICTS_FILE) : null;
-  if (file) {
-    const kept = (await readKept(file))[key];
-    if (kept && Date.now() - kept.checkedAt < CURL_VERDICT_TTL_MS && kept.checkedAt <= Date.now()) {
-      return kept.refusal;
-    }
-  }
+async function probeAndKeep(
+  curlPath: string,
+  version: string,
+  key: string,
+  file: string | null,
+): Promise<KeptVerdict> {
   const result = await probeResolved(curlPath, version, 10_000);
+  const verdict: KeptVerdict = {
+    refusal: result.refusal,
+    checkedAt: Date.now(),
+    libraries: result.libraries,
+  };
+  // Kept in this process for the TTL either way (a refusal stands); on
+  // disk only when definite.
+  verdicts.set(key, verdict);
   const definite = result.problem === null || result.problem === 'certificate_presented';
   if (file && definite) {
     const kept = await readKept(file);
-    kept[key] = { refusal: result.refusal, checkedAt: Date.now() };
+    kept[key] = verdict;
     const newest = Object.entries(kept)
       .sort((a, b) => b[1].checkedAt - a[1].checkedAt)
       .slice(0, MAX_KEPT);
@@ -577,30 +839,60 @@ async function verdictFor(curl: string, stateDir: string | undefined): Promise<s
       { mode: 0o600, mkdirp: true, dirMode: 0o700, refuseSymlink: true },
     ).catch(() => {});
   }
-  return result.refusal;
+  return verdict;
 }
 
 /**
- * Throw {@link CurlTlsRefusedError} unless `curl` (default: the one on the
- * PATH) was seen to verify the server inside the handshake. Probes once
- * per process and binary, and reuses a definite verdict kept in
- * `stateDir` for a day. Call it before every curl invocation that presents
- * a client certificate.
+ * Resolve `curl` (default: the one on the PATH) and return it as a
+ * {@link VerifiedCurl} — the absolute path every certificate-presenting
+ * call must execute, through {@link curlCommand} — or throw
+ * {@link CurlTlsRefusedError} unless it was seen to verify the server
+ * inside the handshake. Every call re-resolves the PATH and re-checks the
+ * binary (stat, `curl -V`) and its shared objects against the verdict, and
+ * probes again when anything changed or the verdict is older than
+ * {@link CURL_VERDICT_TTL_MS}. A definite verdict is also kept in
+ * `stateDir`.
  */
 export async function assertCurlVerifiesInHandshake(
   curl = 'curl',
   options: CurlVerdictOptions = {},
-): Promise<void> {
-  const memo = `${curl}\0${options.stateDir ?? ''}`;
-  let verdict = verdicts.get(memo);
-  if (!verdict) {
-    verdict = verdictFor(curl, options.stateDir);
-    verdicts.set(memo, verdict);
-    // A refusal that was not definite may pass on the next process; within
-    // this one it stands.
+): Promise<VerifiedCurl> {
+  let curlPath: string;
+  let version: string;
+  let key: string;
+  try {
+    curlPath = await resolveCurlBinary(curl);
+    version = await runCapture(curlPath, ['-V'], 10_000);
+    key = await binaryKey(curlPath, version);
+  } catch (err) {
+    const refusal = (await probeCurl(curl)).refusal;
+    throw new CurlTlsRefusedError(
+      refusal ?? `Could not check ${curl}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
-  const refusal = await verdict;
-  if (refusal !== null) throw new CurlTlsRefusedError(refusal);
+  const file = options.stateDir ? path.join(options.stateDir, VERDICTS_FILE) : null;
+  let verdict: KeptVerdict | undefined = verdicts.get(key);
+  if (verdict && !(await stillHolds(verdict))) {
+    verdicts.delete(key);
+    verdict = undefined;
+  }
+  if (!verdict && file) {
+    const kept = (await readKept(file))[key];
+    if (kept && (await stillHolds(kept))) {
+      verdict = kept;
+      verdicts.set(key, kept);
+    }
+  }
+  if (!verdict) {
+    let pending = probing.get(key);
+    if (!pending) {
+      pending = probeAndKeep(curlPath, version, key, file).finally(() => probing.delete(key));
+      probing.set(key, pending);
+    }
+    verdict = await pending;
+  }
+  if (verdict.refusal !== null) throw new CurlTlsRefusedError(verdict.refusal);
+  return verifiedCurl(curlPath);
 }
 
 /** Forget the verdicts kept in memory (tests). */

@@ -62,18 +62,19 @@ export function normalizePin(pin) {
  * that present the admin certificate: none for a domain (the system's CAs);
  * for an IP address — which then needs a pin — the panel's certificate whose
  * key has the pin as the only CA, written 0600 to `dir`, plus the pin.
- * Refuses a curl that would verify only after the handshake. Resolves with
- * the arguments and a cleanup that removes the CA file.
+ * Refuses a curl not seen to verify in the handshake. Resolves with the
+ * arguments, the verified curl every call must execute (`curl.command`:
+ * its absolute path, `-q` first) and a cleanup that removes the CA file.
  *
  * @param {string} panelUrl
  * @param {string | undefined} pin
  * @param {string} dir - A private directory for the CA file
  * @param {{ fetchCertificate?: typeof fetchPanelCertificate }} [deps]
- * @returns {Promise<{ args: string[], cleanup: () => Promise<void> }>}
+ * @returns {Promise<{ args: string[], curl: import('@lamalibre/lamaste').VerifiedCurl, cleanup: () => Promise<void> }>}
  */
 export async function panelTlsArgs(panelUrl, pin, dir, deps = {}) {
-  await assertCurlVerifiesInHandshake();
-  if (!panelNeedsPin(panelUrl)) return { args: [], cleanup: async () => {} };
+  const curl = await assertCurlVerifiesInHandshake();
+  if (!panelNeedsPin(panelUrl)) return { args: [], curl, cleanup: async () => {} };
   if (!pin) {
     throw new Error(
       `The panel at ${panelUrl} is reached at its IP address: its TLS key pin is required (--panel-pin)`,
@@ -88,6 +89,7 @@ export async function panelTlsArgs(panelUrl, pin, dir, deps = {}) {
   await writeFile(caPath, certificate, { flag: 'wx', mode: 0o600 });
   return {
     args: ['--cacert', caPath, '--pinnedpubkey', `sha256//${bare}`],
+    curl,
     cleanup: () => unlink(caPath).catch(() => {}),
   };
 }

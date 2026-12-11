@@ -122,13 +122,13 @@ async function runUpgradeSteps(ctx, onStep) {
     // certificate and the CA the login keychain will trust.
     await mkdir(tmpDir, { recursive: true, mode: 0o700 });
     // The panel's CA file is removed with the directory (`cleanup`).
-    const { args: tlsArgs } = await panelTlsArgs(ctx.panelUrl, ctx.panelPin, tmpDir);
+    const { args: tlsArgs, curl } = await panelTlsArgs(ctx.panelUrl, ctx.panelPin, tmpDir);
 
     // Step 1: Verify panel connectivity
     onStep('verify-panel', 'running');
     const configPath1 = await createCurlConfig(ctx.p12Path, ctx.p12Password);
     try {
-      const { stdout } = await execa('curl', [
+      const { stdout } = await execaCurl(curl, [
         '-K',
         configPath1,
         '-s',
@@ -148,7 +148,7 @@ async function runUpgradeSteps(ctx, onStep) {
     onStep('check-auth-mode', 'running');
     const configPath2 = await createCurlConfig(ctx.p12Path, ctx.p12Password);
     try {
-      const { stdout } = await execa('curl', [
+      const { stdout } = await execaCurl(curl, [
         '-K',
         configPath2,
         '-s',
@@ -189,7 +189,7 @@ async function runUpgradeSteps(ctx, onStep) {
     onStep('upgrade-cert', 'running');
     const configPath3 = await createCurlConfig(ctx.p12Path, ctx.p12Password);
     try {
-      const { stdout } = await execa('curl', [
+      const { stdout } = await execaCurl(curl, [
         '-K',
         configPath3,
         '-s',
@@ -632,4 +632,16 @@ export async function upgradeJson(options) {
     process.stdout.write(line + '\n');
     process.exit(1);
   }
+}
+
+/**
+ * Run the verified curl (core `curlCommand`: its absolute path, `-q`
+ * first, so no .curlrc applies) with `args`.
+ *
+ * @param {import('@lamalibre/lamaste').VerifiedCurl} curl
+ * @param {string[]} args
+ */
+function execaCurl(curl, args) {
+  const command = curl.command(args);
+  return execa(command.file, command.args);
 }

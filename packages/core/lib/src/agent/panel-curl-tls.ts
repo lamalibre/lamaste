@@ -27,6 +27,7 @@ import { X509Certificate, randomBytes } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { assertCurlVerifiesInHandshake } from '../curl-probe.js';
+import type { VerifiedCurl } from '../curl-probe.js';
 import { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from '../panel-tls.js';
 import type { AgentConfig } from './config.js';
 import { updateAgentConfig } from './converge.js';
@@ -99,6 +100,8 @@ export function pinnedPanelCertificate(
 /** curl's TLS arguments for one authenticated call, and the cleanup of its CA file. */
 export interface PanelCurlTls {
   readonly args: string[];
+  /** The curl seen to verify in the handshake: the call executes exactly it (`curl.command`). */
+  readonly curl: VerifiedCurl;
   /** The certificate given to curl as its only CA (an IP panel), else null. */
   readonly certificate: string | null;
   cleanup(): Promise<void>;
@@ -116,10 +119,12 @@ export async function authenticatedPanelCurlTls(
   source: PanelPinSource | null | undefined,
   dir: string,
 ): Promise<PanelCurlTls> {
-  await assertCurlVerifiesInHandshake('curl', { stateDir: dir });
+  const curl = await assertCurlVerifiesInHandshake('curl', { stateDir: dir });
   const pin = pinOf(source);
   const pinArgs = pin ? ['--pinnedpubkey', `sha256//${pin}`] : [];
-  if (!isIpPanelUrl(url)) return { args: pinArgs, certificate: null, cleanup: async () => {} };
+  if (!isIpPanelUrl(url)) {
+    return { args: pinArgs, curl, certificate: null, cleanup: async () => {} };
+  }
   const origin = new URL(url).origin;
   if (!pin) {
     throw new Error(
@@ -133,6 +138,7 @@ export async function authenticatedPanelCurlTls(
   await writeFile(caPath, certificate, { flag: 'wx', mode: 0o600 });
   return {
     args: ['--cacert', caPath, ...pinArgs],
+    curl,
     certificate,
     cleanup: () => unlink(caPath).catch(() => {}),
   };
@@ -175,13 +181,13 @@ export async function runWithPanelCurlTls<T>(
   url: string,
   source: PanelPinSource | null | undefined,
   dir: string,
-  run: (tlsArgs: string[]) => Promise<T>,
+  run: (tlsArgs: string[], curl: VerifiedCurl) => Promise<T>,
   deps: RunWithPanelCurlTlsDeps = {},
 ): Promise<T> {
   const first = await authenticatedPanelCurlTls(url, source, dir);
   let refused: unknown;
   try {
-    return await run(first.args);
+    return await run(first.args, first.curl);
   } catch (err) {
     if (exitCodeOf(err) !== CURL_PEER_FAILED_VERIFICATION || first.certificate === null) throw err;
     refused = err;
@@ -214,7 +220,7 @@ export async function runWithPanelCurlTls<T>(
   fetched.set(key, Promise.resolve(current));
   const retry = await authenticatedPanelCurlTls(url, source, dir);
   try {
-    return await run(retry.args);
+    return await run(retry.args, retry.curl);
   } catch (err) {
     if (exitCodeOf(err) === CURL_PEER_FAILED_VERIFICATION) throw unverifiable();
     throw err;

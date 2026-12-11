@@ -91,8 +91,8 @@ jobs:
       - name: Build the core library and the SDKs
         run: npm run build -w packages/core/lib -w packages/sdks/tickets -w packages/sdks/identity
 
-      - name: Core (the curl probe, fetching a panel certificate through its pin, the Node canary)
-        run: node --test test/curl-probe.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js
+      - name: Core (the curl probe, the certificate-presenting calls, fetching a panel certificate through its pin, the Node canary)
+        run: node --test test/curl-probe.test.js test/curl-invocations.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js
         working-directory: packages/core/lib
 
       - name: lamaste-server (curl with the admin certificate)

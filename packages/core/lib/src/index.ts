@@ -1246,6 +1246,7 @@ export {
   CURL_VERDICT_TTL_MS,
   CurlTlsRefusedError,
   assertCurlVerifiesInHandshake,
+  curlCommand,
   curlProbeRefusal,
   curlProbeVerdict,
   parseCurlVersion,
@@ -1253,9 +1254,14 @@ export {
   readProbeTrace,
   resetCurlTlsVerdicts,
   resolveCurlBinary,
+  sharedObjectsOfMaps,
 } from './curl-probe.js';
 export type {
+  CurlCommand,
   CurlProbeOutcome,
+  CurlProbeRunKind,
+  FileIdentity,
+  VerifiedCurl,
   CurlProbeProblem,
   CurlProbeProtocol,
   CurlProbeResult,
