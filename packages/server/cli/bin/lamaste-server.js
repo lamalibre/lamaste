@@ -25,6 +25,7 @@
  *   certs         Certificate status and renewal
  *   reset-admin   Emergency admin authentication reset
  *   panel-pin     The public-key pin of the panel's IP listener
+ *   curl-check    Whether curl verifies the panel before presenting a client certificate
  *   uninstall     Full server teardown
  */
 
@@ -79,6 +80,7 @@ ${b('COMMANDS')}
   ${c('certs')}           Certificate status, renewal, and agent cert listing
   ${c('reset-admin')}     Emergency admin reset (reverts to P12, clears 2FA)
   ${c('panel-pin')}       The panel's TLS key pin, to compare with what agents and the desktop pinned
+  ${c('curl-check')}      Whether curl verifies the panel in the TLS handshake ([--curl <path>])
   ${c('chisel')}          Manage chisel tunnel-server credentials (rotate-credential)
   ${c('registry-credential')} Registry (Feria) service credential used to broker agent install tokens
   ${c('trusted-scopes')}      npm scopes whose plugins this relay trusts: list | add <scope> | remove <scope>
@@ -247,6 +249,11 @@ async function main() {
         }
       }
       await runResetAdmin({ json, passwordFile });
+      break;
+    }
+    case 'curl-check': {
+      const { runCurlCheck } = await import('../src/commands/curl-check.js');
+      await runCurlCheck(args.slice(1), { json });
       break;
     }
     case 'panel-pin': {

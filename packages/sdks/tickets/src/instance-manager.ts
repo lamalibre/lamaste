@@ -15,6 +15,7 @@
 
 import type { Agent as UndiciAgent } from 'undici';
 import { TicketClient, createTicketDispatcher } from './client.js';
+import type { CreateTicketDispatcherOptions } from './client.js';
 import { TicketHttpError } from './types.js';
 import type { TicketLogger, TicketCertConfig, TransportConfig } from './types.js';
 
@@ -33,10 +34,10 @@ export interface TicketInstanceManagerOptions {
   readonly transport: TransportConfig;
   readonly logger: TicketLogger;
   /**
-   * Verify the panel's TLS server certificate.
-   * Default: false (panel uses a self-signed server cert).
+   * What verifies the panel's TLS server certificate (required): see
+   * `CreateTicketDispatcherOptions.ca`.
    */
-  readonly rejectUnauthorized?: boolean;
+  readonly ca: CreateTicketDispatcherOptions['ca'];
 
   // Timing overrides (all in ms)
   /** Instance heartbeat interval. Default: 60000. */
@@ -62,7 +63,7 @@ export class TicketInstanceManager {
   private readonly scope: string;
   private readonly transport: TransportConfig;
   private readonly logger: TicketLogger;
-  private readonly rejectUnauthorized: boolean;
+  private readonly ca: CreateTicketDispatcherOptions['ca'];
   private readonly instanceHeartbeatIntervalMs: number;
   private readonly ticketCooldownMs: number;
 
@@ -88,7 +89,7 @@ export class TicketInstanceManager {
     this.scope = options.scope;
     this.transport = options.transport;
     this.logger = options.logger.child({ component: 'ticket-instance-manager' });
-    this.rejectUnauthorized = options.rejectUnauthorized ?? false;
+    this.ca = options.ca;
     this.instanceHeartbeatIntervalMs =
       options.instanceHeartbeatIntervalMs ?? DEFAULT_INSTANCE_HEARTBEAT_INTERVAL_MS;
     this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS;
@@ -111,7 +112,7 @@ export class TicketInstanceManager {
     // Read certificates and create mTLS dispatcher
     this.dispatcher = (await createTicketDispatcher({
       certs: this.certs,
-      rejectUnauthorized: this.rejectUnauthorized,
+      ca: this.ca,
     })) as UndiciAgent;
 
     this.client = new TicketClient({

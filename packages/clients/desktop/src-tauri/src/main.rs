@@ -29,6 +29,7 @@ mod cli_path;
 mod cloud;
 mod config;
 mod credentials;
+mod curl_tls;
 mod daemon_lifecycle;
 mod feria;
 mod local_install;

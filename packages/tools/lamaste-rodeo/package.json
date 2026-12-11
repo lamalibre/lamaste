@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/lamaste-rodeo",
-  "version": "4.17.0",
+  "version": "5.0.0",
   "type": "module",
   "private": false,
   "publishConfig": {

@@ -534,7 +534,7 @@ export function startPeerServices(logger) {
   channelServer = createPeerChannelServer({ handle: gateway, logger });
   manager = createPeerChannelManager({ resolve: channelTarget, server: channelServer, logger });
   unsubscribe = onPeersChanged(() => void syncPeerChannels(logger));
-  // A provider installed before 4.17 whose scopes share an endpoint: named
+  // A provider installed before 5.0 whose scopes share an endpoint: named
   // now; its scopes are withheld (lib/peers.js, `provider_ambiguous`).
   void reportAmbiguousPeerProviders(logger);
   const run = () =>

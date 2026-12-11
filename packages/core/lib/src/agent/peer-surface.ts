@@ -82,7 +82,7 @@ export interface PeerRouteSettings {
   /**
    * The scope (or scopes) this route's endpoint belongs to: a call made
    * under another scope is refused (403) before the body is read — so a
-   * handler serves only the scope it was written for. (Since 4.17 the
+   * handler serves only the scope it was written for. (Since 5.0 the
    * relay refuses a manifest that declares one endpoint under two scopes,
    * so one scope is enough; a list stays accepted.)
    */

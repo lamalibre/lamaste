@@ -532,3 +532,19 @@ export {
   lamalibreRegistryNpmArg,
 } from '../npm-registry-config.js';
 export type { LamalibreRegistryOptions } from '../npm-registry-config.js';
+
+// Panel TLS: verify the panel inside the handshake before the client certificate goes out
+export {
+  authenticatedPanelCurlTls,
+  CURL_PEER_FAILED_VERIFICATION,
+  ensurePanelCertificate,
+  PanelCertificateError,
+  pinnedPanelCertificate,
+  runWithPanelCurlTls,
+} from './panel-curl-tls.js';
+export type {
+  EnsurePanelCertificateDeps,
+  PanelCurlTls,
+  PanelPinSource,
+  RunWithPanelCurlTlsDeps,
+} from './panel-curl-tls.js';

@@ -1245,3 +1245,35 @@ export type {
   InvitationRevokeReason,
   InvitationStatus,
 } from './invitations.js';
+
+// Panel TLS: verify the panel in the handshake, before a client certificate goes out
+export { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from './panel-tls.js';
+export {
+  CURL_PROBE_PROTOCOLS,
+  CURL_PROBE_VERSION,
+  CURL_UPSTREAM_FIX,
+  CURL_VERDICT_TTL_MS,
+  CurlTlsRefusedError,
+  assertCurlVerifiesInHandshake,
+  curlCommand,
+  curlProbeRefusal,
+  curlProbeVerdict,
+  parseCurlVersion,
+  probeCurl,
+  readProbeTrace,
+  resetCurlTlsVerdicts,
+  resolveCurlBinary,
+  sharedObjectsOfMaps,
+} from './curl-probe.js';
+export type {
+  CurlCommand,
+  CurlProbeOutcome,
+  CurlProbeRunKind,
+  FileIdentity,
+  VerifiedCurl,
+  CurlProbeProblem,
+  CurlProbeProtocol,
+  CurlProbeResult,
+  CurlVerdictOptions,
+  CurlVersionInfo,
+} from './curl-probe.js';

@@ -1,5 +1,5 @@
 /**
- * Peer request paths and peer scopes, hardened (4.17):
+ * Peer request paths and peer scopes, hardened (5.0):
  *
  * - a peer call's request target is refused `400 bad_path` before any scope
  *   or endpoint is matched when the provider's router could read it

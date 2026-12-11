@@ -137,6 +137,7 @@ function setupAuthConfig(ctx) {
     p12Path: ctx.p12Path,
     p12Password: ctx.p12Password,
     panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+    panelServerCertificate: ctx.panelServerCertificate,
   };
 }
 
@@ -194,6 +195,7 @@ function serviceSetupSteps(ctx) {
           chiselVersion: ctx.chiselVersion,
           setupAt,
           panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+          panelServerCertificate: ctx.panelServerCertificate,
           panelServerCertSha256Hex: ctx.panelServerCertSha256Hex,
           panelServerCertPinnedAt: ctx.panelServerCertPinnedAt,
           chiselCredentialSealedAt: setupAt,
@@ -337,6 +339,7 @@ async function runTokenSetup(flags) {
     domain: null,
     tunnels: [],
     panelServerPubkeySha256: null,
+    panelServerCertificate: null,
     panelServerCertSha256Hex: null,
     panelServerCertPinnedAt: null,
     program,
@@ -365,6 +368,7 @@ async function runTokenSetup(flags) {
           ctx.panelServerPubkeySha256 = digests.pubkeySha256Base64;
           ctx.panelServerCertSha256Hex = digests.certSha256Hex;
           ctx.panelServerCertPinnedAt = new Date().toISOString();
+          ctx.panelServerCertificate = digests.certificatePem;
           task.output =
             `Pinned sha256//${digests.pubkeySha256Base64}\n` +
             `Cert SHA-256: ${digests.certSha256Hex}\n` +
@@ -384,7 +388,11 @@ async function runTokenSetup(flags) {
           const result = await curlPostUnauthenticated(
             lookupUrl,
             { token: ctx.token },
-            { panelServerPubkeySha256: ctx.panelServerPubkeySha256, panelUrl: ctx.panelUrl },
+            {
+              panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+              panelServerCertificate: ctx.panelServerCertificate,
+              panelUrl: ctx.panelUrl,
+            },
           );
           if (!result.ok) {
             throw new Error(result.error || 'Token lookup failed');
@@ -411,7 +419,11 @@ async function runTokenSetup(flags) {
           const result = await curlPostUnauthenticated(
             enrollUrl,
             { token: ctx.token, csr: ctx._keyData.csrPem },
-            { panelServerPubkeySha256: ctx.panelServerPubkeySha256, panelUrl: ctx.panelUrl },
+            {
+              panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+              panelServerCertificate: ctx.panelServerCertificate,
+              panelUrl: ctx.panelUrl,
+            },
           );
 
           if (!result.ok) {
@@ -471,6 +483,7 @@ async function runTokenSetup(flags) {
             p12Path: ctx.p12Path,
             p12Password: ctx.p12Password,
             panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+            panelServerCertificate: ctx.panelServerCertificate,
           };
           const health = await fetchHealth(authConfig);
           task.output = `Panel is reachable (status: ${health.status || 'ok'})`;
@@ -542,6 +555,7 @@ async function runTokenSetupJson(flags) {
     domain: null,
     tunnels: [],
     panelServerPubkeySha256: null,
+    panelServerCertificate: null,
     panelServerCertSha256Hex: null,
     panelServerCertPinnedAt: null,
     program,
@@ -565,6 +579,7 @@ async function runTokenSetupJson(flags) {
         ctx.panelServerPubkeySha256 = digests.pubkeySha256Base64;
         ctx.panelServerCertSha256Hex = digests.certSha256Hex;
         ctx.panelServerCertPinnedAt = new Date().toISOString();
+        ctx.panelServerCertificate = digests.certificatePem;
       },
     },
     {
@@ -578,7 +593,11 @@ async function runTokenSetupJson(flags) {
         const result = await curlPostUnauthenticated(
           lookupUrl,
           { token: ctx.token },
-          { panelServerPubkeySha256: ctx.panelServerPubkeySha256, panelUrl: ctx.panelUrl },
+          {
+            panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+            panelServerCertificate: ctx.panelServerCertificate,
+            panelUrl: ctx.panelUrl,
+          },
         );
         if (!result.ok) {
           throw new Error(result.error || 'Token lookup failed');
@@ -601,7 +620,11 @@ async function runTokenSetupJson(flags) {
         const result = await curlPostUnauthenticated(
           enrollUrl,
           { token: ctx.token, csr: ctx._keyData.csrPem },
-          { panelServerPubkeySha256: ctx.panelServerPubkeySha256, panelUrl: ctx.panelUrl },
+          {
+            panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+            panelServerCertificate: ctx.panelServerCertificate,
+            panelUrl: ctx.panelUrl,
+          },
         );
 
         if (!result.ok) {
@@ -659,6 +682,7 @@ async function runTokenSetupJson(flags) {
           p12Path: ctx.p12Path,
           p12Password: ctx.p12Password,
           panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+          panelServerCertificate: ctx.panelServerCertificate,
         };
         await fetchHealth(authConfig);
       },
@@ -692,6 +716,7 @@ async function runTokenSetupJson(flags) {
       domain: ctx.domain,
       chiselVersion: ctx.chiselVersion,
       panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+      panelServerCertificate: ctx.panelServerCertificate,
       panelServerCertSha256Hex: ctx.panelServerCertSha256Hex,
       // 'disabled' on Linux means the tunnel stops at logout and does not
       // return after reboot until `enableLingerCommand` is run.
@@ -756,6 +781,7 @@ async function runP12Setup(options = {}) {
     domain: null,
     tunnels: [],
     panelServerPubkeySha256: null,
+    panelServerCertificate: null,
     panelServerCertSha256Hex: null,
     panelServerCertPinnedAt: null,
     program,
@@ -782,6 +808,7 @@ async function runP12Setup(options = {}) {
           ctx.panelServerPubkeySha256 = digests.pubkeySha256Base64;
           ctx.panelServerCertSha256Hex = digests.certSha256Hex;
           ctx.panelServerCertPinnedAt = new Date().toISOString();
+          ctx.panelServerCertificate = digests.certificatePem;
           task.output =
             `Pinned sha256//${digests.pubkeySha256Base64}\n` +
             `Cert SHA-256: ${digests.certSha256Hex}\n` +
@@ -812,6 +839,7 @@ async function runP12Setup(options = {}) {
             p12Path: ctx.p12Path,
             p12Password: ctx.p12Password,
             panelServerPubkeySha256: ctx.panelServerPubkeySha256,
+            panelServerCertificate: ctx.panelServerCertificate,
           };
           const health = await fetchHealth(authConfig);
           task.output = `Panel is reachable (status: ${health.status || 'ok'})`;

@@ -53,11 +53,13 @@ export class IdentityHttpError extends Error {
 // Certificates
 // ---------------------------------------------------------------------------
 
-/** PEM certificate configuration (cert + key + CA files). */
+/**
+ * PEM client certificate configuration (cert + key files). What verifies
+ * the panel is the dispatcher's `ca` option.
+ */
 export interface PemCertConfig {
   readonly certPath: string;
   readonly keyPath: string;
-  readonly caPath: string;
 }
 
 /** P12/PFX certificate configuration. */
@@ -69,7 +71,7 @@ export interface P12CertConfig {
 /**
  * Certificate configuration for mTLS — PEM or P12.
  *
- * PEM: used by plugins that receive extracted cert/key/ca files.
+ * PEM: used by plugins that receive extracted cert/key files.
  * P12: used by agents and servers that have the original .p12 bundle.
  */
 export type IdentityCertConfig = PemCertConfig | P12CertConfig;

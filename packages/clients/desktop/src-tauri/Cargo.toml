@@ -1,6 +1,6 @@
 [package]
 name = "lamaste-desktop"
-version = "4.17.0"
+version = "5.0.0"
 edition = "2021"
 
 [dependencies]
@@ -13,6 +13,9 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["rustls-tls", "json", "blocking"], default-features = false }
 rustls = "0.23"
 rustls-pemfile = "2"
+# Throwaway certificates for the curl probe (curl_tls.rs), signed with aws-lc-rs
+# like rustls here.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 dirs = "5"
 notify-rust = "4"
 chrono = { version = "0.4", features = ["serde"] }
