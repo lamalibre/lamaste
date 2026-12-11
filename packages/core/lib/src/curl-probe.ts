@@ -249,6 +249,59 @@ export function curlCommand(curl: string, args: readonly string[]): CurlCommand 
   return { file: curl, args: ['-q', ...args] };
 }
 
+/** Long options that give curl a client identity, or a config that could. */
+const CERTIFICATE_LONG_OPTIONS = ['cert', 'key', 'config', 'proxy-cert', 'proxy-key'] as const;
+/** Short options that do: `-E` (`--cert`) and `-K` (`--config`). */
+const CERTIFICATE_SHORT_OPTIONS = new Set(['E', 'K']);
+/** Short options that take a value: the rest of a cluster after one is that value. */
+const SHORT_OPTIONS_WITH_VALUE = new Set('AbcCdDeEFHKmoPQrtTuUwxXyYz');
+
+/**
+ * The option in `args` that would make curl present a client certificate,
+ * or read a config that could name one — `--cert`, `--key`, `--config`,
+ * `--proxy-cert`, `--proxy-key` (also as `--name=value`, and any shortening
+ * of the name, as curl has accepted an unambiguous abbreviation), `-E`,
+ * `-K` (also in a cluster of short options before any that takes a value,
+ * `-sE`, `-sKfile`) — or null. It names the option only, never its value
+ * (`--cert=<file>:<password>`).
+ *
+ * For calls that run curl by name, from the PATH: such a call presents no
+ * certificate (`curlCommand` builds those that do), so its arguments are
+ * refused when they would. Each argument is read alone, so an option's
+ * value that looks like one of these is refused too: a refusal errs on the
+ * safe side. A URL (`http://`, `https://`) is never an option. The
+ * desktop's `api::certificate_option` reads the same cases
+ * (`test/fixtures/curl-certificate-args-cases.json`).
+ */
+export function curlCertificateOption(args: readonly string[]): string | null {
+  for (const arg of args) {
+    if (arg.startsWith('http://') || arg.startsWith('https://')) continue;
+    if (arg.startsWith('--')) {
+      const name = arg.slice(2).split('=', 1)[0] ?? '';
+      if (name === '') continue;
+      const option = CERTIFICATE_LONG_OPTIONS.find((full) => full.startsWith(name));
+      if (option !== undefined) return `--${option}`;
+      continue;
+    }
+    if (!arg.startsWith('-')) continue;
+    for (const letter of arg.slice(1)) {
+      if (CERTIFICATE_SHORT_OPTIONS.has(letter)) return `-${letter}`;
+      if (SHORT_OPTIONS_WITH_VALUE.has(letter)) break;
+    }
+  }
+  return null;
+}
+
+/** Throw when {@link curlCertificateOption} finds an option in `args`. */
+export function assertNoCurlCertificateOption(args: readonly string[]): void {
+  const option = curlCertificateOption(args);
+  if (option !== null) {
+    throw new Error(
+      `curl is run here without a verified binary, so it must present no client certificate: ${option} refused`,
+    );
+  }
+}
+
 /** A curl seen to verify the server inside the handshake. */
 export interface VerifiedCurl {
   /** The binary probed, resolved: the call must execute exactly this file. */

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { execa } from 'execa';
-import { isNpmScope } from '@lamalibre/lamaste';
+import { assertNoCurlCertificateOption, isNpmScope } from '@lamalibre/lamaste';
 import {
   LAMASTE_DIR,
   authenticatedPanelCurlTls,
@@ -955,8 +955,11 @@ export function unauthenticatedPostArgs(url, pinSource) {
  * @returns {Promise<object>}
  */
 export async function curlPostUnauthenticated(url, body, pinSource) {
+  const args = unauthenticatedPostArgs(url, pinSource);
+  // The curl on the PATH, not the verified one: it presents no certificate.
+  assertNoCurlCertificateOption(args);
   try {
-    const { stdout } = await execa('curl', unauthenticatedPostArgs(url, pinSource), {
+    const { stdout } = await execa('curl', args, {
       input: JSON.stringify(body),
     });
     // stdout ends with \n<status_code>
