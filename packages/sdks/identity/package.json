@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/lamaste-identity",
-  "version": "4.16.0",
+  "version": "5.0.0",
   "description": "SDK for Lamaste identity system — Authelia identity header parsing and user metadata queries",
   "type": "module",
   "exports": {
@@ -17,7 +17,8 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": ">=20.0.0"

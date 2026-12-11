@@ -161,7 +161,9 @@ fn curl_argv(args: &[String], stdin: &CurlStdin) -> Result<Vec<String>, String> 
             "curl arguments must not read stdin: it carries the request body or config".to_string(),
         );
     }
-    let mut argv: Vec<String> = match stdin {
+    // `-q` first: no .curlrc applies.
+    let mut argv: Vec<String> = vec!["-q".to_string()];
+    argv.extend(match stdin {
         CurlStdin::Nothing => Vec::new(),
         CurlStdin::JsonBody(_) => vec![
             "-H".to_string(),
@@ -170,7 +172,7 @@ fn curl_argv(args: &[String], stdin: &CurlStdin) -> Result<Vec<String>, String> 
             "@-".to_string(),
         ],
         CurlStdin::Config(_) => vec!["-K".to_string(), "-".to_string()],
-    };
+    });
     argv.extend(args.iter().cloned());
     Ok(argv)
 }
@@ -178,7 +180,19 @@ fn curl_argv(args: &[String], stdin: &CurlStdin) -> Result<Vec<String>, String> 
 /// Run curl with `args` and `stdin`, and return its output whatever its exit
 /// status. curl reads a `@-` body or a `-K -` config in full before it
 /// connects, so stdin is written and closed before the output is collected.
+///
+/// For calls that present no client certificate (the local agentd and
+/// plugin host): the curl on the PATH. A call presenting one goes through
+/// `CurlAuth::run`, which runs the verified curl.
 pub(crate) fn run_curl(args: &[String], stdin: CurlStdin) -> Result<std::process::Output, String> {
+    run_curl_program(std::path::Path::new("curl"), args, stdin)
+}
+
+fn run_curl_program(
+    program: &std::path::Path,
+    args: &[String],
+    stdin: CurlStdin,
+) -> Result<std::process::Output, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -188,7 +202,7 @@ pub(crate) fn run_curl(args: &[String], stdin: CurlStdin) -> Result<std::process
         CurlStdin::JsonBody(body) => Some(body.as_bytes()),
         CurlStdin::Config(config) => Some(config.as_bytes()),
     };
-    let mut child = Command::new("curl")
+    let mut child = Command::new(program)
         .args(&argv)
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -318,12 +332,19 @@ fn curl_auth_config(cert: &ClientCert, session_cookie: Option<&str>) -> Result<S
 /// dropping it deletes the file.
 pub(crate) struct CurlAuth {
     file: CurlConfigFile,
+    /// The curl seen to verify in the handshake: the only one given the file.
+    curl: crate::curl_tls::VerifiedCurl,
 }
 
 impl CurlAuth {
+    /// The only way a client certificate reaches curl: refused when the curl
+    /// on this machine would present it before verifying the panel
+    /// (`curl_tls`).
     fn create(cert: &ClientCert, session_cookie: Option<&str>) -> Result<Self, String> {
+        let curl = crate::curl_tls::assert_curl_verifies_in_handshake()?;
         Ok(Self {
             file: CurlConfigFile::create(&curl_auth_config(cert, session_cookie)?)?,
+            curl,
         })
     }
 
@@ -347,11 +368,26 @@ impl CurlAuth {
         Self::create(&cert, None)
     }
 
-    pub(crate) fn auth_args(&self) -> Vec<String> {
+    fn auth_args(&self) -> Vec<String> {
         vec![
             "-K".to_string(),
             self.file.path.to_string_lossy().to_string(),
         ]
+    }
+
+    /// The verified curl (`-q` first) with this authentication: for a call
+    /// that collects its own output. Keep `self` alive until curl exits.
+    pub(crate) fn command(&self) -> std::process::Command {
+        let mut command = self.curl.command();
+        command.args(self.auth_args());
+        command
+    }
+
+    /// `run_curl` with the verified curl and this authentication before `args`.
+    pub(crate) fn run(&self, args: &[String], stdin: CurlStdin) -> Result<std::process::Output, String> {
+        let mut argv = self.auth_args();
+        argv.extend(args.iter().cloned());
+        run_curl_program(self.curl.path(), &argv, stdin)
     }
 }
 
@@ -363,9 +399,11 @@ pub(crate) fn build_curl_auth_for_server(cfg: &config::AdminApiConfig) -> Result
 }
 
 /// curl's TLS arguments for a call to the panel of an admin config: none
-/// for a domain (its CA verifies it), the pinned key for an IP panel — read
-/// from the panel and stored with the server on first use when the server
-/// has none yet (see `panel_tls`).
+/// for a domain (its CA verifies it); for an IP panel its own certificate as
+/// the CA, read through the pinned key — the pin itself read from the panel
+/// and stored with the server on first use when the server has none yet
+/// (see `panel_tls`). Blocking: may connect to the panel (no client
+/// certificate, no request).
 pub(crate) fn admin_tls_args(cfg: &config::AdminApiConfig) -> Result<Vec<String>, String> {
     if !panel_tls::needs_pin(&cfg.panel_url)? {
         return Ok(Vec::new());
@@ -378,9 +416,10 @@ pub(crate) fn admin_tls_args(cfg: &config::AdminApiConfig) -> Result<Vec<String>
     panel_tls::tls_args(&cfg.panel_url, Some(&pin))
 }
 
-/// curl's TLS arguments for an agent's call to its panel: the key the agent
-/// pinned when it enrolled (`lamaste-agent setup`, `panel reset-pin`). The
-/// app never pins for an agent; it uses the agent's own pin.
+/// curl's TLS arguments for an agent's call to its panel: the panel's
+/// certificate as the CA, read through the key the agent pinned when it
+/// enrolled (`lamaste-agent setup`, `panel reset-pin`). The app never pins
+/// for an agent; it uses the agent's own pin.
 fn agent_tls_args(cfg: &config::AgentConfig) -> Result<Vec<String>, String> {
     panel_tls::tls_args(&cfg.panel_url, cfg.panel_server_pubkey_sha256.as_deref()).map_err(|e| {
         if cfg.panel_server_pubkey_sha256.is_none() {
@@ -405,11 +444,10 @@ pub(crate) fn curl_panel(
     let auth = CurlAuth::new(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend(["-X".to_string(), method.to_string(), url]);
 
-    let output = run_curl(&args, CurlStdin::json(body))?;
+    let output = auth.run(&args, CurlStdin::json(body))?;
 
     // auth is dropped here (or on early return), deleting its config file
 
@@ -661,13 +699,12 @@ fn run_admin_curl(
     let auth = admin_curl_auth(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend(["-X".to_string(), method.to_string()]);
     args.extend(extra.iter().map(|a| a.to_string()));
     args.push(url);
 
-    let output = run_curl(&args, CurlStdin::json(body))?;
+    let output = auth.run(&args, CurlStdin::json(body))?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Request failed", &cfg.panel_url, &output));
@@ -693,11 +730,10 @@ pub(crate) fn curl_panel_admin_with_headers(
     // `-i` puts the response headers before the body on stdout (`-D -`
     // would too, but a `-` argument is refused: stdin carries the body).
     let mut args = vec!["-s".to_string(), "-i".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend(["-X".to_string(), method.to_string(), url]);
 
-    let output = run_curl(&args, CurlStdin::json(body))?;
+    let output = auth.run(&args, CurlStdin::json(body))?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Request failed", &cfg.panel_url, &output));
@@ -733,7 +769,6 @@ pub(crate) fn curl_panel_admin_binary(
     let auth = admin_curl_auth(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
     args.extend([
         "-o".to_string(),
@@ -741,7 +776,7 @@ pub(crate) fn curl_panel_admin_binary(
         url,
     ]);
 
-    let output = run_curl(&args, CurlStdin::Nothing)?;
+    let output = auth.run(&args, CurlStdin::Nothing)?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Download failed", &cfg.panel_url, &output));
@@ -768,7 +803,6 @@ pub(crate) fn curl_panel_admin_multipart(
     let auth = admin_curl_auth(cfg)?;
 
     let mut args = vec!["-s".to_string()];
-    args.extend(auth.auth_args());
     args.extend(tls);
 
     for file_path in file_paths {
@@ -786,7 +820,7 @@ pub(crate) fn curl_panel_admin_multipart(
 
     args.push(url);
 
-    let output = run_curl(&args, CurlStdin::Nothing)?;
+    let output = auth.run(&args, CurlStdin::Nothing)?;
 
     if !output.status.success() {
         return Err(panel_tls::curl_error("Upload failed", &cfg.panel_url, &output));
@@ -847,6 +881,7 @@ mod tests {
         assert_eq!(
             argv,
             strings(&[
+                "-q",
                 "-H",
                 "Content-Type: application/json",
                 "--data-binary",
@@ -868,9 +903,12 @@ mod tests {
         let argv = curl_argv(&args, &CurlStdin::Config(config)).unwrap();
         assert_eq!(
             argv,
-            strings(&["-K", "-", "-s", "http://127.0.0.1:9393/api/status"])
+            strings(&["-q", "-K", "-", "-s", "http://127.0.0.1:9393/api/status"])
         );
-        assert_eq!(curl_argv(&args, &CurlStdin::Nothing).unwrap(), args);
+        assert_eq!(
+            curl_argv(&args, &CurlStdin::Nothing).unwrap(),
+            strings(&["-q", "-s", "http://127.0.0.1:9393/api/status"])
+        );
         assert!(matches!(CurlStdin::json(None), CurlStdin::Nothing));
         assert!(matches!(
             CurlStdin::json(Some("{}")),
@@ -915,11 +953,6 @@ mod tests {
 
     #[test]
     fn an_agent_call_uses_the_agents_pin_and_never_goes_unverified() {
-        let pin = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        assert_eq!(
-            agent_tls_args(&agent_config("https://203.0.113.42:9292", Some(pin))).unwrap(),
-            strings(&["-k", "--pinnedpubkey", &format!("sha256//{}", pin)])
-        );
         assert!(agent_tls_args(&agent_config("https://panel.example.com", None))
             .unwrap()
             .is_empty());
@@ -929,8 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn an_admin_call_uses_the_servers_pin() {
-        let pin = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    fn an_admin_call_without_a_pin_is_refused() {
         let cfg = |url: &str, pin: Option<&str>| config::AdminApiConfig {
             panel_url: url.to_string(),
             auth_method: "p12".to_string(),
@@ -940,10 +972,6 @@ mod tests {
             server_id: None,
             panel_pin: pin.map(String::from),
         };
-        assert_eq!(
-            admin_tls_args(&cfg("https://203.0.113.42:9292", Some(pin))).unwrap(),
-            strings(&["-k", "--pinnedpubkey", &format!("sha256//{}", pin)])
-        );
         assert!(admin_tls_args(&cfg("https://panel.example.com", None)).unwrap().is_empty());
         // Without a pin and without a server to store one with: refused.
         assert!(admin_tls_args(&cfg("https://203.0.113.42:9292", None)).is_err());
@@ -1168,16 +1196,31 @@ mod tests {
 
     #[test]
     fn an_admin_request_answers_the_status_with_the_refusal_and_sends_the_body_on_stdin() {
-        use crate::panel_tls::tests::{openssl_pin, self_signed, temp_dir, tls_one_request_server};
+        use crate::panel_tls::tests::{
+            openssl_pin, self_signed, temp_dir, tls_one_request_server, use_certificate_dir,
+        };
         let dir = temp_dir();
         let (cert, key) = self_signed(&dir, "panel");
+        // The panel's certificate, already kept for its pin (as after its
+        // first use): curl takes it as the CA.
+        use_certificate_dir(&dir.join("panel-certificates"));
+        let der = rustls_pemfile::certs(&mut &std::fs::read(&cert).unwrap()[..])
+            .next()
+            .unwrap()
+            .unwrap();
+        crate::panel_tls::store_certificate(
+            &crate::panel_tls::certificate_dir(),
+            &openssl_pin(&cert),
+            der.as_ref(),
+        )
+        .unwrap();
         let (base, server) = tls_one_request_server(
             &cert,
             &key,
             "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: 49\r\nConnection: close\r\n\r\n{\"error\":\"Invalid settings\",\"errors\":{\"a\":\"Bad\"}}",
         );
         // The admin's P12 (3DES/SHA-1, which every curl build reads), and
-        // the panel verified by its pinned key.
+        // the panel verified by its own certificate, kept for its pin.
         let (client_cert, client_key) = self_signed(&dir, "client");
         let p12 = dir.join("client.p12");
         let made = std::process::Command::new("openssl")

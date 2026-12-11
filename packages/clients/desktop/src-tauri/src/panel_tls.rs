@@ -2,27 +2,45 @@
 //!
 //! A panel is reached at a host name — its domain, `https://panel.<domain>`,
 //! with a publicly trusted (Let's Encrypt) certificate, which curl verifies
-//! the normal way — or at its IP address, `https://<ip>:9292`: nginx's IP
-//! vhost, whose certificate create-lamaste made self-signed for the server.
-//! No CA vouches for that one, so the app pins its public key: the base64
-//! SHA-256 of its SubjectPublicKeyInfo, curl's `--pinnedpubkey sha256//…`
-//! form, the same pin agents keep (`panelServerPubkeySha256`). It comes from
-//! the server itself where the app set the server up (cloud provisioning
-//! reads the certificate over the SSH session it installs with; a local
-//! install gets it from the installer), and otherwise from the first
-//! connection (trust on first use, `fetch_pin`). It is stored with the
+//! against the system's CAs — or at its IP address, `https://<ip>:9292`:
+//! nginx's IP vhost, whose certificate create-lamaste made self-signed for
+//! the server (SAN `IP:<ip>`). No CA vouches for that one, so the app pins
+//! its public key: the base64 SHA-256 of its SubjectPublicKeyInfo, curl's
+//! `sha256//…` form, the same pin agents keep (`panelServerPubkeySha256`).
+//! It comes from the server itself where the app set the server up (cloud
+//! provisioning reads the certificate over the SSH session it installs
+//! with; a local install gets it from the installer), and otherwise from the
+//! first connection (trust on first use, `fetch_pin`). It is stored with the
 //! server, shown on its card, and only an explicit re-pin replaces it.
 //!
-//! curl is given the pin and `-k`: curl cannot chain-verify a self-signed
-//! certificate, so `-k` waives the CA and host-name checks, which have
-//! nothing to check here — the pin is still enforced, and a server with
-//! another key fails before curl sends a byte of the request (no body, no
-//! 2FA cookie). Nothing falls back to `-k` without a pin: an IP panel
-//! without one is refused (`tls_args`), except for the reachability probe of
-//! a panel not registered yet, which sends nothing (`probe_args`).
+//! A request that presents a client certificate must verify the panel
+//! *inside* the TLS handshake: the client certificate (its name, serial and
+//! validity) goes out during the handshake, so a client that checks the
+//! server afterwards has already shown it to whatever answered. With `-k`
+//! curl checks nothing in the handshake, and it checks `--pinnedpubkey` only
+//! after it, on every version, so neither may stand alone. curl is instead given the panel's
+//! own certificate as its CA (`--cacert`): curl then refuses any other
+//! server in the handshake, and the certificate's `IP:<ip>` name passes
+//! curl's name check. That certificate is read through the pin
+//! (`certificate_file_in`): a handshake that presents no client certificate
+//! and sends no request (rustls, which checks the server's handshake
+//! signature, so the server proved it holds the key), accepted only when its
+//! key has the pin, and kept as a PEM file named after the pin under
+//! `~/.lamalibre/lamaste/panel-certificates/` (0700, files 0600, written
+//! atomically). A server pinned before the certificate was kept gets it on
+//! its next use, before anything is presented; a re-pin names another file.
+//! `--pinnedpubkey` is passed as well. Whether the curl in use verifies a CA
+//! in the handshake at all is `curl_tls`'s check, made before any client
+//! certificate is handed to curl.
+//!
+//! Nothing falls back to `-k` for a request that carries a credential: an IP
+//! panel without a pin is refused (`tls_args`). Only the reachability probe
+//! of a panel not registered yet, which presents no certificate and sends
+//! nothing secret, goes without (`probe_args`).
 
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,9 +107,22 @@ pub(crate) fn display_pin(pin: &str) -> String {
 }
 
 /// curl's arguments verifying the panel at `url`: none for a host name (the
-/// system's CAs and the name check), the pin for an IP address. An IP
-/// panel without a pin is refused — never `-k` alone.
+/// system's CAs and the name check), the panel's own certificate as the CA
+/// for an IP address (read through the pin and kept, see
+/// `pinned_certificate_file`), with the pin as well. An IP panel without a
+/// pin is refused — never `-k`. May connect to the panel (no client
+/// certificate, no request): call it where blocking I/O runs.
 pub(crate) fn tls_args(url: &str, pin: Option<&str>) -> Result<Vec<String>, String> {
+    tls_args_with(url, pin, pinned_certificate_file)
+}
+
+/// `tls_args`, with the certificate file of an IP panel from `certificate`
+/// (`url`, `pin`).
+pub(crate) fn tls_args_with(
+    url: &str,
+    pin: Option<&str>,
+    certificate: impl FnOnce(&str, &str) -> Result<PathBuf, String>,
+) -> Result<Vec<String>, String> {
     match panel_host(url)?.0 {
         PanelHost::Name => Ok(Vec::new()),
         PanelHost::Ip(_) => {
@@ -102,10 +133,13 @@ pub(crate) fn tls_args(url: &str, pin: Option<&str>) -> Result<Vec<String>, Stri
                 )
             })?;
             validate_pin(pin)?;
+            let file = certificate(url, pin)?;
             Ok(vec![
-                // The pin replaces the CA check a self-signed certificate
-                // cannot pass; curl enforces it with -k too.
-                "-k".to_string(),
+                // The panel's own certificate is the only CA: curl refuses
+                // any other server inside the handshake, before its client
+                // certificate goes out.
+                "--cacert".to_string(),
+                file.to_string_lossy().into_owned(),
                 "--pinnedpubkey".to_string(),
                 display_pin(pin),
             ])
@@ -136,6 +170,15 @@ pub(crate) fn curl_error(what: &str, url: &str, output: &std::process::Output) -
         Some(90) => format!(
             "{}: the panel at {} presented a different TLS key than the one pinned for this \
              server, so nothing was sent. If the server was reinstalled or its certificate \
+             replaced, re-pin its key under Servers; otherwise something is intercepting the \
+             connection.",
+            what, url
+        ),
+        // CURLE_PEER_FAILED_VERIFICATION at an IP panel: the server did not
+        // present the pinned panel's certificate (curl's CA for it).
+        Some(60) if matches!(panel_host(url).map(|h| h.0), Ok(PanelHost::Ip(_))) => format!(
+            "{}: the panel at {} presented a different TLS certificate than the one pinned for \
+             this server, so nothing was sent. If the server was reinstalled or its certificate \
              replaced, re-pin its key under Servers; otherwise something is intercepting the \
              connection.",
             what, url
@@ -226,10 +269,10 @@ pub(crate) fn pin_of_pem(pem: &[u8]) -> Result<String, String> {
 }
 
 /// Connect to the IP panel at `url` and return the pin of the certificate it
-/// presents, without sending it anything but the TLS handshake (no client
-/// certificate, no request). This is the trust-on-first-use step: whatever
-/// answers now is what later connections must match.
-pub(crate) fn fetch_pin(url: &str) -> Result<String, String> {
+/// presents and the certificate (DER), without sending it anything but the
+/// TLS handshake (no client certificate, no request). Only a completed
+/// handshake counts: the server proved it holds the certificate's key.
+pub(crate) fn fetch_certificate(url: &str) -> Result<(String, Vec<u8>), String> {
     let (host, port) = panel_host(url)?;
     let PanelHost::Ip(ip) = host else {
         return Err(format!(
@@ -275,7 +318,142 @@ pub(crate) fn fetch_pin(url: &str) -> Result<String, String> {
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or_else(|| format!("The panel at {} presented no certificate", url))?;
-    pin_of_certificate(&leaf)
+    Ok((pin_of_certificate(&leaf)?, leaf))
+}
+
+/// The pin of the certificate the IP panel at `url` presents now — the
+/// trust-on-first-use step: whatever answers now is what later connections
+/// must match. The certificate is kept for curl (`--cacert`); if keeping it
+/// fails, its first use reads it again.
+pub(crate) fn fetch_pin(url: &str) -> Result<String, String> {
+    let (pin, der) = fetch_certificate(url)?;
+    let _ = store_certificate(&certificate_dir(), &pin, &der);
+    Ok(pin)
+}
+
+/// Whether the IP panel at `url` now presents another key than `pin` (a
+/// fresh handshake, no client certificate). False when it cannot be reached.
+pub(crate) fn presents_other_key(url: &str, pin: &str) -> bool {
+    fetch_certificate(url).is_ok_and(|(presented, _)| presented != pin)
+}
+
+// ---------------------------------------------------------------------------
+// The pinned panels' certificates, kept for curl's --cacert
+// ---------------------------------------------------------------------------
+
+/// Where the certificates of pinned panels are kept, one file per pin.
+pub(crate) fn certificate_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = tests::CERTIFICATE_DIR.with(|d| d.borrow().clone()) {
+        return dir;
+    }
+    crate::config::agent_dir().join("panel-certificates")
+}
+
+/// The file of the certificate with `pin` in `dir`: the pin's bytes in hex.
+fn certificate_path(dir: &Path, pin: &str) -> Result<PathBuf, String> {
+    validate_pin(pin)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pin)
+        .map_err(|_| "A panel key pin must be base64".to_string())?;
+    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(dir.join(format!("{}.pem", hex)))
+}
+
+/// A DER certificate as PEM.
+fn pem_of_certificate(der: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in encoded.as_bytes().chunks(64) {
+        // Base64 is ASCII.
+        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// Whether the file at `path` holds exactly one certificate, whose key has
+/// `pin` — what curl will take as the panel's only CA.
+fn holds_certificate_with_pin(path: &Path, pin: &str) -> bool {
+    let Ok(pem) = std::fs::read(path) else {
+        return false;
+    };
+    let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut &pem[..]).collect();
+    match certs.as_deref() {
+        Ok([only]) => pin_of_certificate(only.as_ref()).is_ok_and(|p| p == pin),
+        _ => false,
+    }
+}
+
+/// Keep `der`, whose key has `pin`, in `dir` (created 0700): written to a
+/// new 0600 file, flushed, then renamed over the pin's file, so a reader
+/// never sees part of one. Returns the pin's file.
+pub(crate) fn store_certificate(dir: &Path, pin: &str, der: &[u8]) -> Result<PathBuf, String> {
+    if pin_of_certificate(der)? != pin {
+        return Err("The panel's certificate does not have the pinned key".to_string());
+    }
+    let path = certificate_path(dir, pin)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to set permissions on {}: {}", dir.display(), e))?;
+    }
+    let temp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let written = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(pem_of_certificate(der).as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("Failed to keep the panel's certificate: {}", e));
+    }
+    Ok(path)
+}
+
+/// The file in `dir` holding the certificate of the IP panel at `url` whose
+/// key has `pin`. When there is none yet (a server pinned before the
+/// certificate was kept, or re-pinned) or it does not hold that key, it is
+/// read through the pin by `fetch` — a handshake presenting no client
+/// certificate — and kept; a panel presenting another key is refused, and
+/// nothing is sent to it.
+pub(crate) fn certificate_file_in(
+    dir: &Path,
+    url: &str,
+    pin: &str,
+    fetch: impl FnOnce(&str) -> Result<(String, Vec<u8>), String>,
+) -> Result<PathBuf, String> {
+    let path = certificate_path(dir, pin)?;
+    if holds_certificate_with_pin(&path, pin) {
+        return Ok(path);
+    }
+    let (presented, der) = fetch(url)?;
+    if presented != pin {
+        return Err(format!(
+            "The panel at {} presented a different TLS key than the one pinned for this server, \
+             so nothing was sent. If the server was reinstalled or its certificate replaced, \
+             re-pin its key under Servers; otherwise something is intercepting the connection.",
+            url
+        ));
+    }
+    store_certificate(dir, pin, &der)
+}
+
+/// `certificate_file_in` the app's own directory.
+pub(crate) fn pinned_certificate_file(url: &str, pin: &str) -> Result<PathBuf, String> {
+    certificate_file_in(&certificate_dir(), url, pin, fetch_certificate)
 }
 
 #[cfg(test)]
@@ -285,6 +463,17 @@ pub(crate) mod tests {
     use std::process::Command;
 
     const PIN: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+    thread_local! {
+        /// `certificate_dir` for this test thread, instead of the user's.
+        pub(crate) static CERTIFICATE_DIR: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Keep panel certificates in `dir` on this test thread.
+    pub(crate) fn use_certificate_dir(dir: &std::path::Path) {
+        CERTIFICATE_DIR.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+    }
 
     #[test]
     fn hosts_are_names_or_ip_addresses() {
@@ -312,14 +501,30 @@ pub(crate) mod tests {
         // A pin stored for a domain panel is not used: its certificate
         // renews with a new key, and the CA check covers it.
         assert!(tls_args("https://panel.example.com", Some(PIN)).unwrap().is_empty());
+        let args = tls_args_with("https://203.0.113.7:9292", Some(PIN), |url, pin| {
+            assert_eq!((url, pin), ("https://203.0.113.7:9292", PIN));
+            Ok(PathBuf::from("/certs/panel.pem"))
+        })
+        .unwrap();
         assert_eq!(
-            tls_args("https://203.0.113.7:9292", Some(PIN)).unwrap(),
+            args,
             vec![
-                "-k".to_string(),
+                "--cacert".to_string(),
+                "/certs/panel.pem".to_string(),
                 "--pinnedpubkey".to_string(),
                 format!("sha256//{}", PIN)
             ]
         );
+        // Never -k: curl applies it, and checks a pin, only after the
+        // handshake, when the client certificate has gone out.
+        assert!(!args.iter().any(|a| a == "-k" || a == "--insecure"));
+        // A panel whose certificate cannot be read through its pin is
+        // refused, not reached some other way.
+        let err = tls_args_with("https://203.0.113.7:9292", Some(PIN), |_, _| {
+            Err("unreachable".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(err, "unreachable");
     }
 
     #[test]
@@ -357,6 +562,14 @@ pub(crate) mod tests {
             &output(60, "curl: (60) SSL certificate problem: self signed certificate"),
         );
         assert!(untrusted.contains("is not trusted by this machine"), "{}", untrusted);
+        // At an IP panel curl's only CA is the pinned panel's certificate.
+        let other = curl_error(
+            "Request failed",
+            "https://203.0.113.7:9292",
+            &output(60, "curl: (60) SSL certificate problem: self signed certificate"),
+        );
+        assert!(other.contains("presented a different TLS certificate"), "{}", other);
+        assert!(other.contains("re-pin"), "{}", other);
         assert_eq!(
             curl_error("Request failed", "https://203.0.113.7:9292", &output(7, "curl: (7) Failed to connect\n")),
             "Request failed: curl: (7) Failed to connect"
@@ -551,9 +764,82 @@ pub(crate) mod tests {
         let dir = temp_dir();
         let (cert, key) = self_signed(&dir, "panel");
         let (url, server) = tls_server(&cert, &key, 1);
-        let pin = fetch_pin(&url).unwrap();
+        let (pin, der) = fetch_certificate(&url).unwrap();
         assert_eq!(pin, openssl_pin(&cert), "the pin is curl's sha256// form");
+        assert_eq!(pin_of_pem(pem_of_certificate(&der).as_bytes()).unwrap(), pin);
         assert_eq!(server.join().unwrap(), 0, "fetching the key sends no request");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn der_of(cert: &std::path::Path) -> Vec<u8> {
+        rustls_pemfile::certs(&mut &std::fs::read(cert).unwrap()[..])
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn the_certificate_is_read_through_the_pin_once_and_kept() {
+        let dir = temp_dir();
+        let store = dir.join("panel-certificates");
+        let (cert, key) = self_signed(&dir, "panel");
+        let pin = openssl_pin(&cert);
+        let (url, server) = tls_server(&cert, &key, 1);
+
+        // A server pinned before its certificate was kept: read on first use.
+        let file = certificate_file_in(&store, &url, &pin, fetch_certificate).unwrap();
+        assert!(holds_certificate_with_pin(&file, &pin));
+        assert_eq!(pin_of_pem(&std::fs::read(&file).unwrap()).unwrap(), openssl_pin(&cert));
+        assert_eq!(server.join().unwrap(), 0, "reading it sends no request");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(&store), 0o700);
+        }
+        // Kept: the next use does not connect.
+        let again = certificate_file_in(&store, &url, &pin, |_| panic!("not read again")).unwrap();
+        assert_eq!(again, file);
+        // A file that no longer holds the pinned key alone is read again.
+        let (other_cert, _) = self_signed(&dir, "other");
+        std::fs::write(&file, std::fs::read(&other_cert).unwrap()).unwrap();
+        let der = der_of(&cert);
+        let mut reads = 0;
+        certificate_file_in(&store, &url, &pin, |_| {
+            reads += 1;
+            Ok((pin.clone(), der.clone()))
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert!(holds_certificate_with_pin(&file, &pin));
+        let mut two = std::fs::read(&cert).unwrap();
+        two.extend(std::fs::read(&other_cert).unwrap());
+        std::fs::write(&file, two).unwrap();
+        assert!(!holds_certificate_with_pin(&file, &pin), "one certificate, the pinned one");
+        // Nothing but temp-free files are left.
+        assert!(std::fs::read_dir(&store)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_panel_presenting_another_key_is_refused_and_nothing_kept() {
+        let dir = temp_dir();
+        let store = dir.join("panel-certificates");
+        let (cert, key) = self_signed(&dir, "panel");
+        let (other_cert, _) = self_signed(&dir, "other");
+        let (url, server) = tls_server(&cert, &key, 1);
+        let other_pin = openssl_pin(&other_cert);
+
+        let err = certificate_file_in(&store, &url, &other_pin, fetch_certificate).unwrap_err();
+        assert!(err.contains("presented a different TLS key"), "{}", err);
+        assert!(!certificate_path(&store, &other_pin).unwrap().exists());
+        assert_eq!(server.join().unwrap(), 0);
+        // Only a certificate with the pinned key is kept.
+        assert!(store_certificate(&store, &other_pin, &der_of(&cert)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -563,23 +849,34 @@ pub(crate) mod tests {
         let (cert, key) = self_signed(&dir, "panel");
         let (other_cert, _) = self_signed(&dir, "other");
         let pin = openssl_pin(&cert);
-        let (url, server) = tls_server(&cert, &key, 2);
+        let store = dir.join("panel-certificates");
+        // One handshake reads the certificate, then two curl connections.
+        let (url, server) = tls_server(&cert, &key, 3);
 
         let mut args = vec!["-s".to_string(), "--max-time".to_string(), "10".to_string()];
-        args.extend(tls_args(&url, Some(&pin)).unwrap());
+        args.extend(
+            tls_args_with(&url, Some(&pin), |url, pin| {
+                certificate_file_in(&store, url, pin, fetch_certificate)
+            })
+            .unwrap(),
+        );
+        assert!(args.contains(&"--cacert".to_string()));
         args.push(format!("{}/api/health", url));
         let ok = Command::new("curl").args(&args).output().unwrap();
         assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
         assert_eq!(String::from_utf8_lossy(&ok.stdout), "{\"ok\":true}");
 
+        // Pinned to another key (whose certificate is kept): curl refuses
+        // the panel's certificate in the handshake.
         let other_pin = openssl_pin(&other_cert);
+        let other_file = store_certificate(&store, &other_pin, &der_of(&other_cert)).unwrap();
         let mut args = vec!["-s".to_string(), "--max-time".to_string(), "10".to_string()];
-        args.extend(tls_args(&url, Some(&other_pin)).unwrap());
+        args.extend(tls_args_with(&url, Some(&other_pin), |_, _| Ok(other_file)).unwrap());
         args.push(format!("{}/api/health", url));
         let refused = Command::new("curl").args(&args).output().unwrap();
-        assert_eq!(refused.status.code(), Some(90));
+        assert_eq!(refused.status.code(), Some(60));
         let message = curl_error("Request failed", &url, &refused);
-        assert!(message.contains("presented a different TLS key"), "{}", message);
+        assert!(message.contains("presented a different TLS certificate"), "{}", message);
 
         assert_eq!(server.join().unwrap(), 1, "only the pinned connection made a request");
         std::fs::remove_dir_all(&dir).unwrap();

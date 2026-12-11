@@ -25,31 +25,38 @@ import { TicketHttpError } from './types.js';
 // ---------------------------------------------------------------------------
 
 export interface CreateTicketDispatcherOptions {
-  /** PEM or P12 certificate configuration. */
+  /** PEM or P12 client certificate configuration. */
   readonly certs: TicketCertConfig;
   /**
-   * Verify the panel's TLS server certificate.
-   *
-   * Default: `false` — the panel uses a self-signed server certificate
-   * that is separate from the mTLS CA. Set to `true` only if you have
-   * the server's CA in the trust chain (e.g., via the `caPath` in PEM mode).
+   * What verifies the panel's TLS server certificate — required, and the
+   * only trust used: for a panel at its domain the public roots
+   * (`tls.rootCertificates`), for a panel at its IP address the panel's own
+   * self-signed certificate (an agent's `panelServerCertificate`). The
+   * panel is always verified (`rejectUnauthorized: true`).
    */
-  readonly rejectUnauthorized?: boolean;
+  readonly ca: string | Buffer | readonly (string | Buffer)[];
 }
 
 /**
  * Create an undici dispatcher configured with mTLS client certificates.
  *
- * Supports both PEM (cert + key + CA files) and P12 (single .p12 bundle).
- * The returned dispatcher can be passed to `TicketClient` or used directly.
+ * Supports both PEM (cert + key files) and P12 (single .p12 bundle). The
+ * panel's server certificate is verified against `ca`, over TLS 1.3 only.
+ * Node's TLS client checks it once the handshake is over, so a listener that
+ * holds the panel's address can still be shown the client certificate (its
+ * public identity: name, serial, validity) before the connection is refused
+ * — no private key and no request data reach it (see the CHANGELOG).
  *
+ * The returned dispatcher can be passed to `TicketClient` or used directly.
  * The caller is responsible for closing the dispatcher when done
  * (`await dispatcher.close()`).
  */
 export async function createTicketDispatcher(
   options: CreateTicketDispatcherOptions,
 ): Promise<UndiciAgent> {
-  const { certs, rejectUnauthorized = false } = options;
+  const { certs } = options;
+  const ca = panelTrust(options);
+  const verify = { ca, rejectUnauthorized: true, minVersion: 'TLSv1.3' } as const;
 
   if ('p12Path' in certs) {
     const pfx = await readFile(certs.p12Path);
@@ -57,18 +64,45 @@ export async function createTicketDispatcher(
       throw new Error(`P12 certificate file is empty: ${certs.p12Path}`);
     }
     return new UndiciAgent({
-      connect: { pfx, passphrase: certs.p12Password, rejectUnauthorized },
+      connect: { pfx, passphrase: certs.p12Password, ...verify },
     });
   }
 
-  const [cert, key, ca] = await Promise.all([
+  const [cert, key] = await Promise.all([
     readFile(certs.certPath, 'utf-8'),
     readFile(certs.keyPath, 'utf-8'),
-    readFile(certs.caPath, 'utf-8'),
   ]);
   return new UndiciAgent({
-    connect: { cert, key, ca, rejectUnauthorized },
+    connect: { cert, key, ...verify },
   });
+}
+
+/**
+ * The `ca` option, checked: present and non-empty. An option this SDK no
+ * longer has (`rejectUnauthorized`, which defaulted to not verifying the
+ * panel) is refused rather than ignored, so a caller still passing it
+ * learns the panel is now always verified.
+ */
+function panelTrust(options: CreateTicketDispatcherOptions): string | Buffer | (string | Buffer)[] {
+  if ('rejectUnauthorized' in (options as object)) {
+    throw new TypeError(
+      'rejectUnauthorized is no longer an option: the panel is always verified against `ca`',
+    );
+  }
+  const { ca } = options;
+  const list = Array.isArray(ca) ? [...ca] : [ca];
+  if (
+    list.length === 0 ||
+    list.some(
+      (entry) => (typeof entry !== 'string' && !Buffer.isBuffer(entry)) || entry.length === 0,
+    )
+  ) {
+    throw new TypeError(
+      '`ca` is required: the certificate(s) that verify the panel — tls.rootCertificates for a ' +
+        "panel at its domain, the panel's own certificate for one at its IP address",
+    );
+  }
+  return Array.isArray(ca) ? list : (ca as string | Buffer);
 }
 
 // ---------------------------------------------------------------------------

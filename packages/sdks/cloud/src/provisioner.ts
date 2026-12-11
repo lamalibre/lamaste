@@ -9,6 +9,7 @@
  */
 
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { writeFile, mkdir, readFile, unlink, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -188,17 +189,20 @@ async function sshCurl(
   ip: string,
   keyPath: string,
   knownHostsPath: string,
+  curl: string,
   method: string,
   path: string,
   body?: string,
   timeoutMs = 30_000,
 ): Promise<{ status: string; body: string }> {
-  // Use nginx (port 9292) with the admin P12 cert for mTLS.
-  // The P12 and its password are on the server filesystem from the installer.
-  // `-k` here is curl on the droplet itself, as root, minutes after it was
-  // created: no other account exists that could listen on 9292, and nginx
-  // holds it (panel 2FA, which would release it, cannot be on yet). The
-  // desktop's own calls verify the panel by its key pin (readPanelKeyPin).
+  // Use nginx (port 9292) with the admin P12 cert for mTLS, on the droplet
+  // itself. curl verifies the panel inside the TLS handshake, before it
+  // presents the admin certificate: the panel's self-signed certificate
+  // (SAN `IP:<ip>`, made by the installer) is the only CA, reached on
+  // loopback with `--connect-to`, as `lamaste-server` does — never `-k`.
+  // The droplet's curl was checked to verify in the handshake
+  // (`assertRemoteCurlVerifiesInHandshake`) before the first call, and that
+  // binary — its absolute path — is the one run.
   //
   // Security: the P12 password MUST NOT appear in the curl argv on the remote
   // host (it would be visible in `ps`). We write it into a curl config file
@@ -208,7 +212,11 @@ async function sshCurl(
   // The password is read from /etc/lamalibre/lamaste/pki/.p12-password (root-readable
   // file already on the box) into the config file via output redirection;
   // it is never substituted into an exec'd argv.
-  const url = `https://127.0.0.1:9292${path}`;
+  if (net.isIPv4(ip) === false) throw new CloudError(`Not an IPv4 address: ${ip}`);
+  // The binary `lamaste-server curl-check` verified, `-q` first so no
+  // .curlrc applies (as core `curlCommand` builds every local call).
+  if (!REMOTE_CURL_PATH_RE.test(curl)) throw new CloudError(`Not a curl path: ${curl}`);
+  const url = `https://${ip}:9292${path}`;
   const buildBase = (extra = '') =>
     `TMP=$(mktemp -t lamaste-curl-XXXXXX) || exit 1; ` +
     `chmod 600 "$TMP"; ` +
@@ -216,7 +224,8 @@ async function sshCurl(
     `printf 'cert-type=P12\\ncert=/etc/lamalibre/lamaste/pki/client.p12:%s\\n' ` +
     `"$(cat /etc/lamalibre/lamaste/pki/.p12-password)" > "$TMP"; ` +
     `${extra}` +
-    `curl -sS --max-time 15 -k -K "$TMP" -w '\\n%{http_code}' -X ${method} `;
+    `'${curl}' -q -sS --max-time 15 --cacert /etc/lamalibre/lamaste/pki/self-signed.pem ` +
+    `--connect-to ${ip}:9292:127.0.0.1:9292 --noproxy '*' -K "$TMP" -w '\\n%{http_code}' -X ${method} `;
 
   let cmd: string;
   if (body) {
@@ -235,6 +244,66 @@ async function sshCurl(
   return { status: httpStatus, body: lines.join('\n') };
 }
 
+/** An absolute path the remote shell takes literally inside single quotes. */
+const REMOTE_CURL_PATH_RE = /^\/[A-Za-z0-9._/+-]{1,255}$/;
+
+/** The last line of `lamaste-server curl-check --json`, or null when unreadable. */
+function parseCurlCheckReport(
+  stdout: string,
+): { ok?: unknown; refusal?: unknown; curl?: unknown } | null {
+  try {
+    const parsed: unknown = JSON.parse(stdout.trim().split('\n').pop() ?? '');
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as { ok?: unknown; refusal?: unknown; curl?: unknown })
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refuse to give the droplet's curl the admin certificate unless it was seen
+ * to verify the panel inside the TLS handshake: `lamaste-server curl-check`
+ * on the server probes it (core `probeCurl`). Resolves with the absolute
+ * path of the curl it verified, which every call then runs. Fails closed on
+ * any answer it cannot read.
+ */
+async function assertRemoteCurlVerifiesInHandshake(
+  ip: string,
+  keyPath: string,
+  knownHostsPath: string,
+): Promise<string> {
+  let stdout = '';
+  try {
+    ({ stdout } = await sshExec(
+      ip,
+      keyPath,
+      'lamaste-server curl-check --json',
+      60_000,
+      knownHostsPath,
+    ));
+  } catch (err) {
+    const out = (err as { stdout?: unknown }).stdout;
+    if (typeof out !== 'string') {
+      throw new CloudError(
+        `On the new server: could not check its curl (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+    stdout = out;
+  }
+  const report = parseCurlCheckReport(stdout);
+  if (
+    report?.ok === true &&
+    typeof report.curl === 'string' &&
+    REMOTE_CURL_PATH_RE.test(report.curl)
+  ) {
+    return report.curl;
+  }
+  throw new CloudError(
+    `On the new server: ${typeof report?.refusal === 'string' ? report.refusal : 'its curl could not be checked (lamaste-server curl-check gave no verdict)'}`,
+  );
+}
+
 /**
  * Complete the full onboarding flow (domain → DNS verify → provision) via SSH.
  *
@@ -248,12 +317,14 @@ async function completeOnboarding(
   domain: string,
   email: string,
 ): Promise<void> {
+  const curl = await assertRemoteCurlVerifiesInHandshake(ip, keyPath, knownHostsPath);
   // Step 1: Set domain (FRESH → DOMAIN_SET)
   const domainPayload = JSON.stringify({ domain, email });
   const domainResult = await sshCurl(
     ip,
     keyPath,
     knownHostsPath,
+    curl,
     'POST',
     '/api/onboarding/domain',
     domainPayload,
@@ -270,6 +341,7 @@ async function completeOnboarding(
       ip,
       keyPath,
       knownHostsPath,
+      curl,
       'POST',
       '/api/onboarding/verify-dns',
     );
@@ -295,6 +367,7 @@ async function completeOnboarding(
     ip,
     keyPath,
     knownHostsPath,
+    curl,
     'POST',
     '/api/onboarding/provision',
   );
@@ -311,6 +384,7 @@ async function completeOnboarding(
       ip,
       keyPath,
       knownHostsPath,
+      curl,
       'GET',
       '/api/onboarding/status',
     );

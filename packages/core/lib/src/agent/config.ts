@@ -61,14 +61,20 @@ export interface AgentConfig {
    * `panelServerCertPinnedAt` — ISO timestamp of the TOFU capture, used in
    * status output and audit logs.
    *
-   * Legacy agents lacking these fields fall back to `-k` with a one-shot
-   * warning and should re-enroll (or run `lamaste-agent panel reset-pin`) to
-   * capture the pin. The chisel tunnel itself is not pinned here: it verifies
+   * `panelServerCertificate` — the panel's certificate (PEM) whose key has the
+   * pin: curl's only CA (`--cacert`) for a panel at its IP address, so the
+   * panel is verified inside the TLS handshake, before the agent's client
+   * certificate goes out (`-k` and `--pinnedpubkey` are checked only after
+   * it). Agents set up before 5.0 have the pin only; `sync` fetches the
+   * certificate through the pin on a connection that presents no client
+   * certificate and stores it. An IP panel with no pin is not called with
+   * the client certificate at all (`lamaste-agent panel reset-pin`). The chisel tunnel itself is not pinned here: it verifies
    * the relay's publicly trusted `tunnel.<domain>` certificate.
    */
   panelServerPubkeySha256?: string | undefined;
   panelServerCertSha256Hex?: string | undefined;
   panelServerCertPinnedAt?: string | undefined;
+  panelServerCertificate?: string | undefined;
   /**
    * When this agent last received a chisel credential that has only ever
    * been kept in 0600 files (ISO 8601). Absent on agents set up by versions

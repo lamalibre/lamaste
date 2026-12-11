@@ -3,14 +3,20 @@ import { writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { execa } from 'execa';
 import { isNpmScope } from '@lamalibre/lamaste';
-import { LAMASTE_DIR, sweepStaleCurlConfigs } from '@lamalibre/lamaste/agent';
+import {
+  LAMASTE_DIR,
+  authenticatedPanelCurlTls,
+  ensurePanelCertificate,
+  runWithPanelCurlTls,
+  sweepStaleCurlConfigs,
+} from '@lamalibre/lamaste/agent';
 import { formatCurlPinnedPubkey } from './panel-cert.js';
 
 const AGENT_DIR = LAMASTE_DIR;
 
 /**
  * One-shot warnings — emit a "missing pin" warning at most once per process
- * lifetime per agent label so we don't spam logs on every API call.
+ * lifetime per panel so we don't spam logs on every call.
  */
 const _missingPinWarned = new Set();
 function warnMissingPin(panelUrl) {
@@ -18,30 +24,20 @@ function warnMissingPin(panelUrl) {
   if (_missingPinWarned.has(key)) return;
   _missingPinWarned.add(key);
   console.warn(
-    `[lamaste-agent] WARNING: no pinned panel server cert for ${key}. ` +
-      `Falling back to insecure -k. Run \`lamaste-agent panel reset-pin\` ` +
-      `or re-enroll to capture a pin and prevent server-side MITM.`,
+    `[lamaste-agent] WARNING: no pinned panel server key for ${key}; this unauthenticated ` +
+      'call is made with -k (first contact of an enrollment only).',
   );
 }
 
 /**
- * Build the TLS verification args for curl based on whether the agent
- * config carries a panel server pubkey pin. Returns `--pinnedpubkey
- * 'sha256//<base64>'` when present, otherwise `-k` plus a one-shot
- * warning. The pinnedpubkey form does NOT also need `-k` — curl will
- * still validate hostname/expiry against any trust anchor it has, but
- * fail-closed if the pin doesn't match.
+ * The TLS arguments of a call that presents **no** client certificate (the
+ * enrollment POST): the pin when there is one, checked by curl after the
+ * handshake and before the request is sent, with `-k` because an IP panel's
+ * certificate is self-signed; `-k` alone on the very first contact. Calls
+ * that present the agent's certificate use `authenticatedTlsArgs`, which
+ * never uses `-k`.
  *
- * NOTE: `--pinnedpubkey` alone leaves curl's chain validation enabled.
- * For self-signed panel certs (the IP vhost on :9292) the chain check
- * fails before the pin is even consulted, so we pair the pin with `-k`
- * to skip chain validation but keep pin enforcement. The pin itself is
- * the trust anchor — chain validation is redundant once pinning is in
- * place, and would otherwise reject the legitimate self-signed cert.
- *
- * @param {object|null|undefined} pinSource - Object that may carry
- *   `panelServerPubkeySha256` (typically the agent config). May be
- *   null/undefined for unauthenticated calls during enrollment.
+ * @param {object|null|undefined} pinSource - May carry `panelServerPubkeySha256`
  * @returns {string[]}
  */
 function tlsVerifyArgs(pinSource) {
@@ -52,6 +48,20 @@ function tlsVerifyArgs(pinSource) {
   warnMissingPin(pinSource?.panelUrl);
   return ['-k'];
 }
+
+/**
+ * How curl verifies the panel for a call that presents the agent's client
+ * certificate (core `authenticatedPanelCurlTls`: inside the TLS handshake,
+ * never `-k`). Exported for tests.
+ *
+ * @param {string} url
+ * @param {{ panelServerPubkeySha256?: string, panelServerCertificate?: string } | null | undefined} pinSource
+ */
+export function authenticatedTlsArgs(url, pinSource) {
+  return authenticatedPanelCurlTls(url, pinSource, AGENT_DIR);
+}
+
+export { ensurePanelCertificate };
 
 // Curl configs a crash left behind (only stale ones: the directory is shared).
 sweepStaleCurlConfigs(AGENT_DIR);
@@ -111,15 +121,13 @@ async function removeCurlConfig(configPath) {
  * The cert credentials are passed via a config file (-K) so the P12
  * password never appears in process argument lists.
  *
- * Server-side TLS is verified via a pinned public-key digest captured at
- * enrollment time (`--pinnedpubkey 'sha256//<base64>'`), see
- * `tlsVerifyArgs` for the fallback semantics.
+ * The panel is verified inside the TLS handshake (`authenticatedTlsArgs`).
  *
  * @param {string} configPath - Path to the temporary curl config file
- * @param {object|null|undefined} pinSource - Carries `panelServerPubkeySha256`
+ * @param {string[]} tlsArgs - From `authenticatedTlsArgs`
  * @returns {string[]}
  */
-function certArgs(configPath, pinSource) {
+function certArgs(configPath, tlsArgs) {
   return [
     '-K',
     configPath,
@@ -127,7 +135,7 @@ function certArgs(configPath, pinSource) {
     '-f', // fail on HTTP errors
     '--max-time',
     '30',
-    ...tlsVerifyArgs(pinSource),
+    ...tlsArgs,
   ];
 }
 
@@ -165,12 +173,16 @@ function extractSafeUrl(args) {
  */
 async function curlWithConfig(p12Path, p12Password, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  const configPath = await createCurlConfig(p12Path, p12Password);
-  try {
-    return await execa('curl', [...certArgs(configPath, pinSource), ...preArgs, safeUrl]);
-  } finally {
-    await removeCurlConfig(configPath);
-  }
+  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, async (tlsArgs, curl) => {
+    const configPath = await createCurlConfig(p12Path, p12Password);
+    try {
+      // The binary the probe saw, `-q` first (no .curlrc): core `curlCommand`.
+      const command = curl.command([...certArgs(configPath, tlsArgs), ...preArgs, safeUrl]);
+      return await execa(command.file, command.args);
+    } finally {
+      await removeCurlConfig(configPath);
+    }
+  });
 }
 
 /**
@@ -184,17 +196,20 @@ async function curlWithConfig(p12Path, p12Password, extraArgs, pinSource) {
  */
 async function curlWithKeychain(keychainIdentity, extraArgs, pinSource) {
   const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return execa('curl', [
-    '--cert',
-    keychainIdentity,
-    '-s', // silent
-    '-f', // fail on HTTP errors
-    '--max-time',
-    '30',
-    ...tlsVerifyArgs(pinSource),
-    ...preArgs,
-    safeUrl,
-  ]);
+  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, (tlsArgs, curl) => {
+    const command = curl.command([
+      '--cert',
+      keychainIdentity,
+      '-s', // silent
+      '-f', // fail on HTTP errors
+      '--max-time',
+      '30',
+      ...tlsArgs,
+      ...preArgs,
+      safeUrl,
+    ]);
+    return execa(command.file, command.args);
+  });
 }
 
 /**

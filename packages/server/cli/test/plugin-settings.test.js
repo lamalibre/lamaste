@@ -40,6 +40,7 @@ import {
   readStdinText,
 } from '../src/commands/plugin-settings.js';
 import { curlPanelRequest } from '../src/panel-api.js';
+import { CURL_REFUSAL } from './curl-verdict.js';
 import { standInPanel } from './stand-in-panel.js';
 import { makeTlsFixtures } from './tls-fixtures.js';
 
@@ -804,11 +805,20 @@ test("configure: a secret read on stdin reaches the panel in the body, never on 
         p12Password: P12_PASSWORD,
       });
 
-    const result = await configureWithFlags(
-      'fx',
-      { sets: [{ key: 'retries', raw: '5' }], clears: [], secrets: read.secrets },
-      { request, now: () => NOW },
-    );
+    const configure = () =>
+      configureWithFlags(
+        'fx',
+        { sets: [{ key: 'retries', raw: '5' }], clears: [], secrets: read.secrets },
+        { request, now: () => NOW },
+      );
+    if (CURL_REFUSAL !== null) {
+      // This curl would present the admin certificate before verifying the
+      // panel: refused before it runs, nothing reaches the panel.
+      await assert.rejects(configure(), (err) => err.message === CURL_REFUSAL);
+      assert.deepEqual(panel.seen, []);
+      return;
+    }
+    const result = await configure();
     assert.equal(result.state, 'saved');
     assert.deepEqual(result.after, saved);
 
@@ -830,7 +840,8 @@ test("configure: a secret read on stdin reaches the panel in the body, never on 
     // secret or the P12 password.
     for (const request of panel.seen) {
       if (request.commandLines === null) continue;
-      assert.ok(request.commandLines.some((line) => line.startsWith('curl ')));
+      // The verified binary, by its absolute path, with -q first (no .curlrc).
+      assert.ok(request.commandLines.some((line) => /^\/\S*\/curl -q /.test(line)));
       for (const line of request.commandLines) {
         assert.ok(!line.includes(SECRET), 'the secret is not on the command line');
         assert.ok(!line.includes('SECRET'), 'no secret is on the command line');
