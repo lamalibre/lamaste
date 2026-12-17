@@ -22,6 +22,7 @@ import {
   AUTHELIA_INDEX_LANG_LITERAL,
   AUTHELIA_LANGUAGE_DETECTION_ORDER,
   AUTHELIA_LANGUAGE_MENU_SELECTOR,
+  AUTHELIA_LOCALE_OF_LANGUAGE,
   AUTHELIA_NOSCRIPT_TEXT,
   AUTHELIA_NOSCRIPT_TRANSLATIONS,
   AUTHELIA_RELEASE,
@@ -33,6 +34,7 @@ import {
   INVITATIONS_PAGE_KEYS,
   INVITE_PAGE_KEYS,
   PAGE_LANGUAGES,
+  PAGE_LANGUAGE_INFO,
   PAGE_LANGUAGE_NAMES,
   PAGE_MESSAGES,
   PAGE_MESSAGE_DROPPED_PLACEHOLDERS,
@@ -79,6 +81,13 @@ const PINNED = AUTHELIA_RELEASE.version;
 const upstream = (file) => readFile(fixture(`authelia-${PINNED}/${file}`), 'utf-8');
 const upstreamLocale = async (locale, namespace) =>
   JSON.parse(await upstream(`internal/server/locales/${locale}/${namespace}.json`));
+/** Authelia's own file of a page language, from the pinned fixtures — null when it ships none. */
+const upstreamOf = (language, namespace) => {
+  const locale = AUTHELIA_LOCALE_OF_LANGUAGE[language];
+  return locale === null ? null : upstreamLocale(locale, namespace);
+};
+/** The page languages other than English, the source of every text. */
+const TRANSLATED = PAGE_LANGUAGES.filter((language) => language !== 'en');
 
 /** Every string of a locale file, by dotted path. */
 function flatten(messages, prefix = '') {
@@ -152,6 +161,77 @@ test('every translation carries exactly the English placeholders, except the one
   }
 });
 
+/** Languages and scripts written right to left, for a Node without `Intl.Locale` text info. */
+const RIGHT_TO_LEFT_LANGUAGES = new Set([
+  'ar',
+  'ckb',
+  'dv',
+  'fa',
+  'he',
+  'ks',
+  'ps',
+  'sd',
+  'ug',
+  'ur',
+  'yi',
+]);
+const RIGHT_TO_LEFT_SCRIPTS = new Set(['Adlm', 'Arab', 'Hebr', 'Nkoo', 'Rohg', 'Syrc', 'Thaa']);
+
+/** `'rtl'` or `'ltr'`: `Intl.Locale`'s text info where Node has it, and the lists above in every case. */
+function textDirection(tag) {
+  const locale = new Intl.Locale(tag).maximize();
+  const info = typeof locale.getTextInfo === 'function' ? locale.getTextInfo() : locale.textInfo;
+  if (info?.direction === 'rtl') return 'rtl';
+  if (RIGHT_TO_LEFT_LANGUAGES.has(locale.language)) return 'rtl';
+  if (locale.script && RIGHT_TO_LEFT_SCRIPTS.has(locale.script)) return 'rtl';
+  return 'ltr';
+}
+
+test('a right-to-left language is recognised', () => {
+  for (const tag of ['ar', 'fa', 'he', 'ur', 'ps', 'yi', 'az-Arab']) {
+    assert.equal(textDirection(tag), 'rtl', tag);
+  }
+  for (const tag of ['en', 'tr', 'az', 'de']) assert.equal(textDirection(tag), 'ltr', tag);
+});
+
+test('every page language is data: a tag, a name, a date locale, two plural forms, Authelia’s tables', () => {
+  assert.deepEqual(Object.keys(PAGE_LANGUAGE_INFO), [...PAGE_LANGUAGES]);
+  for (const language of PAGE_LANGUAGES) {
+    // The tag goes into `lang`, the pages' data block and a vhost's sub_filter.
+    assert.match(language, /^[a-z]{2,3}(-[A-Z][a-z]{3})?(-[A-Z]{2})?$/, language);
+    const info = PAGE_LANGUAGE_INFO[language];
+    assert.equal(PAGE_LANGUAGE_NAMES[language], info.name);
+    assert.ok(info.name.length > 0 && info.name === info.name.trim(), language);
+    assert.deepEqual(
+      Intl.DateTimeFormat.supportedLocalesOf([info.dateLocale]),
+      [info.dateLocale],
+      `${language}: Node formats dates in ${info.dateLocale}`,
+    );
+    assert.ok(info.dateLocale.split('-')[0] === language.split('-')[0], language);
+    // The catalogue has `_one` and `_other` forms only (pluralKey, the pages'
+    // script): a language with more categories needs the catalogue's plural
+    // type widened first (page-language-design.md, "Adding a page language").
+    const categories = new Intl.PluralRules(language).resolvedOptions().pluralCategories;
+    for (const category of categories) {
+      assert.ok(['one', 'other'].includes(category), `${language}: plural category ${category}`);
+    }
+    // The pages, Gatekeeper's and the mails are laid out left to right only: a
+    // right-to-left language needs dir="rtl" and mirrored styles first
+    // (page-language-design.md, "Adding a page language").
+    assert.equal(textDirection(language), 'ltr', `${language}: written right to left`);
+    assert.equal(typeof AUTHELIA_NOSCRIPT_TRANSLATIONS[language], 'string', language);
+    assert.ok(Object.prototype.hasOwnProperty.call(AUTHELIA_LOCALE_OF_LANGUAGE, language));
+    assert.ok(Object.prototype.hasOwnProperty.call(AUTHELIA_SUPPLEMENT, language));
+    assert.ok(Object.prototype.hasOwnProperty.call(AUTHELIA_CORRECTIONS, language));
+  }
+  assert.equal(AUTHELIA_LOCALE_OF_LANGUAGE.en, 'en');
+  assert.deepEqual(AUTHELIA_SUPPLEMENT.en, {});
+  assert.deepEqual(AUTHELIA_CORRECTIONS.en, {});
+  for (const language of TRANSLATED) {
+    assert.notEqual(AUTHELIA_NOSCRIPT_TRANSLATIONS[language], AUTHELIA_NOSCRIPT_TEXT, language);
+  }
+});
+
 test('no text carries a control, bidi or invisible character, a < or a >', () => {
   const forbidden =
     // eslint-disable-next-line no-control-regex
@@ -165,8 +245,13 @@ test('no text carries a control, bidi or invisible character, a < or a >', () =>
       assert.doesNotMatch(PAGE_MESSAGES[language][key], /\n/, `${language} ${key}`);
     }
   }
-  for (const [path, value] of Object.values(AUTHELIA_SUPPLEMENT.tr).flatMap((m) => flatten(m))) {
-    assert.doesNotMatch(value.replace(/<\/?policy>/g, ''), forbidden, path);
+  for (const language of PAGE_LANGUAGES) {
+    for (const table of [AUTHELIA_SUPPLEMENT, AUTHELIA_CORRECTIONS]) {
+      for (const [path, value] of Object.values(table[language]).flatMap((m) => flatten(m))) {
+        assert.doesNotMatch(value.replace(/<\/?policy>/g, ''), forbidden, `${language} ${path}`);
+      }
+    }
+    assert.doesNotMatch(AUTHELIA_NOSCRIPT_TRANSLATIONS[language], forbidden, language);
   }
 });
 
@@ -600,28 +685,33 @@ test('the index rewrites: lang always, the noscript text translated, every byte 
   assert.equal(decoded, AUTHELIA_NOSCRIPT_TRANSLATIONS.tr);
 });
 
-test(`the supplement covers exactly what Authelia ${PINNED}’s tr-TR lacks; the corrections only what it has`, async () => {
-  for (const namespace of AUTHELIA_FORCED_NAMESPACES) {
-    const en = new Map(flatten(await upstreamLocale('en', namespace)));
-    const tr = new Map(flatten(await upstreamLocale('tr-TR', namespace)));
-    const missing = [...en.keys()].filter((key) => !tr.has(key)).sort();
-    const supplement = new Map(flatten(AUTHELIA_SUPPLEMENT.tr[namespace] ?? {}));
-    assert.deepEqual(
-      [...supplement.keys()].sort(),
-      missing,
-      `${namespace}: none missing, none extra`,
-    );
-    for (const [key, value] of supplement) {
-      // Authelia's interpolations and tags survive the translation.
-      const marks = (text) =>
-        [...text.matchAll(/\{\{[^}]+\}\}|<\/?[a-z0-9]+>/g)].map((m) => m[0]).sort();
-      assert.deepEqual(marks(value), marks(en.get(key)), `${namespace} ${key}`);
-    }
-    for (const [key, value] of flatten(AUTHELIA_CORRECTIONS.tr[namespace] ?? {})) {
-      assert.ok(tr.has(key), `${namespace} ${key}: a correction replaces Authelia’s own text`);
-      assert.notEqual(value, tr.get(key));
-      const marks = (text) => [...text.matchAll(/\{\{[^}]+\}\}/g)].map((m) => m[0]).sort();
-      assert.deepEqual(marks(value), marks(en.get(key)));
+test(`each supplement covers exactly what Authelia ${PINNED}’s locale lacks; the corrections only what it has`, async () => {
+  for (const language of TRANSLATED) {
+    for (const namespace of AUTHELIA_FORCED_NAMESPACES) {
+      const en = new Map(flatten(await upstreamLocale('en', namespace)));
+      const own = new Map(flatten((await upstreamOf(language, namespace)) ?? {}));
+      const missing = [...en.keys()].filter((key) => !own.has(key)).sort();
+      const supplement = new Map(flatten(AUTHELIA_SUPPLEMENT[language][namespace] ?? {}));
+      assert.deepEqual(
+        [...supplement.keys()].sort(),
+        missing,
+        `${language} ${namespace}: none missing, none extra`,
+      );
+      for (const [key, value] of supplement) {
+        // Authelia's interpolations and tags survive the translation.
+        const marks = (text) =>
+          [...text.matchAll(/\{\{[^}]+\}\}|<\/?[a-z0-9]+>/g)].map((m) => m[0]).sort();
+        assert.deepEqual(marks(value), marks(en.get(key)), `${language} ${namespace} ${key}`);
+      }
+      for (const [key, value] of flatten(AUTHELIA_CORRECTIONS[language][namespace] ?? {})) {
+        assert.ok(
+          own.has(key),
+          `${language} ${namespace} ${key}: a correction replaces Authelia’s own text`,
+        );
+        assert.notEqual(value, own.get(key));
+        const marks = (text) => [...text.matchAll(/\{\{[^}]+\}\}/g)].map((m) => m[0]).sort();
+        assert.deepEqual(marks(value), marks(en.get(key)));
+      }
     }
   }
   assert.equal(flatten(AUTHELIA_SUPPLEMENT.tr.portal).length, 16);
@@ -632,20 +722,26 @@ test(`the supplement covers exactly what Authelia ${PINNED}’s tr-TR lacks; the
 test('a forced file holds every English key in the domain’s language; English fills only what nothing covers', async () => {
   for (const namespace of AUTHELIA_FORCED_NAMESPACES) {
     const english = await upstreamLocale('en', namespace);
-    const embedded = await upstreamLocale('tr-TR', namespace);
-    const forced = renderForcedAutheliaLocale({ namespace, language: 'tr', english, embedded });
-    assert.deepEqual(forced.fromEnglish, [], `${namespace}: nothing left in English`);
-    const flat = new Map(flatten(forced.messages));
-    assert.deepEqual(
-      [...flat.keys()],
-      flatten(english).map(([k]) => k),
-      'English’s keys, in order',
-    );
-    const authelias = new Map(flatten(embedded));
-    for (const [key, value] of flat) {
-      const correction = new Map(flatten(AUTHELIA_CORRECTIONS.tr[namespace] ?? {})).get(key);
-      const supplement = new Map(flatten(AUTHELIA_SUPPLEMENT.tr[namespace] ?? {})).get(key);
-      assert.equal(value, correction ?? authelias.get(key) ?? supplement, key);
+    for (const language of TRANSLATED) {
+      const embedded = await upstreamOf(language, namespace);
+      const forced = renderForcedAutheliaLocale({ namespace, language, english, embedded });
+      assert.deepEqual(forced.fromEnglish, [], `${language} ${namespace}: nothing left in English`);
+      const flat = new Map(flatten(forced.messages));
+      assert.deepEqual(
+        [...flat.keys()],
+        flatten(english).map(([k]) => k),
+        'English’s keys, in order',
+      );
+      const authelias = new Map(flatten(embedded ?? {}));
+      const corrections = new Map(flatten(AUTHELIA_CORRECTIONS[language][namespace] ?? {}));
+      const supplements = new Map(flatten(AUTHELIA_SUPPLEMENT[language][namespace] ?? {}));
+      for (const [key, value] of flat) {
+        assert.equal(
+          value,
+          corrections.get(key) ?? authelias.get(key) ?? supplements.get(key),
+          `${language} ${key}`,
+        );
+      }
     }
     // English is Authelia's English, verbatim.
     const en = renderForcedAutheliaLocale({ namespace, language: 'en', english, embedded: null });
@@ -685,16 +781,19 @@ test('a forced file holds every English key in the domain’s language; English 
 
 async function pinnedLocales() {
   const files = [];
-  for (const locale of ['en', 'tr-TR']) {
+  const locales = PAGE_LANGUAGES.map((l) => AUTHELIA_LOCALE_OF_LANGUAGE[l]).filter(
+    (locale) => locale !== null,
+  );
+  for (const locale of locales) {
     for (const namespace of AUTHELIA_FORCED_NAMESPACES) {
       files.push({ locale, namespace, messages: await upstreamLocale(locale, namespace) });
     }
   }
   return {
-    languages: [
-      { locale: 'en', namespaces: [...AUTHELIA_FORCED_NAMESPACES] },
-      { locale: 'tr-TR', namespaces: [...AUTHELIA_FORCED_NAMESPACES] },
-    ],
+    languages: locales.map((locale) => ({
+      locale,
+      namespaces: [...AUTHELIA_FORCED_NAMESPACES],
+    })),
     files,
     missing: [],
   };

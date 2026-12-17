@@ -6,7 +6,9 @@
  * body), and the access-request log purge (likewise). It answers the way `lib/gatekeeper-client.js`
  * reports Gatekeeper's answers (`{ ok, statusCode, data }` or `{ ok: false,
  * statusCode, error, reason }`) and records every call; `unreachable`
- * plays a Gatekeeper that does not answer.
+ * plays a Gatekeeper that does not answer; `beforeRequest(method, path)`,
+ * when set, runs before a request is answered (to change the world while
+ * the panel waits).
  *
  * `installFakeGatekeeper(lib)` puts it behind the client
  * (`setGatekeeperClientForTests`) and returns the controls.
@@ -20,7 +22,7 @@ function createFakeGatekeeper({ maxGrants = 1000 } = {}) {
   const calls = [];
   /** Access-request log rows: { username, timestamp }. */
   const accessLog = [];
-  const state = { unreachable: false, maxGrants, sessionBusts: 0 };
+  const state = { unreachable: false, maxGrants, sessionBusts: 0, beforeRequest: null };
 
   const ok = (statusCode, data) => ({ ok: true, statusCode, data });
   const refuse = (statusCode, error) => ({ ok: false, statusCode, error, reason: 'http-error' });
@@ -31,6 +33,7 @@ function createFakeGatekeeper({ maxGrants = 1000 } = {}) {
       path: apiPath,
       body: body === undefined ? undefined : structuredClone(body),
     });
+    if (state.beforeRequest) await state.beforeRequest(method, apiPath);
     if (state.unreachable) {
       return {
         ok: false,
@@ -241,6 +244,7 @@ function createFakeGatekeeper({ maxGrants = 1000 } = {}) {
       state.unreachable = false;
       state.maxGrants = maxGrants;
       state.sessionBusts = 0;
+      state.beforeRequest = null;
     },
   };
 }

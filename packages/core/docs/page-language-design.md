@@ -859,8 +859,10 @@ The `<noscript>` rewrite (§3): "Bu uygulama için tarayıcınızda JavaScript e
   (as `./branding`, `./domains`, `./invitation-limits`), so the panel's
   language picker and the branding preview import the languages and texts
   instead of copying them.
-- `PAGE_LANGUAGES = ['en', 'tr'] as const`, `PageLanguage`, their own names
-  (`English`, `Türkçe`), `isPageLanguage`.
+- `PAGE_LANGUAGES = ['en', 'tr'] as const`, `PageLanguage`, `isPageLanguage`,
+  and `PAGE_LANGUAGE_INFO` — per language its own name (`English`, `Türkçe`;
+  `PAGE_LANGUAGE_NAMES` is derived from it) and the BCP 47 locale its mails'
+  dates are written in (`en-GB`, `tr-TR`).
 - Typed catalogues: `const EN = { … } as const satisfies Record<string, string>`;
   `type PageMessageKey = keyof typeof EN`; `const TR: Record<PageMessageKey, string>` —
   a missing Turkish key is a **compile error**. Grouped by page so each page
@@ -894,6 +896,92 @@ The `<noscript>` rewrite (§3): "Bu uygulama için tarayıcınızda JavaScript e
   English pages differ from 4.9.0's only in the copy button's markup** (`data-`
   label, the copy script).
 
+## Adding a page language
+
+Lamaste ships only languages it can translate properly — every text reviewed
+by a native speaker, as §8 was for Turkish. Adding one is **data only**: no
+route, schema, migration, vhost generator, Gatekeeper template, panel, CLI or
+desktop code names a language. serverd's validation (`z.enum(PAGE_LANGUAGES)`),
+the projection, the vhost (`isPageLanguage`), the panel's picker, the CLI's
+usage line and the desktop (which passes the value through) all follow
+`PAGE_LANGUAGES`. Every table below is a `Record<PageLanguage, …>`, so once the
+new tag is in `PAGE_LANGUAGES` the build fails until each has its entry.
+
+For a language `xx` (the tag as `lang` writes it: `^[a-z]{2,3}(-Xxxx)?(-XX)?$`):
+
+1. **`packages/core/lib/src/page-messages.ts`** — `'xx'` in `PAGE_LANGUAGES`;
+   `PAGE_LANGUAGE_INFO.xx` (`name` in the language itself, `dateLocale` a
+   BCP 47 locale Node and browsers format dates in); `PAGE_MESSAGES_XX:
+Readonly<Record<PageMessageKey, string>>` (pages, Gatekeeper's pages and
+   every mail — they share one catalogue) and its entry in `PAGE_MESSAGES`; a
+   placeholder the translation must leave out goes in
+   `PAGE_MESSAGE_DROPPED_PLACEHOLDERS` with the reason in a comment (§8.3's
+   `{admin}` is the one Turkish case). Export `PAGE_MESSAGES_XX` from
+   `src/index.ts` beside `PAGE_MESSAGES_TR`. Keep the writing rules of the
+   file's header: placeholders filled in one pass, nothing appended to an
+   interpolated name, names never translated.
+2. **`packages/core/lib/src/authelia-locales.ts`** —
+   `AUTHELIA_NOSCRIPT_TRANSLATIONS.xx`; `AUTHELIA_LOCALE_OF_LANGUAGE.xx`,
+   Authelia's own locale for it (`supportedLngs` in the pinned
+   `web/src/i18n/index.ts`, or `GET 127.0.0.1:9091/locales`; `tr` is
+   `tr-TR`), or `null` when the pinned Authelia ships none;
+   `AUTHELIA_SUPPLEMENT.xx`, exactly the keys of Authelia's English that its
+   locale lacks (**every** key of `portal`, `settings` and `consent` when it
+   ships none — Authelia 4.39.28 ships ~60 languages, so this is rare), with
+   `{{…}}` and `<policy>` kept; `AUTHELIA_CORRECTIONS.xx` for any of Authelia's
+   own texts that are wrong (`{}` when none — offer each correction upstream).
+3. **Fixtures** — Authelia's files of that locale, byte for byte, under
+   `packages/core/lib/test/fixtures/authelia-<pinned>/internal/server/locales/<locale>/`
+   (`portal.json`, `settings.json`, `consent.json`) and a row in that
+   directory's `SOURCES.md`.
+4. **Tests that pin the shipped list** — `packages/core/lib/test/page-language.test.js`
+   (`PAGE_LANGUAGES`, `PAGE_LANGUAGE_NAMES`), `packages/server/ui/test/language.test.js`
+   (the picker's choices). The rest loop over `PAGE_LANGUAGES`.
+5. **Docs** — the language in `04-api-reference/domains.md` (Domain object,
+   Page language, In the panel), CHANGELOG, CLAUDE.md's "Page language" line.
+
+What to verify:
+
+- `npm run build` and the core, serverd, server-ui, server CLI and Gatekeeper
+  tests. The core tests check, for every language: every key present, the
+  same placeholders as English, no control/bidi/invisible character, the
+  tag's shape, the date locale supported by Node's `Intl`, the supplement
+  covering exactly what the pinned Authelia's locale lacks (against the
+  fixtures — a missing fixture fails), the forced files leaving nothing in
+  English, and the pages' script and style hashes the same in every language.
+- **Plurals.** The catalogue has `<key>_one` and `<key>_other` only (`pluralKey`
+  and the pages' script): the core test refuses a language whose
+  `Intl.PluralRules` has other categories (`few`, `many`, `two`, `zero`). That
+  is most languages, not only Arabic, Czech, Polish and Russian: on Node 22
+  French, Spanish, Italian and Portuguese report `many`, and Hebrew `two`.
+  Check first with
+  `new Intl.PluralRules(tag).resolvedOptions().pluralCategories` — only
+  `["one", "other"]` (or `["other"]`) is data alone. Such a language first needs the plural
+  forms widened: the catalogue's key type (a language's own categories per
+  plural) and the server's `pluralKey`, which picks only `_one`/`_other`.
+  The pages' script already takes any category its data block carries
+  (`plural`, falling back to `_other`), so its text and CSP hash stay.
+- **Right-to-left** languages (Arabic, Hebrew, Persian, Urdu, …) need
+  `dir="rtl"` and mirrored styles on Lamaste's and Gatekeeper's pages and
+  mails first: code, not data. The core test refuses one — by
+  `Intl.Locale`'s text info where Node has it, and a list of right-to-left
+  languages and scripts in every case — so Persian, whose plurals would pass,
+  cannot ship laid out left to right.
+- **The CSP hashes do not change** by adding a language: the pages' scripts
+  and styles are one text for every language and brand. `authPagesDigest`
+  does change (it covers every language's pages), so every domain's rendering
+  is redone once at the update — expected.
+- The `<noscript>` sentence reaches the auth vhost as HTML character
+  references (`htmlAsciiReferences`), so any script passes `lamaste-priv`.
+- **A native speaker reviews** every text in context — the pages, Authelia's
+  portal with the supplement, Gatekeeper's pages, the mails.
+- **Rodeo:** three-VM spec 56 (`56-page-language.sh`) with one domain set to
+  the new language — Authelia's portal forced whatever the browser says, the
+  menu hidden, the invitation and inviter pages, the access-request, refusal,
+  "not available" and "not allowed" pages, each with `lang="xx"`; single-VM
+  spec 39 (the vhost through `lamaste-priv`, the rendering, the CLI); three-VM
+  66 and 67 for the mails in that language.
+
 ## Operator surfaces
 
 - **API**: `PUT /api/domains/:name/language { language: 'en' | 'tr' | null }`
@@ -908,7 +996,8 @@ The `<noscript>` rewrite (§3): "Bu uygulama için tarayıcınızda JavaScript e
 - **AdminClient**: `setDomainLanguage(name, language)`; web client, desktop
   JS and Rust (`admin_set_domain_language`, body on curl's stdin).
 - **CLI**: `lamaste-server domains language <domain> [en|tr|--unset]`
-  (prints the current value without an argument; `--json`).
+  (prints the current value without an argument; `--json`; the usage line
+  lists `PAGE_LANGUAGES`).
 - **Docs**: `04-api-reference/domains.md` (Language), `invitations.md` (codes),
   `gatekeeper.md` (projection field), `03-architecture/nginx-configuration.md`
   (forced locales, `lang` rewrite, web-surface error page),

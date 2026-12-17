@@ -427,8 +427,10 @@ export async function renderAuthBranding(
   const forced: Array<{ relative: string; messages: Record<string, unknown> }> = [];
   const fromEnglish: string[] = [];
   if (language !== null) {
-    const fileOf = (locale: string, namespace: string): AutheliaLocaleFile | undefined =>
-      input.locales.files.find((f) => f.locale === locale && f.namespace === namespace);
+    const fileOf = (locale: string | null, namespace: string): AutheliaLocaleFile | undefined =>
+      locale === null
+        ? undefined
+        : input.locales.files.find((f) => f.locale === locale && f.namespace === namespace);
     for (const namespace of AUTHELIA_FORCED_NAMESPACES) {
       const english = fileOf('en', namespace);
       // Without Authelia's English there is nothing to force: the vhost's
