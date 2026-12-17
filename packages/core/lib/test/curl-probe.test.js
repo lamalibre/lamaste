@@ -277,6 +277,9 @@ const dir = mkdtempSync(path.join(tmpdir(), 'curl-probe-'));
  *   connection open, sending nothing, for 15 s, and exits 0 itself.
  * - `forged`: offers protocol names with line breaks in them, writing
  *   lines of its own into the listener's trace, and presents no certificate.
+ * - `lock<N>`: as strict, and once only (a `<file>.locked` marker), as its
+ *   Nth probe run ends, makes the probe's working directory read-only
+ *   (0500): the next run's own files cannot be written.
  */
 function standInCurl(mode, first = 'curl 8.18.0 (x) libcurl/8.18.0 OpenSSL/3.5.5') {
   const file = path.join(dir, `curl-${mode}-${Math.random().toString(16).slice(2)}`);
@@ -289,6 +292,15 @@ const args = process.argv.slice(2);
 if (args[0] === '-V') { console.log(${JSON.stringify(first)}); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(`${file}.calls`)}, JSON.stringify(args) + '\\n');
 const mode = ${JSON.stringify(mode)};
+if (mode.startsWith('lock') && args.includes('--cacert')) {
+  const runs = fs.readFileSync(${JSON.stringify(`${file}.calls`)}, 'utf8').split('\\n')
+    .filter((line) => line.includes('--cacert')).length;
+  const marker = ${JSON.stringify(`${file}.locked`)};
+  if (runs === Number(mode.slice(4)) && !fs.existsSync(marker)) {
+    const dir = require('node:path').dirname(args[args.indexOf('--cert') + 1]);
+    process.on('exit', () => { fs.writeFileSync(marker, dir); fs.chmodSync(dir, 0o500); });
+  }
+}
 if (mode === 'never') process.exit(60);
 if (mode === 'hold' && args.includes('--cacert')) {
   // Hands a connection to the listener over to a process of its own that
@@ -491,7 +503,7 @@ test('a client that writes lines into the trace through its protocol names fails
   }
 });
 
-test('a listener on a Node before 20.4 refuses to run: the probe fails, never degrades', async () => {
+test('a listener on a Node before 20.4 refuses to run: an environment problem, refused, never degraded', async () => {
   const older = listenerFor(
     () => true,
     (source) => source.replace("process.versions.node.split('.')", "'20.3.1'.split('.')"),
@@ -500,9 +512,11 @@ test('a listener on a Node before 20.4 refuses to run: the probe fails, never de
     timeoutMs: NO_HANG_MS,
     listenerFor: older,
   });
-  assert.equal(result.problem, 'probe_failed');
+  assert.equal(result.problem, 'probe_environment');
+  assert.match(result.refusal, /not a finding about curl/);
   for (const outcome of result.outcomes) {
     assert.match(outcome.failure, /NODE_BEFORE_20_4/);
+    assert.equal(outcome.environment, true);
   }
 });
 
@@ -920,3 +934,70 @@ test('probe directories a crash left are swept: only old ones, only real directo
   ]);
   assert.ok(existsSync(elsewhere), 'a link is never followed');
 });
+
+// ---------------------------------------------------------------------------
+// A run that cannot take place: an environment problem, refused, not kept
+// ---------------------------------------------------------------------------
+
+/** The arguments of each probe run (with --cacert) a stand-in recorded. */
+const probeRunsOf = (file) => argsOf(file).filter((args) => args.includes('--cacert'));
+
+test('a listener that ends before it listens: probe_environment, curl never run against it', async () => {
+  const strict = standInCurl('strict');
+  const ends = listenerFor(isVerify13, (source) => `process.exit(9);\n${source}`);
+  const result = await probeCurlWithListener(strict, { timeoutMs: NO_HANG_MS, listenerFor: ends });
+  assert.equal(result.problem, 'probe_environment', JSON.stringify(result.outcomes));
+  assert.match(result.refusal, /the listener ended before listening/);
+  const run = result.outcomes.find((o) => isVerify13(o.kind, o.protocol));
+  assert.equal(run.environment, true);
+  assert.equal(run.curlExit, null);
+  assert.equal(probeRunsOf(strict).length, 3, 'the other three runs only');
+});
+
+test('a listener that does not listen in time: probe_environment', async () => {
+  const strict = standInCurl('strict');
+  const silent = listenerFor(isVerify13, (source) =>
+    source.replace("server.listen(0, '127.0.0.1',", "if (false) server.listen(0, '127.0.0.1',"),
+  );
+  const result = await probeCurlWithListener(strict, { timeoutMs: 1500, listenerFor: silent });
+  assert.equal(result.problem, 'probe_environment', JSON.stringify(result.outcomes));
+  assert.match(result.refusal, /the listener did not start/);
+});
+
+test(
+  "a run's own files that cannot be written — the listener's trace, the control run's CA — are probe_environment, never cached",
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    // lock1: the directory turns read-only as the TLS 1.2 verify run ends,
+    // so the TLS 1.3 verify run's trace file cannot be made. lock2: as the
+    // TLS 1.3 verify run ends, so the first control run's CA cannot be written.
+    for (const [mode, where] of [
+      ['lock1', /making the listener's trace file in .*: EACCES/],
+      ['lock2', /writing the control run's CA in .*: EACCES/],
+    ]) {
+      const curl = standInCurl(mode);
+      const state = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+      resetCurlTlsVerdicts();
+      try {
+        await assert.rejects(
+          assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS }),
+          (err) =>
+            err instanceof CurlTlsRefusedError &&
+            where.test(err.message) &&
+            /not a finding about curl/.test(err.message),
+          mode,
+        );
+      } finally {
+        chmodSync(readFileSync(`${curl}.locked`, 'utf8'), 0o700);
+      }
+      const runsBefore = probeRunsOf(curl).length;
+      assert.ok(
+        !existsSync(path.join(state, 'curl-verdicts.json')),
+        `${mode}: nothing kept on disk`,
+      );
+      // Not kept in memory either: the next call probes again, and passes.
+      await assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS });
+      assert.equal(probeRunsOf(curl).length, runsBefore + 4, mode);
+    }
+  },
+);

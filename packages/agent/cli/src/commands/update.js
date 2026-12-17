@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { Listr } from 'listr2';
 import chalk from 'chalk';
 import {
@@ -65,15 +66,18 @@ export async function runUpdate({ label }) {
             );
             return;
           }
-          const { rewritten, reenabled, restarted } = outcome;
-          if (!rewritten) {
+          const { rewritten, reenabled, restarted, backup } = outcome;
+          if (!rewritten && !reenabled && !restarted) {
             task.skip('Panel unit is current');
             return;
           }
           task.output = [
-            'Panel unit rewritten',
+            rewritten ? 'Panel unit rewritten' : 'Panel unit current; finishing its last refresh',
             reenabled ? 'enabled into default.target' : null,
             restarted ? 'panel restarting' : null,
+            backup
+              ? `your edits are kept in ${backup} (put customisation in a drop-in, ${path.basename(backup, '.bak')}.d/*.conf)`
+              : null,
           ]
             .filter(Boolean)
             .join('; ');

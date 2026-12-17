@@ -102,6 +102,17 @@ export interface CurlProbeOutcome {
   readonly curlExit: number | null;
   /** Why the run itself failed (listener, timeout), or null. */
   readonly failure: string | null;
+  /**
+   * The run could not take place for a reason of its environment, before
+   * curl was run: a file of the run could not be written (a read-only or
+   * full file system), or the listener could not start (spawning it
+   * failed, it ended or reported an error before listening, it did not
+   * listen in time, its Node lacks what it needs). Such a probe is
+   * `probe_environment`: refused, not kept. A listener that ends once curl
+   * is connected is not this: that run's evidence is spoiled
+   * (`probe_failed`).
+   */
+  readonly environment?: boolean | undefined;
 }
 
 /** Why a curl is refused, by its probe outcomes; null when it verifies in the handshake. */
@@ -679,10 +690,23 @@ async function probeOnce(
   // Marks the listener's own lines in its trace; known to no client.
   const nonce = randomBytes(16).toString('hex');
   // verify: another certificate as curl's only CA; control: the listener's own.
+  const notRun = (failure: string): CurlProbeOutcome => ({
+    kind,
+    protocol,
+    handshakeSeen: false,
+    certificatePresented: false,
+    curlExit: null,
+    failure,
+    environment: true,
+  });
   let ca = files.anchor;
   if (kind === 'control') {
     ca = path.join(dir, `control-${protocol}.pem`);
-    await writeFile(ca, server.certPem, { mode: 0o600, flag: 'wx' });
+    try {
+      await writeFile(ca, server.certPem, { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      return notRun(`writing the control run's CA in ${dir}: ${errorText(err)}`);
+    }
   }
   // OpenSSL writes the trace to the listener's stderr with plain write(2),
   // not through Node's stream. A pipe there is non-blocking by the time the
@@ -692,19 +716,34 @@ async function probeOnce(
   // goes unseen, and the control run refuses a sound curl. A regular file
   // never refuses a write.
   const tracePath = path.join(dir, `trace-${kind}-${protocol}.txt`);
-  const traceFile = await open(tracePath, 'wx', 0o600);
+  let traceFile;
+  try {
+    traceFile = await open(tracePath, 'wx', 0o600);
+  } catch (err) {
+    return notRun(`making the listener's trace file in ${dir}: ${errorText(err)}`);
+  }
   let listener: ReturnType<typeof spawn>;
   try {
     listener = spawn(process.execPath, ['-e', listenerFor(kind, protocol)], {
       stdio: ['pipe', 'pipe', traceFile.fd],
       env: {},
     });
+  } catch (err) {
+    return notRun(`starting the listener: ${errorText(err)}`);
   } finally {
     await traceFile.close();
   }
+  // A failed spawn is reported as an 'error' event (and no 'exit').
+  let spawnError: string | null = null;
+  listener.once('error', (err) => {
+    spawnError = `starting the listener: ${errorText(err)}`;
+  });
   const stdin = listener.stdin;
   const stdout = listener.stdout;
-  if (!stdin || !stdout) throw new Error('the listener has no stdin or stdout');
+  if (!stdin || !stdout) {
+    listener.kill('SIGKILL');
+    return notRun('the listener has no stdin or stdout');
+  }
   let out = '';
   stdout.on('data', (c: Buffer) => (out += c.toString()));
   // Only a listener that exited 0 closed every connection it accepted (see
@@ -754,7 +793,9 @@ async function probeOnce(
     };
   };
   let timer: NodeJS.Timeout | undefined;
+  let listening = false;
   try {
+    stdin.on('error', () => {});
     stdin.write(
       `${JSON.stringify({ cert: server.certPem, key: server.keyPem, protocol, nonce })}\n`,
     );
@@ -767,8 +808,10 @@ async function probeOnce(
       };
       stdout.on('data', check);
       listener.once('exit', () => reject(new Error('the listener ended before listening')));
+      listener.once('error', () => reject(new Error(spawnError ?? 'the listener did not start')));
     });
     clearTimeout(timer);
+    listening = true;
     const { file, args } = curlCommand(curl, probeArgs(port, ca, files, timeoutMs));
     const curlExit = await exitOf(spawn(file, args, { stdio: 'ignore' }), timeoutMs + 2_000);
     // The listener exits once every connection it accepted has closed: only
@@ -788,6 +831,9 @@ async function probeOnce(
     return await result(curlExit, null);
   } catch (err) {
     clearTimeout(timer);
+    // Before the listener listened, curl never ran: the run did not take
+    // place, for a reason of this machine.
+    if (!listening) return notRun(spawnError ?? errorText(err));
     return await result(null, err instanceof Error ? err.message : String(err));
   } finally {
     listener.kill('SIGKILL');
@@ -1082,7 +1128,23 @@ async function probeResolved(
         );
       }
     }
-    const problem = curlProbeVerdict(outcomes);
+    // A curl seen presenting its certificate is a finding whatever else
+    // happened; otherwise a run that could not take place makes the whole
+    // probe an environment problem — refused, not kept.
+    const verdict = curlProbeVerdict(outcomes);
+    const notRunOutcome = outcomes.find((o) => o.environment === true);
+    if (verdict !== 'certificate_presented' && notRunOutcome !== undefined) {
+      const detail = notRunOutcome.failure ?? 'a run could not take place';
+      return {
+        curlPath,
+        version,
+        outcomes,
+        libraries,
+        problem: 'probe_environment',
+        refusal: curlProbeRefusal('probe_environment', curlPath, version, detail),
+      };
+    }
+    const problem = verdict;
     const verify = outcomes.filter((o) => o.kind === 'verify');
     const detail =
       problem === 'unexpected_exit'
@@ -1100,7 +1162,10 @@ async function probeResolved(
       refusal: problem === null ? null : curlProbeRefusal(problem, curlPath, version, detail),
     };
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // Best effort: a directory that cannot be removed now (its file system
+    // gone read-only, its mode changed) is swept by a later probe of the
+    // same state directory once it is old (sweepStaleProbeDirs).
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
