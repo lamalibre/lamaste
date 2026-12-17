@@ -146,7 +146,7 @@ person has signed in).
   of Authelia, at every minute tick before its rewrite (one that installs the guard leaves the rendering after it
   nothing to find), and on the bearer path; planning forgets nothing — so a token the backend may have seen is
   unknown when replayed. A projection that cannot be parsed — read as Gatekeeper reads it (core `parseNativeAppsProjection`) — counts as
-  empty and is written anew. So does one another version wrote, after a downgrade: until the full write after
+  empty and is written anew. So does a projection another version wrote, after a downgrade: until the full write after
   Authelia's rendering, the narrowed write admits no client (fail closed), and if that rendering fails no native
   client signs anyone in until the next one succeeds. The tokens of waiting clients are forgotten before either
   write, so a failed write skips nothing. Gatekeeper's

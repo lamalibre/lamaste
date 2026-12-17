@@ -1265,6 +1265,71 @@ test('Gatekeeper’s projection that cannot be parsed blocks no rendering: kept 
   }
 });
 
+test('the narrowed write reads the projection as Gatekeeper does: an entry it would refuse is not kept', async () => {
+  const file = path.join(stateDir, 'native-apps.json');
+  await lib.syncOidcClients(quiet);
+  const current = JSON.parse(await readFile(file, 'utf-8'));
+  const entry = current.clients.find((c) => c.clientId === CLIENT);
+  assert.ok(entry);
+  const others = current.clients.filter((c) => c.clientId !== CLIENT);
+  const cases = {
+    // Two answers to "whose client is this host's mobile client".
+    'a host and kind listed twice': [entry, { ...entry, clientId: 'lamaste-native-twin' }],
+    // The same client listed twice.
+    'a client listed twice': [entry, entry],
+    // A host not under its domain.
+    'a host not under its domain': [{ ...entry, domain: 'elsewhere.test' }],
+  };
+  try {
+    for (const [name, listed] of Object.entries(cases)) {
+      await writeFile(file, JSON.stringify({ ...current, clients: [...others, ...listed] }));
+      failProvider = true;
+      await assert.rejects(lib.syncOidcClients(quiet));
+      const narrowed = JSON.parse(await readFile(file, 'utf-8')).clients;
+      assert.ok(!narrowed.some((c) => c.clientId === CLIENT), name);
+      failProvider = false;
+    }
+  } finally {
+    failProvider = false;
+    await lib.syncOidcClients(quiet);
+  }
+});
+
+test('a waiting client’s tokens are forgotten before Gatekeeper’s projection is written: a write that fails skips nothing', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  const vhosts = new Map();
+  lib.setNativeVhostDepsForTests({ readInstalledVhost: async (n) => vhosts.get(n) ?? null });
+  const file = path.join(stateDir, 'native-apps.json');
+  const saved = await readFile(file, 'utf-8');
+  try {
+    const issued = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+    vhosts.set(
+      name,
+      nginx.renderTunnelVhost(
+        'public',
+        TUNNEL.fqdn,
+        D,
+        8080,
+        `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+      ).config,
+    );
+    // The projection cannot be read (EISDIR): both writes fail.
+    await rm(file);
+    await mkdir(file);
+    await assert.rejects(lib.syncOidcClients(quiet));
+    assert.deepEqual(await lib.liveAccessToken(sha(issued.access_token), TUNNEL_CLIENT, 'ayse'), {
+      ok: false,
+      reason: 'unknown',
+    });
+  } finally {
+    lib.setNativeVhostDepsForTests(null);
+    await rm(file, { recursive: true, force: true });
+    await writeFile(file, saved, { mode: 0o600 });
+    await lib.syncOidcClients(quiet);
+  }
+});
+
 test('a client projected at another hostname is not kept by the narrowed write while Authelia fails', async () => {
   const file = path.join(stateDir, 'native-apps.json');
   await lib.syncOidcClients(quiet);
@@ -1303,31 +1368,31 @@ test('resolving one client reads only its own tunnel’s vhost, and a site’s n
   const SECOND = { id: 'tunnel-second', fqdn: `second.${D}` };
   const tunnels = await lib.readTunnels();
   const first = tunnels.find((t) => t.id === TUNNEL.id);
-  await lib.writeTunnels([
-    ...tunnels,
-    {
-      ...first,
-      id: SECOND.id,
-      subdomain: 'second',
-      fqdn: SECOND.fqdn,
-      userSurface: { routes: [] },
-    },
-  ]);
   const db = await lib.getStateDb();
-  const row = db.prepare('SELECT * FROM native_clients WHERE client_id = ?').get(TUNNEL_CLIENT);
-  const second = { ...row, client_id: 'lamaste-native-second', host_id: SECOND.id };
-  const columns = Object.keys(second);
-  db.prepare(
-    `INSERT INTO native_clients (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
-  ).run(...columns.map((c) => second[c]));
   const reads = [];
-  lib.setNativeVhostDepsForTests({
-    readInstalledVhost: async (n) => {
-      reads.push(n);
-      return null;
-    },
-  });
   try {
+    await lib.writeTunnels([
+      ...tunnels,
+      {
+        ...first,
+        id: SECOND.id,
+        subdomain: 'second',
+        fqdn: SECOND.fqdn,
+        userSurface: { routes: [] },
+      },
+    ]);
+    const row = db.prepare('SELECT * FROM native_clients WHERE client_id = ?').get(TUNNEL_CLIENT);
+    const second = { ...row, client_id: 'lamaste-native-second', host_id: SECOND.id };
+    const columns = Object.keys(second);
+    db.prepare(
+      `INSERT INTO native_clients (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+    ).run(...columns.map((c) => second[c]));
+    lib.setNativeVhostDepsForTests({
+      readInstalledVhost: async (n) => {
+        reads.push(n);
+        return null;
+      },
+    });
     await lib.findResolvedNativeClient(TUNNEL_CLIENT);
     assert.deepEqual(reads, [(await import('../src/lib/nginx.js')).appVhostName(TUNNEL.fqdn)]);
     reads.length = 0;
