@@ -12,6 +12,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import {
   appendFileSync,
   chmodSync,
+  existsSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -44,6 +45,16 @@ import { LISTENER, probeCurlWithListener } from '../dist/curl-probe.js';
 const CASES = JSON.parse(
   readFileSync(new URL('./fixtures/curl-probe-cases.json', import.meta.url), 'utf8'),
 ).cases;
+
+/**
+ * The probe's budget in the tests that assert an outcome other than a
+ * timeout: only a guard against a hang. A failure the test expects has the
+ * lowest priority (`failure ?? ended ?? incomplete`), so under a loaded
+ * runner a short budget (the probe's default 10 s for the listener's start,
+ * curl and the listener's close) could run out first and report a timeout
+ * instead. Tests of the timeout path keep short budgets.
+ */
+const NO_HANG_MS = 60_000;
 
 test('curlProbeVerdict: the shared cases', () => {
   assert.ok(CASES.length >= 10);
@@ -258,6 +269,8 @@ const dir = mkdtempSync(path.join(tmpdir(), 'curl-probe-'));
  *   and behaves as strict over TLS 1.2 (a first TLS 1.3-only connection
  *   fails there);
  * - `never`: exits 60 without connecting.
+ * - `hold`: connects to the listener through a process that holds the
+ *   connection open, sending nothing, for 15 s, and exits 0 itself.
  * - `forged`: offers protocol names with line breaks in them, writing
  *   lines of its own into the listener's trace, and presents no certificate.
  */
@@ -273,6 +286,21 @@ if (args[0] === '-V') { console.log(${JSON.stringify(first)}); process.exit(0); 
 fs.appendFileSync(${JSON.stringify(`${file}.calls`)}, JSON.stringify(args) + '\\n');
 const mode = ${JSON.stringify(mode)};
 if (mode === 'never') process.exit(60);
+if (mode === 'hold' && args.includes('--cacert')) {
+  // Hands a connection to the listener over to a process of its own that
+  // holds it open and sends nothing: it outlives the probe's budget, exits
+  // once the listener closes the connection (15 s at most), and its pid is
+  // recorded so the test can make sure it is gone.
+  const target = new URL(args[args.length - 1]);
+  const holder = require('node:child_process').spawn(
+    process.execPath,
+    ['-e', \`const s = require('node:net').connect(\${target.port}, '\${target.hostname}', () => process.stdout.write('held')); s.on('close', () => process.exit(0)); s.on('error', () => process.exit(0)); setTimeout(() => process.exit(0), 15000);\`],
+    { detached: true, stdio: ['ignore', 'pipe', 'ignore'] },
+  );
+  fs.appendFileSync(${JSON.stringify(`${file}.holders`)}, holder.pid + '\\n');
+  holder.stdout.once('data', () => { holder.unref(); process.exit(0); });
+  return;
+}
 const url = new URL(args[args.length - 1]);
 if (!args.includes('--cacert')) {
   require('node:net').connect(Number(url.port), url.hostname).on('error', () => process.exit(7));
@@ -326,7 +354,7 @@ const callsOf = (file) => argsOf(file).length;
 const PER_PROBE = process.platform === 'linux' ? 5 : 4;
 
 test('probeCurl: a curl that presents its certificate is refused, naming the fix', async () => {
-  const result = await probeCurl(standInCurl('leaky'));
+  const result = await probeCurl(standInCurl('leaky'), { timeoutMs: NO_HANG_MS });
   assert.equal(result.problem, 'certificate_presented');
   for (const outcome of result.outcomes) {
     assert.equal(outcome.handshakeSeen, true);
@@ -340,7 +368,7 @@ test('probeCurl: a curl that presents its certificate is refused, naming the fix
 });
 
 test('probeCurl: a curl that verifies passes, and its control runs saw it present', async () => {
-  const strict = await probeCurl(standInCurl('strict'));
+  const strict = await probeCurl(standInCurl('strict'), { timeoutMs: NO_HANG_MS });
   assert.equal(strict.problem, null, JSON.stringify(strict.outcomes));
   assert.equal(strict.refusal, null);
   const kinds = strict.outcomes.map((o) => `${o.kind} ${o.protocol} ${o.certificatePresented}`);
@@ -368,7 +396,7 @@ test(
     // Slowness is not what this checks: a generous timeout, so only a lost
     // trace line can fail it.
     const results = await Promise.all(
-      [...strict, ...leaky].map((curl) => probeCurl(curl, { timeoutMs: 60_000 })),
+      [...strict, ...leaky].map((curl) => probeCurl(curl, { timeoutMs: NO_HANG_MS })),
     );
     results.forEach((result, i) => {
       const expected = i < strict.length ? null : 'certificate_presented';
@@ -394,7 +422,8 @@ const isVerify13 = (kind, protocol) => kind === 'verify' && protocol === 'TLSv1.
 test('a listener that dies before the client answered: the run fails, never passes', async () => {
   const leaky13 = standInCurl('leaky13');
   // With listeners that live, the curl is seen presenting its certificate.
-  assert.equal((await probeCurl(leaky13)).problem, 'certificate_presented');
+  const alive = await probeCurl(leaky13, { timeoutMs: NO_HANG_MS });
+  assert.equal(alive.problem, 'certificate_presented', JSON.stringify(alive.outcomes));
   // The TLS 1.3 verify listener kills itself once it has derived its keys:
   // after its flight, before it reads the client's Certificate. Its trace
   // shows a handshake, no certificate, and curl exits 60. Judged by the
@@ -405,7 +434,7 @@ test('a listener that dies before the client answered: the run fails, never pass
       "server.on('tlsClientError', () => {}); server.on('keylog', () => process.kill(process.pid, 'SIGKILL'));",
     ),
   );
-  const result = await probeCurlWithListener(leaky13, { timeoutMs: 10_000, listenerFor: dies });
+  const result = await probeCurlWithListener(leaky13, { timeoutMs: NO_HANG_MS, listenerFor: dies });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   const run = result.outcomes.find((o) => isVerify13(o.kind, o.protocol));
   assert.equal(run.certificatePresented, false);
@@ -417,7 +446,10 @@ test('a listener that exits other than 0 is a failed run, even after a whole han
   const exits1 = listenerFor(isVerify13, (source) =>
     source.replace('process.exit(closed ? 0 : 5)', 'process.exit(closed ? 1 : 5)'),
   );
-  const result = await probeCurlWithListener(strict, { timeoutMs: 10_000, listenerFor: exits1 });
+  const result = await probeCurlWithListener(strict, {
+    timeoutMs: NO_HANG_MS,
+    listenerFor: exits1,
+  });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   assert.match(
     result.outcomes.find((o) => isVerify13(o.kind, o.protocol)).failure,
@@ -436,7 +468,10 @@ test("a trace that stops before a connection's end is a failed run", async () =>
       "server.on('tlsClientError', () => {}); server.once('keylog', () => { const fs = require('node:fs'); fs.closeSync(2); fs.openSync('/dev/null', 'w'); });",
     ),
   );
-  const result = await probeCurlWithListener(strict, { timeoutMs: 10_000, listenerFor: truncates });
+  const result = await probeCurlWithListener(strict, {
+    timeoutMs: NO_HANG_MS,
+    listenerFor: truncates,
+  });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   assert.match(
     result.outcomes.find((o) => isVerify13(o.kind, o.protocol)).failure,
@@ -445,7 +480,7 @@ test("a trace that stops before a connection's end is a failed run", async () =>
 });
 
 test('a client that writes lines into the trace through its protocol names fails the run', async () => {
-  const result = await probeCurl(standInCurl('forged'), { timeoutMs: 10_000 });
+  const result = await probeCurl(standInCurl('forged'), { timeoutMs: NO_HANG_MS });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   for (const outcome of result.outcomes.filter((o) => o.kind === 'verify')) {
     assert.match(outcome.failure, /a control character, a space or DEL/);
@@ -458,7 +493,7 @@ test('a listener on a Node before 20.4 refuses to run: the probe fails, never de
     (source) => source.replace("process.versions.node.split('.')", "'20.3.1'.split('.')"),
   );
   const result = await probeCurlWithListener(standInCurl('strict'), {
-    timeoutMs: 10_000,
+    timeoutMs: NO_HANG_MS,
     listenerFor: older,
   });
   assert.equal(result.problem, 'probe_failed');
@@ -545,20 +580,65 @@ test("the listener never selects a protocol name of the client's", async () => {
 });
 
 test('probeCurl: a curl that exits otherwise or never connects is refused', async () => {
-  assert.equal((await probeCurl(standInCurl('exit35'))).problem, 'unexpected_exit');
+  assert.equal(
+    (await probeCurl(standInCurl('exit35'), { timeoutMs: NO_HANG_MS })).problem,
+    'unexpected_exit',
+  );
   // Linux reads the shared objects first: a curl that never connects fails there.
   assert.equal(
-    (await probeCurl(standInCurl('never'))).problem,
+    (await probeCurl(standInCurl('never'), { timeoutMs: NO_HANG_MS })).problem,
     process.platform === 'linux' ? 'probe_failed' : 'no_handshake',
   );
-  const missing = await probeCurl(path.join(dir, 'no-such-curl'));
+  const missing = await probeCurl(path.join(dir, 'no-such-curl'), { timeoutMs: NO_HANG_MS });
   assert.equal(missing.problem, 'probe_failed');
   assert.match(missing.refusal, /Could not establish/);
 });
 
+test('probeCurl: a step that does not finish within the budget fails the probe: probe_failed, never a pass', async (t) => {
+  const hold = standInCurl('hold');
+  const holders = () =>
+    existsSync(`${hold}.holders`)
+      ? readFileSync(`${hold}.holders`, 'utf8').split('\n').filter(Boolean).map(Number)
+      : [];
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      if (err.code === 'ESRCH') return false;
+      throw err;
+    }
+  };
+  // Whatever happens, no holder outlives the test.
+  t.after(() => {
+    for (const pid of holders()) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch (err) {
+        if (err.code !== 'ESRCH') throw err;
+      }
+    }
+  });
+  const started = Date.now();
+  const result = await probeCurl(hold, { timeoutMs: 1_000 });
+  assert.equal(result.problem, 'probe_failed');
+  assert.match(result.refusal, /did not finish reading the connection in time/);
+  const verify = result.outcomes.filter((o) => o.kind === 'verify');
+  assert.ok(verify.length > 0 && verify.every((o) => o.failure !== null), JSON.stringify(verify));
+  // Four runs of about a second each, well inside the holder's 15 s.
+  assert.ok(Date.now() - started < 12_000, `took ${Date.now() - started} ms`);
+  // Each holder left when its listener closed the connection.
+  assert.ok(holders().length > 0, 'the stand-in recorded its holders');
+  const deadline = Date.now() + 5_000;
+  while (holders().some(alive) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(holders().filter(alive), [], 'no holder is alive after the probe');
+});
+
 test('every probe call runs curl with -q first: no .curlrc applies', async () => {
   const strict = standInCurl('strict');
-  await probeCurl(strict);
+  await probeCurl(strict, { timeoutMs: NO_HANG_MS });
   const calls = argsOf(strict);
   assert.equal(calls.length, PER_PROBE);
   for (const args of calls) assert.equal(args[0], '-q', JSON.stringify(args));
@@ -567,7 +647,7 @@ test('every probe call runs curl with -q first: no .curlrc applies', async () =>
 test('curlCommand / VerifiedCurl: the resolved path, -q first', async () => {
   resetCurlTlsVerdicts();
   const strict = standInCurl('strict');
-  const verified = await assertCurlVerifiesInHandshake(strict);
+  const verified = await assertCurlVerifiesInHandshake(strict, { timeoutMs: NO_HANG_MS });
   assert.equal(verified.path, realpathSync(strict));
   assert.deepEqual(verified.command(['-s', 'https://x/']), {
     file: realpathSync(strict),
@@ -590,9 +670,15 @@ test('the PATH is resolved on every call: a different curl first on it is probed
   const saved = process.env.PATH;
   try {
     process.env.PATH = `${binA}${path.delimiter}${saved}`;
-    assert.equal((await assertCurlVerifiesInHandshake()).path, realpathSync(strict));
+    assert.equal(
+      (await assertCurlVerifiesInHandshake('curl', { timeoutMs: NO_HANG_MS })).path,
+      realpathSync(strict),
+    );
     process.env.PATH = `${binB}${path.delimiter}${saved}`;
-    await assert.rejects(assertCurlVerifiesInHandshake(), CurlTlsRefusedError);
+    await assert.rejects(
+      assertCurlVerifiesInHandshake('curl', { timeoutMs: NO_HANG_MS }),
+      CurlTlsRefusedError,
+    );
   } finally {
     process.env.PATH = saved;
   }
@@ -604,53 +690,53 @@ test('verdicts are kept per binary: rechecked on every call, on disk (0600) only
   resetCurlTlsVerdicts();
   const leaky = standInCurl('leaky');
   await assert.rejects(
-    assertCurlVerifiesInHandshake(leaky, { stateDir: state }),
+    assertCurlVerifiesInHandshake(leaky, { stateDir: state, timeoutMs: NO_HANG_MS }),
     (err) => err instanceof CurlTlsRefusedError && err.code === 'curl_verifies_after_handshake',
   );
   assert.equal(callsOf(leaky), PER_PROBE);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   // This process again: the verdict in memory, no probe.
   await assert.rejects(
-    assertCurlVerifiesInHandshake(leaky, { stateDir: state }),
+    assertCurlVerifiesInHandshake(leaky, { stateDir: state, timeoutMs: NO_HANG_MS }),
     CurlTlsRefusedError,
   );
   assert.equal(callsOf(leaky), PER_PROBE);
   // Another process (memory forgotten): the kept verdict, no probe.
   resetCurlTlsVerdicts();
   await assert.rejects(
-    assertCurlVerifiesInHandshake(leaky, { stateDir: state }),
+    assertCurlVerifiesInHandshake(leaky, { stateDir: state, timeoutMs: NO_HANG_MS }),
     CurlTlsRefusedError,
   );
   assert.equal(callsOf(leaky), PER_PROBE);
   // The same binary changed (mtime, size), memory kept: rechecked, probed again.
   appendFileSync(leaky, '\n// changed\n');
   await assert.rejects(
-    assertCurlVerifiesInHandshake(leaky, { stateDir: state }),
+    assertCurlVerifiesInHandshake(leaky, { stateDir: state, timeoutMs: NO_HANG_MS }),
     CurlTlsRefusedError,
   );
   assert.equal(callsOf(leaky), 2 * PER_PROBE);
 
   const strict = standInCurl('strict');
-  await assertCurlVerifiesInHandshake(strict, { stateDir: state });
+  await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
   resetCurlTlsVerdicts();
-  await assertCurlVerifiesInHandshake(strict, { stateDir: state });
+  await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
   assert.equal(callsOf(strict), PER_PROBE);
 
   // Not definite: refused in this process (for the TTL), probed again by the next.
   const never = standInCurl('never');
   await assert.rejects(
-    assertCurlVerifiesInHandshake(never, { stateDir: state }),
+    assertCurlVerifiesInHandshake(never, { stateDir: state, timeoutMs: NO_HANG_MS }),
     CurlTlsRefusedError,
   );
   const neverCalls = callsOf(never);
   await assert.rejects(
-    assertCurlVerifiesInHandshake(never, { stateDir: state }),
+    assertCurlVerifiesInHandshake(never, { stateDir: state, timeoutMs: NO_HANG_MS }),
     CurlTlsRefusedError,
   );
   assert.equal(callsOf(never), neverCalls);
   resetCurlTlsVerdicts();
   await assert.rejects(
-    assertCurlVerifiesInHandshake(never, { stateDir: state }),
+    assertCurlVerifiesInHandshake(never, { stateDir: state, timeoutMs: NO_HANG_MS }),
     CurlTlsRefusedError,
   );
   assert.equal(callsOf(never), 2 * neverCalls);
@@ -664,7 +750,7 @@ test('a kept verdict is trusted for an hour, and only from a file of this user n
   const file = path.join(state, 'curl-verdicts.json');
   resetCurlTlsVerdicts();
   const strict = standInCurl('strict');
-  await assertCurlVerifiesInHandshake(strict, { stateDir: state });
+  await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
   assert.equal(callsOf(strict), PER_PROBE);
   assert.equal(CURL_VERDICT_TTL_MS, 60 * 60 * 1000);
 
@@ -673,13 +759,13 @@ test('a kept verdict is trusted for an hour, and only from a file of this user n
   for (const entry of Object.values(kept.entries)) entry.checkedAt -= CURL_VERDICT_TTL_MS + 1000;
   writeFileSync(file, JSON.stringify(kept), { mode: 0o600 });
   resetCurlTlsVerdicts();
-  await assertCurlVerifiesInHandshake(strict, { stateDir: state });
+  await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
   assert.equal(callsOf(strict), 2 * PER_PROBE);
 
   // A kept file others may write is not read.
   resetCurlTlsVerdicts();
   chmodSync(file, 0o620);
-  await assertCurlVerifiesInHandshake(strict, { stateDir: state });
+  await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
   assert.equal(callsOf(strict), 3 * PER_PROBE);
 });
 
@@ -702,7 +788,7 @@ test('sharedObjectsOfMaps: the mapped shared objects, once each', () => {
 });
 
 test("this machine's curl: the verdict CI expects of this runner", async (t) => {
-  const result = await probeCurl('curl');
+  const result = await probeCurl('curl', { timeoutMs: NO_HANG_MS });
   const expected = process.env.LAMASTE_EXPECT_CURL_PROBE;
   t.diagnostic(
     `curl probe: ${result.curlPath} ${result.version.split('\n', 1)[0]} → ${result.problem ?? 'verifies in the handshake'}`,

@@ -1009,10 +1009,13 @@ async function probeResolved(
   }
 }
 
+/** The budget of each step of a probe unless a caller names one. */
+const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
+
 /** Probe `curl` (a name on the PATH, or a path). Never cached. */
 export async function probeCurl(
   curl = 'curl',
-  { timeoutMs = 10_000 }: { timeoutMs?: number } = {},
+  { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS }: { timeoutMs?: number } = {},
 ): Promise<CurlProbeResult> {
   return probeCurlWithListener(curl, { timeoutMs, listenerFor: theListener });
 }
@@ -1135,10 +1138,16 @@ const verdicts = new Map<string, KeptVerdict>();
 /** Probes in flight, by binary key, so concurrent calls share one. */
 const probing = new Map<string, Promise<KeptVerdict>>();
 
-/** Where to keep verdicts between processes. */
+/** Where to keep verdicts between processes, and how long a probe may take. */
 export interface CurlVerdictOptions {
   /** A directory only this user writes (mode 0700), e.g. the agent's state directory. */
   readonly stateDir?: string;
+  /**
+   * The budget of each step of a probe, as {@link probeCurl}'s (default
+   * 10 000 ms): a step that does not finish in it fails the probe, which is
+   * then a refusal (`probe_failed`), never a pass.
+   */
+  readonly timeoutMs?: number;
 }
 
 async function probeAndKeep(
@@ -1146,8 +1155,9 @@ async function probeAndKeep(
   version: string,
   key: string,
   file: string | null,
+  timeoutMs: number,
 ): Promise<KeptVerdict> {
-  const result = await probeResolved(curlPath, version, 10_000);
+  const result = await probeResolved(curlPath, version, timeoutMs);
   const verdict: KeptVerdict = {
     refusal: result.refusal,
     checkedAt: Date.now(),
@@ -1187,15 +1197,16 @@ export async function assertCurlVerifiesInHandshake(
   curl = 'curl',
   options: CurlVerdictOptions = {},
 ): Promise<VerifiedCurl> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   let curlPath: string;
   let version: string;
   let key: string;
   try {
     curlPath = await resolveCurlBinary(curl);
-    version = await runCapture(curlPath, ['-V'], 10_000);
+    version = await runCapture(curlPath, ['-V'], timeoutMs);
     key = await binaryKey(curlPath, version);
   } catch (err) {
-    const refusal = (await probeCurl(curl)).refusal;
+    const refusal = (await probeCurl(curl, { timeoutMs })).refusal;
     throw new CurlTlsRefusedError(
       refusal ?? `Could not check ${curl}: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -1216,7 +1227,9 @@ export async function assertCurlVerifiesInHandshake(
   if (!verdict) {
     let pending = probing.get(key);
     if (!pending) {
-      pending = probeAndKeep(curlPath, version, key, file).finally(() => probing.delete(key));
+      pending = probeAndKeep(curlPath, version, key, file, timeoutMs).finally(() =>
+        probing.delete(key),
+      );
       probing.set(key, pending);
     }
     verdict = await pending;

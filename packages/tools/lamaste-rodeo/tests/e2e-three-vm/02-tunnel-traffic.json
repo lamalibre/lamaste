@@ -3,7 +3,7 @@
   "meta": {
     "number": 2,
     "name": "Tunnel Traffic",
-    "suite": "e2e",
+    "suite": "e2e-three-vm",
     "description": "02 — Tunnel Traffic (Three-VM)",
     "deps": [],
     "requires": ["multipass", "curl", "jq"]
