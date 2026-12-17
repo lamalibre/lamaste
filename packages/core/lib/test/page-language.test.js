@@ -179,9 +179,13 @@ const RIGHT_TO_LEFT_SCRIPTS = new Set(['Adlm', 'Arab', 'Hebr', 'Nkoo', 'Rohg', '
 
 /** `'rtl'` or `'ltr'`: `Intl.Locale`'s text info where Node has it, and the lists above in every case. */
 function textDirection(tag) {
-  const locale = new Intl.Locale(tag).maximize();
+  const given = new Intl.Locale(tag);
+  const locale = given.maximize();
   const info = typeof locale.getTextInfo === 'function' ? locale.getTextInfo() : locale.textInfo;
   if (info?.direction === 'rtl') return 'rtl';
+  // A script the tag names decides (sd-Deva is written left to right); the
+  // language's usual direction only when it names none.
+  if (given.script) return RIGHT_TO_LEFT_SCRIPTS.has(given.script) ? 'rtl' : 'ltr';
   if (RIGHT_TO_LEFT_LANGUAGES.has(locale.language)) return 'rtl';
   if (locale.script && RIGHT_TO_LEFT_SCRIPTS.has(locale.script)) return 'rtl';
   return 'ltr';
@@ -191,7 +195,9 @@ test('a right-to-left language is recognised', () => {
   for (const tag of ['ar', 'fa', 'he', 'ur', 'ps', 'yi', 'az-Arab']) {
     assert.equal(textDirection(tag), 'rtl', tag);
   }
-  for (const tag of ['en', 'tr', 'az', 'de']) assert.equal(textDirection(tag), 'ltr', tag);
+  for (const tag of ['en', 'tr', 'az', 'de', 'sd-Deva', 'ks-Deva']) {
+    assert.equal(textDirection(tag), 'ltr', tag);
+  }
 });
 
 test('every page language is data: a tag, a name, a date locale, two plural forms, Authelia’s tables', () => {
