@@ -45,6 +45,16 @@ const CASES = JSON.parse(
   readFileSync(new URL('./fixtures/curl-probe-cases.json', import.meta.url), 'utf8'),
 ).cases;
 
+/**
+ * The probe's budget in the tests that assert an outcome other than a
+ * timeout: only a guard against a hang. A failure the test expects has the
+ * lowest priority (`failure ?? ended ?? incomplete`), so under a loaded
+ * runner a short budget (the probe's default 10 s for the listener's start,
+ * curl and the listener's close) could run out first and report a timeout
+ * instead. Tests of the timeout path keep short budgets.
+ */
+const NO_HANG_MS = 60_000;
+
 test('curlProbeVerdict: the shared cases', () => {
   assert.ok(CASES.length >= 10);
   for (const { name, outcomes, problem } of CASES) {
@@ -326,7 +336,7 @@ const callsOf = (file) => argsOf(file).length;
 const PER_PROBE = process.platform === 'linux' ? 5 : 4;
 
 test('probeCurl: a curl that presents its certificate is refused, naming the fix', async () => {
-  const result = await probeCurl(standInCurl('leaky'));
+  const result = await probeCurl(standInCurl('leaky'), { timeoutMs: NO_HANG_MS });
   assert.equal(result.problem, 'certificate_presented');
   for (const outcome of result.outcomes) {
     assert.equal(outcome.handshakeSeen, true);
@@ -340,7 +350,7 @@ test('probeCurl: a curl that presents its certificate is refused, naming the fix
 });
 
 test('probeCurl: a curl that verifies passes, and its control runs saw it present', async () => {
-  const strict = await probeCurl(standInCurl('strict'));
+  const strict = await probeCurl(standInCurl('strict'), { timeoutMs: NO_HANG_MS });
   assert.equal(strict.problem, null, JSON.stringify(strict.outcomes));
   assert.equal(strict.refusal, null);
   const kinds = strict.outcomes.map((o) => `${o.kind} ${o.protocol} ${o.certificatePresented}`);
@@ -394,7 +404,10 @@ const isVerify13 = (kind, protocol) => kind === 'verify' && protocol === 'TLSv1.
 test('a listener that dies before the client answered: the run fails, never passes', async () => {
   const leaky13 = standInCurl('leaky13');
   // With listeners that live, the curl is seen presenting its certificate.
-  assert.equal((await probeCurl(leaky13)).problem, 'certificate_presented');
+  assert.equal(
+    (await probeCurl(leaky13, { timeoutMs: NO_HANG_MS })).problem,
+    'certificate_presented',
+  );
   // The TLS 1.3 verify listener kills itself once it has derived its keys:
   // after its flight, before it reads the client's Certificate. Its trace
   // shows a handshake, no certificate, and curl exits 60. Judged by the
@@ -405,7 +418,7 @@ test('a listener that dies before the client answered: the run fails, never pass
       "server.on('tlsClientError', () => {}); server.on('keylog', () => process.kill(process.pid, 'SIGKILL'));",
     ),
   );
-  const result = await probeCurlWithListener(leaky13, { timeoutMs: 10_000, listenerFor: dies });
+  const result = await probeCurlWithListener(leaky13, { timeoutMs: NO_HANG_MS, listenerFor: dies });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   const run = result.outcomes.find((o) => isVerify13(o.kind, o.protocol));
   assert.equal(run.certificatePresented, false);
@@ -417,7 +430,10 @@ test('a listener that exits other than 0 is a failed run, even after a whole han
   const exits1 = listenerFor(isVerify13, (source) =>
     source.replace('process.exit(closed ? 0 : 5)', 'process.exit(closed ? 1 : 5)'),
   );
-  const result = await probeCurlWithListener(strict, { timeoutMs: 10_000, listenerFor: exits1 });
+  const result = await probeCurlWithListener(strict, {
+    timeoutMs: NO_HANG_MS,
+    listenerFor: exits1,
+  });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   assert.match(
     result.outcomes.find((o) => isVerify13(o.kind, o.protocol)).failure,
@@ -436,7 +452,10 @@ test("a trace that stops before a connection's end is a failed run", async () =>
       "server.on('tlsClientError', () => {}); server.once('keylog', () => { const fs = require('node:fs'); fs.closeSync(2); fs.openSync('/dev/null', 'w'); });",
     ),
   );
-  const result = await probeCurlWithListener(strict, { timeoutMs: 10_000, listenerFor: truncates });
+  const result = await probeCurlWithListener(strict, {
+    timeoutMs: NO_HANG_MS,
+    listenerFor: truncates,
+  });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   assert.match(
     result.outcomes.find((o) => isVerify13(o.kind, o.protocol)).failure,
@@ -445,7 +464,7 @@ test("a trace that stops before a connection's end is a failed run", async () =>
 });
 
 test('a client that writes lines into the trace through its protocol names fails the run', async () => {
-  const result = await probeCurl(standInCurl('forged'), { timeoutMs: 10_000 });
+  const result = await probeCurl(standInCurl('forged'), { timeoutMs: NO_HANG_MS });
   assert.equal(result.problem, 'probe_failed', JSON.stringify(result.outcomes));
   for (const outcome of result.outcomes.filter((o) => o.kind === 'verify')) {
     assert.match(outcome.failure, /a control character, a space or DEL/);
@@ -458,7 +477,7 @@ test('a listener on a Node before 20.4 refuses to run: the probe fails, never de
     (source) => source.replace("process.versions.node.split('.')", "'20.3.1'.split('.')"),
   );
   const result = await probeCurlWithListener(standInCurl('strict'), {
-    timeoutMs: 10_000,
+    timeoutMs: NO_HANG_MS,
     listenerFor: older,
   });
   assert.equal(result.problem, 'probe_failed');
@@ -545,7 +564,10 @@ test("the listener never selects a protocol name of the client's", async () => {
 });
 
 test('probeCurl: a curl that exits otherwise or never connects is refused', async () => {
-  assert.equal((await probeCurl(standInCurl('exit35'))).problem, 'unexpected_exit');
+  assert.equal(
+    (await probeCurl(standInCurl('exit35'), { timeoutMs: NO_HANG_MS })).problem,
+    'unexpected_exit',
+  );
   // Linux reads the shared objects first: a curl that never connects fails there.
   assert.equal(
     (await probeCurl(standInCurl('never'))).problem,
