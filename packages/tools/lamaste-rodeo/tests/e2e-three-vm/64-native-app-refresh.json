@@ -3,7 +3,7 @@
   "meta": {
     "number": 64,
     "name": "Native app: refresh tokens and grants",
-    "suite": "e2e",
+    "suite": "e2e-three-vm",
     "description": "64 — Native app: refresh tokens and grants (Three-VM)",
     "deps": [],
     "requires": ["multipass", "curl", "jq", "node", "npm", "tar", "perl", "openssl"]
