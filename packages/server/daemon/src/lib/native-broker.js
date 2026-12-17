@@ -25,7 +25,10 @@
  * token within 30 seconds of its rotation gets the same answer again (R8),
  * after that it is a reuse that ends the grant; Authelia's 5xx while it is
  * up end the grant on the third (R9). Rate limits apply to native requests
- * only (R16).
+ * only (R16). A refusal of the person — their standing failed at a code
+ * exchange or a refresh — is still `invalid_grant`, with the extension
+ * member `lamaste_error: "not_permitted"` so the app can say so instead of
+ * signing in again.
  *
  * Nothing about a token is stored but its SHA-256; nothing about a request
  * is logged but metadata.
@@ -35,6 +38,8 @@ import http from 'node:http';
 
 import {
   NATIVE_REFRESH_GRACE_MS,
+  NATIVE_REFUSAL_MEMBER,
+  NATIVE_REFUSAL_NOT_PERMITTED,
   isLamasteUsername,
   isNativeClientId,
   nativeAudience,
@@ -224,13 +229,21 @@ async function revokeAtAuthelia(domain, clientId, refreshToken, logger) {
 
 const NO_STORE = Object.freeze({ 'cache-control': 'no-store', pragma: 'no-cache' });
 
-/** An OAuth error answer (RFC 6749 §5.2). */
-function oauthError(status, error, description, extraHeaders = {}) {
+/**
+ * An OAuth error answer (RFC 6749 §5.2). `extraMembers` are extension
+ * members of the error object, vendor-prefixed (§8.2); a client ignores the
+ * ones it does not know.
+ */
+function oauthError(status, error, description, extraHeaders = {}, extraMembers = {}) {
   return {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8', ...NO_STORE, ...extraHeaders },
     body: Buffer.from(
-      JSON.stringify(description ? { error, error_description: description } : { error }),
+      JSON.stringify({
+        error,
+        ...(description ? { error_description: description } : {}),
+        ...extraMembers,
+      }),
     ),
   };
 }
@@ -241,6 +254,29 @@ const invalidGrant = () =>
     'invalid_grant',
     'The refresh token or authorization code is invalid, expired or revoked.',
   );
+/**
+ * The person may not use this application: their standing failed. Still
+ * `invalid_grant`, so a generic client restarts the sign-in at worst, with
+ * {@link NATIVE_REFUSAL_MEMBER} telling a Lamaste-aware app to say so
+ * instead.
+ */
+const notPermitted = () =>
+  oauthError(
+    400,
+    'invalid_grant',
+    'This person may not use this application.',
+    {},
+    { [NATIVE_REFUSAL_MEMBER]: NATIVE_REFUSAL_NOT_PERMITTED },
+  );
+
+/**
+ * The refusal for a failed standing: {@link notPermitted} when it was the
+ * person (`standing:*`), plain {@link invalidGrant} when it was the client
+ * or its host (`client_disabled`, `host_deleted`).
+ */
+const standingRefusal = (reason) =>
+  typeof reason === 'string' && reason.startsWith('standing:') ? notPermitted() : invalidGrant();
+
 const invalidClient = (basic) =>
   oauthError(
     401,
@@ -615,7 +651,7 @@ async function codeExchange(req, domain, params, clientId) {
       { clientId, reason: standing.reason, ...(user ? { user: `user:${user.userId}` } : {}) },
       'Native sign-in refused',
     );
-    return oauthError(400, 'invalid_grant', 'This person may not use this application.');
+    return standingRefusal(standing.reason);
   }
   const grant = await createNativeGrant({
     clientId,
@@ -628,8 +664,9 @@ async function codeExchange(req, domain, params, clientId) {
     accessExpiresAt: claims.expiresAt,
   });
   if (!grant) {
+    // The person stopped being active after their standing was read.
     await revokeAtAuthelia(domain, clientId, refreshToken, req.logger);
-    return oauthError(400, 'invalid_grant', 'This person may not use this application.');
+    return notPermitted();
   }
   await recordAuditBestEffort(
     {
@@ -705,7 +742,7 @@ async function refresh(req, domain, params, clientId, refreshToken, known) {
   );
   if (standing.ok === false) {
     await revokeNativeGrants({ grantId: seen.grantId }, standing.reason, { logger: req.logger });
-    return invalidGrant();
+    return standingRefusal(standing.reason);
   }
   if (standing.ok !== true) return unavailable();
 
@@ -802,7 +839,10 @@ async function graceRefusal(grant, clientId, domain, logger) {
   if (expiry) return end(expiry);
   const ctx = await standingContext({ checkHostGrant: false });
   const standing = await nativeStanding(grant.userId, client, ctx);
-  if (standing.ok === false) return end(standing.reason);
+  if (standing.ok === false) {
+    await revokeNativeGrants({ grantId: grant.grantId }, standing.reason, { logger });
+    return standingRefusal(standing.reason);
+  }
   if (standing.ok !== true) return unavailable();
   return null;
 }

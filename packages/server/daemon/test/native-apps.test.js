@@ -21,7 +21,11 @@ import yaml from 'js-yaml';
 import http from 'node:http';
 import { readdir } from 'node:fs/promises';
 
-import { normalizeIdentityBlock } from '@lamalibre/lamaste';
+import {
+  NATIVE_REFUSAL_MEMBER,
+  NATIVE_REFUSAL_NOT_PERMITTED,
+  normalizeIdentityBlock,
+} from '@lamalibre/lamaste';
 import { createCallerAssertionVerifier, createSignInEventsHandler } from '@lamalibre/lamaste/agent';
 
 import { createFakeAutheliaStorage } from './fake-authelia-storage.js';
@@ -232,6 +236,13 @@ async function signIn(username, { clientId = CLIENT, deviceName, scope } = {}) {
 
 const refreshWith = (token, clientId = CLIENT) =>
   broker('token', { grant_type: 'refresh_token', refresh_token: token, client_id: clientId });
+
+/** The broker's refusal of the person (standing failed): `invalid_grant` and the member. */
+const NOT_PERMITTED_BODY = Object.freeze({
+  error: 'invalid_grant',
+  error_description: 'This person may not use this application.',
+  [NATIVE_REFUSAL_MEMBER]: NATIVE_REFUSAL_NOT_PERMITTED,
+});
 
 const sha = (token) => crypto.createHash('sha256').update(token).digest('hex');
 const audits = (action) => lib.listAudit({ action, limit: 200 });
@@ -715,13 +726,14 @@ test('a sign-in without offline_access, or by someone without standing, makes no
   const revokedBefore = issuer.revoked.length;
   const refused = await signIn('zeynep');
   assert.equal(refused.statusCode, 400);
-  assert.equal(refused.json().error, 'invalid_grant');
+  assert.deepEqual(refused.json(), NOT_PERMITTED_BODY, 'the person refused, said so');
   assert.equal(issuer.revoked.length, revokedBefore + 1, 'the refresh token revoked at Authelia');
   assert.deepEqual(await lib.listNativeGrants({ userId: await idOf('zeynep') }), []);
 
   // mehmet has a role on nx but not the restricted tunnel's grant.
   const noGrant = await signIn('mehmet', { clientId: TUNNEL_CLIENT });
   assert.equal(noGrant.statusCode, 400);
+  assert.deepEqual(noGrant.json(), NOT_PERMITTED_BODY);
   // ayse holds it.
   assert.equal((await signIn('ayse', { clientId: TUNNEL_CLIENT })).statusCode, 200);
 });
@@ -1095,6 +1107,109 @@ test('disabling a client ends its grants and takes it out of Authelia and the pr
   );
   const bad = await call('PATCH', `/api/native-apps/${CLIENT}`, { idleDays: 200 });
   assert.equal(bad.statusCode, 400);
+});
+
+test('a refusal of the person carries lamaste_error; a bad code, a spent or unknown token, a disabled client do not', async () => {
+  assert.equal(NATIVE_REFUSAL_MEMBER, 'lamaste_error');
+  assert.equal(NATIVE_REFUSAL_NOT_PERMITTED, 'not_permitted');
+  const db = await lib.getStateDb();
+  const setStatus = (username, status) =>
+    db.prepare('UPDATE directory_users SET status = ? WHERE username = ?').run(status, username);
+
+  // A code Authelia does not know: its answer as it came, no member.
+  const badCode = await broker('token', {
+    grant_type: 'authorization_code',
+    code: 'never-issued',
+    client_id: CLIENT,
+    redirect_uri: `https://${SITE.fqdn}/oauth/callback`,
+    code_verifier: 'v'.repeat(43),
+  });
+  assert.equal(badCode.statusCode, 400);
+  assert.deepEqual(badCode.json(), { error: 'invalid_grant' });
+
+  // An unknown refresh token: the broker's own invalid_grant, no member.
+  const unknown = await refreshWith('never-issued-either');
+  assert.equal(unknown.statusCode, 400);
+  assert.equal(unknown.json().error, 'invalid_grant');
+  assert.equal(NATIVE_REFUSAL_MEMBER in unknown.json(), false);
+
+  // The person stops being active between the standing and the grant
+  // (Gatekeeper asked for the restricted host's holders meanwhile): no
+  // grant, the tokens revoked at Authelia, the person refused.
+  gatekeeper.state.beforeRequest = async (method, apiPath) => {
+    if (method !== 'GET' || !apiPath.includes('resourceType=tunnel')) return;
+    gatekeeper.state.beforeRequest = null;
+    setStatus('ayse', 'disabled');
+  };
+  const revokedBefore = issuer.revoked.length;
+  try {
+    const raced = await signIn('ayse', { clientId: TUNNEL_CLIENT });
+    assert.equal(gatekeeper.state.beforeRequest, null, 'the race was played');
+    assert.equal(raced.statusCode, 400, raced.body);
+    assert.deepEqual(raced.json(), NOT_PERMITTED_BODY);
+    assert.equal(issuer.revoked.length, revokedBefore + 1, 'the refresh token revoked');
+  } finally {
+    gatekeeper.state.beforeRequest = null;
+    setStatus('ayse', 'active');
+  }
+
+  // At a refresh, a standing the broker finds failed: the grant ends, and
+  // the person is refused the same way.
+  const issued = (await signIn('ali')).json();
+  const grantId = (await lib.findRefreshToken(sha(issued.refresh_token))).grant.grantId;
+  setStatus('ali', 'disabled');
+  try {
+    const refused = await refreshWith(issued.refresh_token);
+    assert.equal(refused.statusCode, 400);
+    assert.deepEqual(refused.json(), NOT_PERMITTED_BODY);
+    assert.equal((await lib.getNativeGrant(grantId)).revokedReason, 'standing:disabled');
+    // That token again: a grant already ended, plain invalid_grant.
+    const after = await refreshWith(issued.refresh_token);
+    assert.equal(after.statusCode, 400);
+    assert.equal(NATIVE_REFUSAL_MEMBER in after.json(), false);
+  } finally {
+    setStatus('ali', 'active');
+  }
+
+  // A spent token within its grace window, the person no longer active:
+  // no grace answer, the person refused.
+  const first = (await signIn('ali')).json();
+  assert.equal((await refreshWith(first.refresh_token)).statusCode, 200);
+  setStatus('ali', 'disabled');
+  try {
+    const graced = await refreshWith(first.refresh_token);
+    assert.equal(graced.statusCode, 400);
+    assert.deepEqual(graced.json(), NOT_PERMITTED_BODY);
+    const { grant } = await lib.findRefreshToken(sha(first.refresh_token));
+    assert.equal(grant.revokedReason, 'standing:disabled');
+  } finally {
+    setStatus('ali', 'active');
+  }
+
+  // A spent token after its window is a reuse: plain invalid_grant.
+  const spent = (await signIn('ali')).json();
+  assert.equal((await refreshWith(spent.refresh_token)).statusCode, 200);
+  db.prepare('UPDATE native_refresh_tokens SET grace_until = ? WHERE sha256 = ?').run(
+    Date.now() - 1,
+    sha(spent.refresh_token),
+  );
+  const reuse = await refreshWith(spent.refresh_token);
+  assert.equal(reuse.statusCode, 400);
+  assert.equal(NATIVE_REFUSAL_MEMBER in reuse.json(), false);
+
+  // A disabled client is not the person: plain invalid_grant at refresh.
+  const other = (await signIn('ali')).json();
+  db.prepare('UPDATE native_clients SET enabled = 0 WHERE client_id = ?').run(CLIENT);
+  try {
+    const clientOff = await refreshWith(other.refresh_token);
+    assert.equal(clientOff.statusCode, 400);
+    assert.equal(clientOff.json().error, 'invalid_grant');
+    assert.equal(NATIVE_REFUSAL_MEMBER in clientOff.json(), false);
+    const { grant } = await lib.findRefreshToken(sha(other.refresh_token));
+    assert.equal(grant.revokedReason, 'client_disabled');
+  } finally {
+    db.prepare('UPDATE native_clients SET enabled = 1 WHERE client_id = ?').run(CLIENT);
+  }
 });
 
 test('a deleted host takes its client with it (host_deleted)', async () => {

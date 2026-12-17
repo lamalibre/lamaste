@@ -113,6 +113,24 @@ export const NATIVE_CLIENT_GRANT_TYPES = Object.freeze([
  */
 export const NATIVE_REFRESH_GRACE_MS = 30_000;
 
+/**
+ * The extension member of the broker's token-endpoint error object that
+ * tells a native app why it was refused (RFC 6749 §5.2 allows members a
+ * client does not know, and §8.2 asks unregistered ones to carry a vendor
+ * prefix). The `error` itself stays `invalid_grant`, a code every OAuth
+ * client understands.
+ */
+export const NATIVE_REFUSAL_MEMBER = 'lamaste_error';
+
+/**
+ * The value of {@link NATIVE_REFUSAL_MEMBER} when the broker refused the
+ * person, not the code or token: at a code exchange, or at a refresh, the
+ * person's standing failed (not active, not a member of the host's domain,
+ * no role on the host, no grant of a restricted host). The app shows "you
+ * may not use this app" and does not start a sign-in again on its own.
+ */
+export const NATIVE_REFUSAL_NOT_PERMITTED = 'not_permitted';
+
 // ---------------------------------------------------------------------------
 // Redirect paths
 // ---------------------------------------------------------------------------
