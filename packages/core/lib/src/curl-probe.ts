@@ -1128,12 +1128,16 @@ async function probeResolved(
         );
       }
     }
-    // A curl seen presenting its certificate is a finding whatever else
-    // happened; otherwise a run that could not take place makes the whole
-    // probe an environment problem — refused, not kept.
-    const verdict = curlProbeVerdict(outcomes);
+    // A definite finding about curl — its certificate seen presented, or a
+    // verify run that took place and showed no handshake or another exit —
+    // stands whatever else happened, and is kept: a curl cannot hide its own
+    // finding behind a later run its environment kept from taking place.
+    // Otherwise such a run makes the whole probe an environment problem —
+    // refused, not kept.
     const notRunOutcome = outcomes.find((o) => o.environment === true);
-    if (verdict !== 'certificate_presented' && notRunOutcome !== undefined) {
+    const verdict =
+      notRunOutcome === undefined ? curlProbeVerdict(outcomes) : definiteFinding(outcomes);
+    if (verdict === null && notRunOutcome !== undefined) {
       const detail = notRunOutcome.failure ?? 'a run could not take place';
       return {
         curlPath,
@@ -1145,7 +1149,7 @@ async function probeResolved(
       };
     }
     const problem = verdict;
-    const verify = outcomes.filter((o) => o.kind === 'verify');
+    const verify = outcomes.filter((o) => o.kind === 'verify' && o.environment !== true);
     const detail =
       problem === 'unexpected_exit'
         ? `exit ${verify.map((o) => `${o.protocol} ${String(o.curlExit)}`).join(', ')}`
@@ -1167,6 +1171,24 @@ async function probeResolved(
     // same state directory once it is old (sweepStaleProbeDirs).
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/**
+ * The finding about curl itself among outcomes some of which did not take
+ * place: a certificate presented in a verify run, else the first verify
+ * run that ran to its end (no failure) without a handshake
+ * (`no_handshake`) or with another exit than curl's verification failure
+ * (`unexpected_exit`); null when there is none.
+ */
+function definiteFinding(outcomes: readonly CurlProbeOutcome[]): CurlProbeProblem | null {
+  const verify = outcomes.filter((o) => o.kind === 'verify');
+  if (verify.some((o) => o.certificatePresented)) return 'certificate_presented';
+  for (const run of verify) {
+    if (run.environment === true || run.failure !== null) continue;
+    if (!run.handshakeSeen) return 'no_handshake';
+    if (run.curlExit !== CURL_PEER_FAILED_VERIFICATION) return 'unexpected_exit';
+  }
+  return null;
 }
 
 /** The budget of each step of a probe unless a caller names one. */

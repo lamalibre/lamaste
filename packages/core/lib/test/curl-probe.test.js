@@ -279,7 +279,8 @@ const dir = mkdtempSync(path.join(tmpdir(), 'curl-probe-'));
  *   lines of its own into the listener's trace, and presents no certificate.
  * - `lock<N>`: as strict, and once only (a `<file>.locked` marker), as its
  *   Nth probe run ends, makes the probe's working directory read-only
- *   (0500): the next run's own files cannot be written.
+ *   (0500): the next run's own files cannot be written. `<mode>+lock<N>`:
+ *   `<mode>`'s behaviour, and the same lock.
  */
 function standInCurl(mode, first = 'curl 8.18.0 (x) libcurl/8.18.0 OpenSSL/3.5.5') {
   const file = path.join(dir, `curl-${mode}-${Math.random().toString(16).slice(2)}`);
@@ -291,12 +292,14 @@ const tls = require('node:tls');
 const args = process.argv.slice(2);
 if (args[0] === '-V') { console.log(${JSON.stringify(first)}); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(`${file}.calls`)}, JSON.stringify(args) + '\\n');
-const mode = ${JSON.stringify(mode)};
-if (mode.startsWith('lock') && args.includes('--cacert')) {
+const lockAt = /(?:^|\\+)lock(\\d+)$/.exec(${JSON.stringify(mode)})?.[1];
+const base = ${JSON.stringify(mode)}.split('+')[0];
+const mode = base.startsWith('lock') ? 'strict' : base;
+if (lockAt !== undefined && args.includes('--cacert')) {
   const runs = fs.readFileSync(${JSON.stringify(`${file}.calls`)}, 'utf8').split('\\n')
     .filter((line) => line.includes('--cacert')).length;
   const marker = ${JSON.stringify(`${file}.locked`)};
-  if (runs === Number(mode.slice(4)) && !fs.existsSync(marker)) {
+  if (runs === Number(lockAt) && !fs.existsSync(marker)) {
     const dir = require('node:path').dirname(args[args.indexOf('--cert') + 1]);
     process.on('exit', () => { fs.writeFileSync(marker, dir); fs.chmodSync(dir, 0o500); });
   }
@@ -998,6 +1001,63 @@ test(
       // Not kept in memory either: the next call probes again, and passes.
       await assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS });
       assert.equal(probeRunsOf(curl).length, runsBefore + 4, mode);
+    }
+  },
+);
+
+test(
+  'a definite finding stands when a later run cannot take place, and is kept as such: certificate_presented, no_handshake, unexpected_exit',
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    const said = (problem) =>
+      problem === 'certificate_presented'
+        ? /presented a client certificate to a server it could not verify/
+        : new RegExp(`\\(${problem}`);
+    for (const [mode, problem] of [
+      // Presents its certificate in the first run (TLS 1.2), then the
+      // directory turns read-only.
+      ['leaky+lock1', 'certificate_presented'],
+      // Exits 60 without connecting in the first run: no handshake.
+      ['never+lock1', 'no_handshake'],
+      // Exits 35 where it should exit 60, in both verify runs; the first
+      // control run's files then cannot be written.
+      ['exit35+lock2', 'unexpected_exit'],
+    ]) {
+      const curl = standInCurl(mode);
+      const state = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+      resetCurlTlsVerdicts();
+      try {
+        await assert.rejects(
+          assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS }),
+          (err) =>
+            err instanceof CurlTlsRefusedError &&
+            said(problem).test(err.message) &&
+            !/not a finding about curl/.test(err.message),
+          mode,
+        );
+      } finally {
+        chmodSync(readFileSync(`${curl}.locked`, 'utf8'), 0o700);
+      }
+      // Kept as the gate keeps that finding when every run took place: a
+      // certificate presented on disk too, the others in memory only.
+      const file = path.join(state, 'curl-verdicts.json');
+      if (problem === 'certificate_presented') {
+        const refusals = Object.values(JSON.parse(readFileSync(file, 'utf8')).entries).map(
+          (e) => e.refusal,
+        );
+        assert.equal(refusals.length, 1, mode);
+        assert.match(refusals[0], said(problem), mode);
+      } else {
+        assert.equal(existsSync(file), false, mode);
+      }
+      // And in memory: the next call refuses without probing again.
+      const runsBefore = probeRunsOf(curl).length;
+      await assert.rejects(
+        assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS }),
+        (err) => err instanceof CurlTlsRefusedError && said(problem).test(err.message),
+        mode,
+      );
+      assert.equal(probeRunsOf(curl).length, runsBefore, `${mode}: no probe again`);
     }
   },
 );

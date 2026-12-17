@@ -8,7 +8,18 @@
  * needed by the CLI panel command.
  */
 
-import { writeFile, rename, mkdir, unlink, access, readFile, rm } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import {
+  writeFile,
+  rename,
+  mkdir,
+  unlink,
+  access,
+  readFile,
+  rm,
+  lstat,
+  readdir,
+} from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { execa } from 'execa';
@@ -315,10 +326,25 @@ WantedBy=${installTarget}
 }
 
 /**
- * Where a refresh records the steps a rewritten unit is still owed (its
- * re-enable, its restart) until they are done: the unit file is current from
- * the moment it is renamed in, so without this record a step that failed
- * would never be retried. In the agent's data directory, 0600.
+ * Where a refresh records the steps a rewritten unit is still owed until
+ * they are done: the unit file is current from the moment it is renamed in,
+ * so without this record a step that failed would never be retried. In the
+ * agent's data directory, 0600. Version 2:
+ *
+ * - `enable` — `{ expect }`: the unit is to be enabled anew (its boot
+ *   link follows the new `[Install]`, a stray link of an older one is
+ *   removed). `expect` is the unit's `is-enabled` answer when the record was
+ *   written (`enabled`). The steps never pass through another state — enable
+ *   first, then the stray links go — so a retry finds another answer only
+ *   when someone changed the unit's enablement since, a user's
+ *   `systemctl --user disable`, and then owes no enable.
+ * - `restart` — `{ invocation }`: the running panel is to be restarted, so
+ *   it takes the new sandbox; `invocation` is its systemd `InvocationID`
+ *   then. A panel running under another invocation was started after the
+ *   rewrite: the restart is done, however it came about. One inactive owes
+ *   none. The record is kept after a restart is launched (detached — it may
+ *   fail after this process has gone) until a refresh sees the new
+ *   invocation.
  *
  * @param {string} label
  */
@@ -326,38 +352,67 @@ function panelUnitPendingPath(label) {
   return path.join(agentDataDir(label), 'panel-unit-pending.json');
 }
 
-/** @returns {Promise<{ reenable: boolean, restart: boolean } | null>} */
+/**
+ * The steps a rewritten unit is still owed, or null for none. Only a regular
+ * file of this user that nobody else may write, of the shape
+ * {@link panelUnitPendingPath} describes, is read; anything else — a link,
+ * another owner, a file that does not parse, an older shape — owes nothing
+ * beyond what the unit's state shows now, and is never thrown.
+ *
+ * @returns {Promise<{ enable: { expect: string } | null, restart: { invocation: string } | null } | null>}
+ */
 async function readPanelUnitPending(label) {
-  let text;
+  const file = panelUnitPendingPath(label);
   try {
-    text = await readFile(panelUnitPendingPath(label), 'utf8');
-  } catch (err) {
-    if (err.code === 'ENOENT') return null;
-    throw err;
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
+    const info = await lstat(file);
+    if (!info.isFile() || (info.mode & 0o022) !== 0) return null;
+    if (typeof process.getuid === 'function' && info.uid !== process.getuid()) return null;
+    const parsed = JSON.parse(await readFile(file, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || parsed.v !== 2) return null;
+    const { enable, restart } = parsed;
+    const enableOk =
+      enable === null ||
+      (typeof enable === 'object' && typeof enable.expect === 'string' && enable.expect !== '');
+    const restartOk =
+      restart === null ||
+      (typeof restart === 'object' &&
+        typeof restart.invocation === 'string' &&
+        restart.invocation !== '');
+    if (!enableOk || !restartOk) return null;
+    return {
+      enable: enable && { expect: enable.expect },
+      restart: restart && { invocation: restart.invocation },
+    };
   } catch {
-    parsed = null;
+    return null;
   }
-  // A record that cannot be read owes every step: re-enabling an enabled
-  // unit and restarting a running panel are harmless, a missed one is not.
-  return {
-    reenable: parsed?.reenable !== false,
-    restart: parsed?.restart !== false,
-  };
 }
 
+/** Write `content` to `file` by rename, from a fresh temporary file only this call created. */
+async function writeFileAtomic(file, content, mode) {
+  const tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, content, { encoding: 'utf8', mode, flag: 'wx' });
+    await rename(tmp, file);
+  } catch (err) {
+    await rm(tmp, { force: true });
+    throw err;
+  }
+}
+
+/** Record what is still owed; with nothing owed, remove the record. */
 async function writePanelUnitPending(label, pending) {
   const file = panelUnitPendingPath(label);
+  if (pending.enable === null && pending.restart === null) {
+    await rm(file, { force: true });
+    return;
+  }
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp`;
-  await writeFile(tmp, `${JSON.stringify({ ...pending, at: new Date().toISOString() })}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  await rename(tmp, file);
+  await writeFileAtomic(
+    file,
+    `${JSON.stringify({ v: 2, ...pending, at: new Date().toISOString() })}\n`,
+    0o600,
+  );
 }
 
 /** @param {string[]} args */
@@ -384,9 +439,13 @@ async function systemctlAnswer(args) {
  * `restartPanelService`, safe from inside the panel daemon), so the
  * running daemon gets the new sandbox.
  *
- * Those steps are recorded before the new unit is renamed in and the record
- * removed once they are done, so a step that failed (a re-enable, a
- * restart) is retried by the next refresh although the file is current. A
+ * Those steps are recorded before the new unit is renamed in
+ * ({@link panelUnitPendingPath}), so a step that failed is retried by the
+ * next refresh although the file is current — a re-enable only while the
+ * unit's enablement is as it was (one a user disabled stays disabled), a
+ * restart only while the panel still runs under its invocation from before
+ * the rewrite (a restart launched but failed is launched again; one that
+ * took place is confirmed, and the record removed). A
  * unit that differs from what an earlier version wrote in more than those
  * fields was edited by hand: it is kept beside the new one as
  * `<unit>.bak`, and `backup` names it — customisation belongs in a drop-in
@@ -426,51 +485,128 @@ export async function refreshPanelServiceUnit(label, { restart = restartPanelSer
   if (content === desired) {
     const owed = await readPanelUnitPending(label);
     if (owed === null) return unchanged;
-    // A panel stopped since then starts with the current unit: no restart owed.
-    const stillActive = owed.restart && (await systemctlAnswer(['is-active', unit])) === 'active';
-    const done = await completePanelUnitSteps(label, unit, {
-      reenable: owed.reenable,
-      restart: stillActive,
+    const done = await completePanelUnitSteps(label, unit, owed, {
+      retry: true,
       restartPanel: restart,
     });
     return { rewritten: false, ...done, backup: null };
   }
 
-  const enabled = (await systemctlAnswer(['is-enabled', unit])) === 'enabled';
+  const enabledState = await systemctlAnswer(['is-enabled', unit]);
   const active = (await systemctlAnswer(['is-active', unit])) === 'active';
+  const runningAs = active ? await panelInvocation(unit) : '';
 
   let backup = null;
   if (!earlierPanelSystemdUnits(label, port, agentdPath).includes(content)) {
     backup = `${filePath}.bak`;
-    const tmpBackup = `${backup}.tmp`;
-    await writeFile(tmpBackup, content, { encoding: 'utf8', mode: 0o600 });
-    await rename(tmpBackup, backup);
+    await writeFileAtomic(backup, content, 0o600);
   }
 
-  await writePanelUnitPending(label, { reenable: enabled, restart: active });
-  const tmp = filePath + '.tmp';
-  await writeFile(tmp, desired, { encoding: 'utf8', mode: 0o644 });
-  await rename(tmp, filePath);
-  const done = await completePanelUnitSteps(label, unit, {
-    reenable: enabled,
-    restart: active,
+  const owed = {
+    enable: enabledState === 'enabled' ? { expect: enabledState } : null,
+    // A running panel whose invocation cannot be read is restarted now and
+    // owes no confirmation: nothing would tell a later refresh it happened.
+    restart: active && runningAs !== '' ? { invocation: runningAs } : null,
+  };
+  await writePanelUnitPending(label, owed);
+  await writeFileAtomic(filePath, desired, 0o644);
+  const done = await completePanelUnitSteps(label, unit, owed, {
+    retry: false,
+    restartNow: active,
     restartPanel: restart,
   });
   return { rewritten: true, ...done, backup };
 }
 
 /**
- * The steps a rewritten unit is owed, then the record of them removed. A
- * step that throws leaves the record, so the next refresh retries them.
+ * Remove the links to the panel unit in the user unit directory's
+ * `*.wants/` and `*.requires/` directories other than `default.target`'s —
+ * the only target the unit's `[Install]` names. Only symbolic links named
+ * after the unit are touched.
  */
-async function completePanelUnitSteps(label, unit, { reenable, restart, restartPanel }) {
+async function removeStrayPanelLinks(label, unit) {
+  const unitDir = path.dirname(panelSystemdUnitPath(label));
+  let entries;
+  try {
+    entries = await readdir(unitDir, { withFileTypes: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') return;
+    throw err;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (!/\.(wants|requires)$/.test(entry.name) || entry.name === 'default.target.wants') continue;
+    const link = path.join(unitDir, entry.name, unit);
+    let info;
+    try {
+      info = await lstat(link);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (info.isSymbolicLink()) await unlink(link);
+  }
+}
+
+/** The panel's systemd `InvocationID` (a new one at each start), or '' when it has none. */
+async function panelInvocation(unit) {
+  return systemctlAnswer(['show', '--property=InvocationID', '--value', unit]);
+}
+
+/**
+ * The steps a rewritten unit is owed, the record kept current after each
+ * one, so a step that throws leaves exactly what is still owed for the
+ * next refresh. On a retry (`retry`), an enable is owed only while the
+ * unit's enablement is what the record expected, and a restart only while
+ * the panel runs under the invocation it ran under before the rewrite.
+ *
+ * @returns {Promise<{ reenabled: boolean, restarted: boolean }>}
+ */
+async function completePanelUnitSteps(
+  label,
+  unit,
+  owed,
+  { retry, restartNow = false, restartPanel },
+) {
+  const record = { enable: owed.enable, restart: owed.restart };
   await runUserSystemctl(['daemon-reload']);
-  // reenable = disable (removes every link to the unit, a stray
-  // multi-user.target.wants/ one included) + enable (per the new [Install]).
-  if (reenable) await runUserSystemctl(['reenable', unit]);
-  if (restart) await restartPanel(label);
-  await rm(panelUnitPendingPath(label), { force: true });
-  return { reenabled: reenable, restarted: restart };
+
+  let reenabled = false;
+  if (record.enable) {
+    if (retry && (await systemctlAnswer(['is-enabled', unit])) !== record.enable.expect) {
+      // Someone changed the unit's enablement since: theirs stands.
+      record.enable = null;
+    } else {
+      // enable links the unit per the new [Install]; then the links an older
+      // [Install] made elsewhere (a pre-4.3 unit's multi-user.target.wants/,
+      // a target a user manager does not have) go. The unit stays enabled
+      // throughout.
+      await runUserSystemctl(['enable', unit]);
+      await removeStrayPanelLinks(label, unit);
+      await runUserSystemctl(['daemon-reload']);
+      reenabled = true;
+      record.enable = null;
+    }
+    await writePanelUnitPending(label, record);
+  }
+
+  let restarted = false;
+  if (record.restart) {
+    const active = (await systemctlAnswer(['is-active', unit])) === 'active';
+    if (!active || (await panelInvocation(unit)) !== record.restart.invocation) {
+      // Stopped (it starts with the current unit), or started after the
+      // rewrite: no restart owed.
+      record.restart = null;
+    } else {
+      await restartPanel(label);
+      restarted = true;
+    }
+    await writePanelUnitPending(label, record);
+  } else if (restartNow) {
+    await restartPanel(label);
+    restarted = true;
+  }
+  return { reenabled, restarted };
 }
 
 async function writePanelSystemdUnit(content, label) {
