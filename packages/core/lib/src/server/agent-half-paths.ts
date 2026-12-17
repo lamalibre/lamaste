@@ -149,8 +149,12 @@ export type UserSurfaceRelayVerification =
        * hosting moving, a host disabled), or the relay unable to check any
        * request (its signing key missing or unusable, an assertion under a
        * key the panel does not hold). Any other assertion fault is 401
-       * `unauthenticated`, without a challenge: such a request did not come
-       * through the relay.
+       * `unauthenticated`, without a challenge: nginx streams a user-surface
+       * request to the panel (`proxy_request_buffering off`), so the panel
+       * checks the assertion moments after Gatekeeper signed it, however
+       * slow the upload — such a request did not come the way the relay
+       * sends one, and its credential was Gatekeeper's to check, not the
+       * panel's.
        */
       readonly unavailable?: boolean | undefined;
     };

@@ -594,13 +594,25 @@ const relayNonces = new NonceStore();
 /** The verification key of the relay signing key, by key id (the current key only). */
 const verifyKeys = new Map();
 
+/** @type {{ current(): Promise<{ kid: string, privateKey: import('node:crypto').KeyObject } | null> } | null} */
+let relaySignerForTests = null;
+/**
+ * Tests only: the signer whose key the panel verifies relay assertions with
+ * (null restores the relay's own). The relay's own signer creates a missing
+ * key, so only a stand-in can answer none.
+ */
+export function setRelaySignerForTests(signer) {
+  relaySignerForTests = signer;
+  verifyKeys.clear();
+}
+
 /**
  * The keys a relay assertion for the panel verifies with: the public half of
  * the relay signing key — the file Gatekeeper signs with — re-read when it
  * changes. Null when there is none; throws when it is unusable.
  */
 async function panelVerifyKeys() {
-  const key = await relaySigner.current();
+  const key = await (relaySignerForTests ?? relaySigner).current();
   if (!key) return null;
   if (!verifyKeys.has(key.kid)) {
     verifyKeys.clear();
@@ -661,10 +673,14 @@ export async function verifyUserSurfaceRelay(request) {
       return { ok: false, reason: result.reason, unavailable: true };
     }
     // Every other fault (missing, malformed, bad signature, another
-    // request's, expired, replayed): Gatekeeper signs each request nginx
-    // forwards, at once, and nginx never retries one — so the request did
-    // not come through the relay. 401 `unauthenticated`, no challenge: it
-    // presented no credential this listener could challenge.
+    // request's, expired, replayed): Gatekeeper signs the assertion when
+    // nginx has the request's headers, and nginx passes them on at once
+    // (`proxy_request_buffering off` — the body follows as it arrives), so
+    // the panel checks it within moments of its signing however slow an
+    // upload is; nginx never sends a request twice. Such a request did not
+    // come the way the relay sends one. 401 `unauthenticated`, no
+    // challenge: its credential (session or bearer token) was Gatekeeper's
+    // to check and is not passed here — nothing this listener could ask for.
     request.log.info({ reason: result.reason }, 'User-surface request without a valid assertion');
     return { ok: false, reason: result.reason };
   }

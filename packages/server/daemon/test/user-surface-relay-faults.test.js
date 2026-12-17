@@ -5,7 +5,10 @@
  * panel does not hold — is `unavailable` (503 with `Retry-After`: never the
  * caller's credential, so an app does not refresh in a loop); any other
  * fault (no assertion, a bad one, another request's, a replay) is 401
- * `unauthenticated`, without a challenge: it did not come through the relay.
+ * `unauthenticated`, without a challenge: nginx streams the request to the
+ * panel, which checks the assertion moments after Gatekeeper signed it, so
+ * such a request did not come the way the relay sends one. The panel's
+ * other "not available" 503s carry `Retry-After` too.
  */
 
 import { test, before, after } from 'node:test';
@@ -90,6 +93,25 @@ test('the relay’s signing key unusable: unavailable, for a bearer and a sessio
   await rm(file);
 });
 
+test('no relay signing key at all: unavailable, for a bearer and a session alike', async () => {
+  const signer = createRelaySigner(path.join(dir, 'relay-signing-key-other.json'), {
+    create: true,
+  });
+  const key = await signer.current();
+  lib.setRelaySignerForTests({ current: async () => null });
+  try {
+    for (const assertion of [undefined, assertionFor(key), assertionFor(key, { bearer: false })]) {
+      assert.deepEqual(await lib.verifyUserSurfaceRelay(request(assertion)), {
+        ok: false,
+        reason: 'relay_key_missing',
+        unavailable: true,
+      });
+    }
+  } finally {
+    lib.setRelaySignerForTests(null);
+  }
+});
+
 test('an assertion under a key the panel does not hold: unavailable', async () => {
   const other = await createRelaySigner(path.join(dir, 'other-key.json'), {
     create: true,
@@ -159,6 +181,50 @@ test('the forwarder: unavailable is 503 with Retry-After; any other relay fault 
       assert.equal(res.statusCode, 401, reason);
       assert.equal(res.headers['www-authenticate'], undefined, reason);
       assert.deepEqual(res.json(), { error: 'unauthenticated' }, reason);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('every other "not available" 503 of the panel carries Retry-After: the plugin down, the plugin not ready for its users', async () => {
+  let target;
+  let caller;
+  const app = Fastify({ logger: false });
+  await app.register(
+    async (scope) => {
+      await scope.register(userSurfacePlugin, {
+        verifyRelay: () => ({ ok: true, username: 'ayse', route: 'fx' }),
+        resolveTarget: () => target,
+        resolveUserCaller: () => caller,
+        originFor: () => null,
+      });
+    },
+    { prefix: '/api' },
+  );
+  await app.ready();
+  try {
+    // resolveTarget: the plugin disabled, not hosted, or its hosting down.
+    for (const reason of ['tunnel', 'app', 'disabled']) {
+      target = { kind: 'down', reason };
+      const res = await app.inject({ method: 'GET', url: URL });
+      assert.equal(res.statusCode, 503, reason);
+      assert.equal(res.headers['retry-after'], '30', reason);
+      assert.deepEqual(res.json(), { error: 'The plugin is not available right now' }, reason);
+    }
+    // resolveUserCaller: the plugin's directory not ready for its users.
+    target = { plugin: '@lamalibre/fx', port: 1 };
+    caller = { ok: false, status: 503, error: 'The plugin is not ready for its users yet' };
+    const notReady = await app.inject({ method: 'GET', url: URL });
+    assert.equal(notReady.statusCode, 503);
+    assert.equal(notReady.headers['retry-after'], '30');
+    assert.deepEqual(notReady.json(), { error: 'The plugin is not ready for its users yet' });
+    // A refusal of the user is no wait: no Retry-After.
+    for (const status of [403, 404]) {
+      caller = { ok: false, status, error: 'refused' };
+      const res = await app.inject({ method: 'GET', url: URL });
+      assert.equal(res.statusCode, status);
+      assert.equal(res.headers['retry-after'], undefined, String(status));
     }
   } finally {
     await app.close();
