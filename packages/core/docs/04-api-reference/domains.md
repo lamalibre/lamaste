@@ -278,6 +278,8 @@ The language every page a person meets on the domain speaks (design: `packages/c
 - **Lamaste's pages** carry their words as a JSON data block in the page; their one script and style stay the same text in every language and brand, so nginx keeps one CSP hash pair per page per release. The scripts never show an API's `error` text: they show their own words for its `code`, else for the status ([Invitations — refusal codes](invitations.md)).
 - **Plugins** translate their own UI; names that come from elsewhere — a plugin's display name and role labels, usernames, the brand's name — are shown as they are.
 
+**Adding a language** is data in core alone — the catalogue, its name and date locale, Authelia's supplement for it and the pinned fixtures; serverd, Gatekeeper, the panel, the CLI and the desktop follow `PAGE_LANGUAGES`. The files to touch and what to verify (Authelia's coverage of the language, its plural forms, rodeo spec 56): [Page Language — Adding a page language](../page-language-design.md#adding-a-page-language).
+
 ### `PUT /api/domains/:name/language`
 
 `{ "language": "tr" }`, or `{ "language": null }` to clear it. The domain's rendering, its auth vhost and Gatekeeper's projection (`domains.json`, an optional `language` per domain) follow in the same operation; Authelia is neither re-rendered nor restarted. A pending domain takes a language too: its vhost has it from the activation. **200** `{ domain, changed, warnings? }` — `changed: false` for the language it has. `warnings` (`{ step, message }`) when a part could not follow — `gatekeeper` (the projection), `render` (the rendering), `vhost` (nginx refused the rewrite); the language is saved and the panel retries every minute.
