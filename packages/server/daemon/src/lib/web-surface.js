@@ -971,11 +971,15 @@ export function moveWebSurfaceFromTunnel(route, tunnelId, { actor, logger }) {
         wroteSites = true;
         await writeTunnels(movedTunnels);
         wroteTunnels = true;
+        // The host's native files go with the hostname (named by it, read
+        // under these locks without taking any).
+        const { nativeHostOf } = await import('./native-files.js');
         await deps.moveAppVhostToWebSurface(tunnel.fqdn, site, certDir, domain, {
           route,
           served: (await webSurfaceServing(route, movedTunnels)).served,
           maxBodySizeMb: agentHalfMaxBodyMb(plugin),
           treesDir: webTreesDir(route),
+          native: await nativeHostOf(tunnel.fqdn),
         });
       } catch (err) {
         const undo = async (what, step) => {

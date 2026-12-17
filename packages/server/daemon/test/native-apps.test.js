@@ -940,6 +940,101 @@ test('a client change rewrites its host’s vhost at once, whether its files syn
   }
 });
 
+test('a client added is kept from Authelia until its host’s vhost is rewritten — whatever renders Authelia meanwhile', async () => {
+  const domains = [{ name: D }];
+  const planned = async () => (await lib.planNativeClients(domains)).map((c) => c.clientId);
+  let failRewrite = true;
+  const seenDuringRewrite = [];
+  lib.setNativeHostVhostRefreshForTests(async () => {
+    // What the identity tick would render while the host is held.
+    seenDuringRewrite.push(await planned());
+    if (failRewrite) throw new Error('nginx -t failed');
+  });
+  let clientId;
+  try {
+    const created = await call('POST', '/api/native-apps', {
+      kind: 'desktop',
+      slug: 'guarded',
+      hostKind: 'tunnel',
+      hostId: TUNNEL.id,
+      name: 'Guarded',
+      loopbackPaths: ['/callback'],
+    });
+    assert.equal(created.statusCode, 201, created.body);
+    clientId = created.json().client.clientId;
+    assert.ok(
+      created.json().warnings?.some((w) => w.step === 'vhost'),
+      created.body,
+    );
+    // Not in Authelia: not while the rewrite ran, not in this change's
+    // rendering, not in a later one (the identity tick's).
+    assert.ok(seenDuringRewrite.length > 0);
+    for (const ids of seenDuringRewrite) assert.ok(!ids.includes(clientId));
+    assert.ok(!provider.options.nativeClients.some((c) => c.clientId === clientId));
+    assert.ok(!(await planned()).includes(clientId));
+    // A tick whose rewrite succeeds: the guard is live, the client known.
+    failRewrite = false;
+    await lib.nativeTick(quiet);
+    assert.ok((await planned()).includes(clientId));
+    assert.ok(provider.options.nativeClients.some((c) => c.clientId === clientId));
+  } finally {
+    failRewrite = false;
+    if (clientId) {
+      assert.equal((await call('DELETE', `/api/native-apps/${clientId}`)).statusCode, 200);
+    }
+    lib.setNativeHostVhostRefreshForTests(null);
+  }
+});
+
+test('a hold made while a rewrite of its host is under way is kept when that rewrite ends', async () => {
+  const rewrites = [];
+  let failing = false;
+  let pauseNext = false;
+  let entered;
+  const inRewrite = new Promise((resolve) => (entered = resolve));
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  lib.setNativeHostVhostRefreshForTests(async (host) => {
+    if (pauseNext) {
+      pauseNext = false;
+      entered();
+      await gate;
+    }
+    if (failing) throw new Error('nginx -t failed');
+    rewrites.push(`${host.kind}:${host.id}`);
+  });
+  try {
+    // Held: its rewrite failed.
+    failing = true;
+    const first = await call('PATCH', `/api/native-apps/${CLIENT}`, { idleDays: 31 });
+    assert.equal(first.statusCode, 200, first.body);
+    const host = `${first.json().client.hostKind}:${first.json().client.hostId}`;
+    // A tick starts rewriting it and is held up there…
+    failing = false;
+    pauseNext = true;
+    const tick = lib.nativeTick(quiet);
+    await inRewrite;
+    // …while another change holds it again, its own rewrite failing.
+    failing = true;
+    const second = await call('PATCH', `/api/native-apps/${CLIENT}`, { idleDays: 32 });
+    assert.equal(second.statusCode, 200, second.body);
+    // The first rewrite succeeds: the second change's hold is kept.
+    failing = false;
+    release();
+    await tick;
+    rewrites.length = 0;
+    await lib.nativeTick(quiet);
+    assert.deepEqual(rewrites, [host]);
+  } finally {
+    failing = false;
+    const restored = await call('PATCH', `/api/native-apps/${CLIENT}`, {
+      idleDays: NATIVE_LIFETIME_DAYS.idleDefault,
+    });
+    assert.equal(restored.statusCode, 200, restored.body);
+    lib.setNativeHostVhostRefreshForTests(null);
+  }
+});
+
 test('a web surface’s move, holding the tunnel and sites locks, rewrites no vhost under them — the tick does', async () => {
   const { withTunnelLock } = await import('@lamalibre/lamaste/server');
   const rewrites = [];
@@ -1087,6 +1182,28 @@ test('a vhost names only the files a sync wrote: the guard at once, the location
     assert.equal(assertNamesOnlyFiles(config, 'made again, sync failed'), 0);
     assert.ok(existsSync(path.join(root, pos, 'apple-app-site-association')));
     assert.ok(config.includes(GUARD));
+    // With a desktop client beside it: the mobile client deleted, its own
+    // files are named no more, the shared discovery document still is.
+    const deskOf = (fqdn, clientId) => ({
+      clientId,
+      kind: 'desktop',
+      fqdn,
+      domain: D,
+      served: true,
+      redirectPaths: [],
+      loopbackPaths: ['/callback'],
+      associations: {},
+    });
+    clients = [mobileOf(till, 'lamaste-native-till'), mobileOf(pos, CLIENT), deskOf(pos, DESK)];
+    busy = false;
+    await lib.syncNativeAppFiles({ logger: quiet });
+    busy = true;
+    clients = [mobileOf(till, 'lamaste-native-till'), deskOf(pos, DESK)];
+    config = await render(pos);
+    assert.equal(assertNamesOnlyFiles(config, 'mobile deleted, sync failed'), 1);
+    assert.ok(config.includes('oauth-protected-resource'));
+    assert.ok(!config.includes('/oauth/callback'));
+    assert.ok(existsSync(path.join(root, pos, 'redirect.html')), 'still on disk');
     // Deleted: none either.
     clients = [mobileOf(till, 'lamaste-native-till')];
     config = await render(pos);
@@ -1105,7 +1222,13 @@ test('a vhost names only the files a sync wrote: the guard at once, the location
     const recorded = JSON.parse(readFileSync(tillRecord, 'utf-8'));
     writeFileSync(
       tillRecord,
-      JSON.stringify({ ...recorded, files: recorded.files.filter((f) => f !== 'assetlinks.json') }),
+      JSON.stringify({
+        ...recorded,
+        mobile: {
+          ...recorded.mobile,
+          files: recorded.mobile.files.filter((f) => f !== 'assetlinks.json'),
+        },
+      }),
     );
     assert.equal(assertNamesOnlyFiles(await render(till), 'not recorded'), 3);
     assert.equal((await lib.nativeHostOf(till)).assetLinks, false);
@@ -1401,7 +1524,7 @@ test('lifetimes: idle and absolute end a grant at refresh and on the bearer path
   const absGrant = (await lib.findRefreshToken(sha(abs.refresh_token))).grant;
   const db = await lib.getStateDb();
   db.prepare('UPDATE native_grants SET last_used_at = ? WHERE grant_id = ?').run(
-    Date.now() - 31 * 86_400_000,
+    Date.now() - ((await lib.getNativeClient(CLIENT)).idleDays + 1) * 86_400_000,
     idleGrant.grantId,
   );
   db.prepare('UPDATE native_grants SET absolute_expires_at = ? WHERE grant_id = ?').run(

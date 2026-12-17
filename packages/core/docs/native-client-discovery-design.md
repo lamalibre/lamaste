@@ -116,20 +116,25 @@ person has signed in).
   the state database (its brand and language), outside that check, so a failing read throws and every host keeps
   its last good files.
 - **A vhost names only files on disk.** Each host's directory also holds `native-host.json` (never served): what
-  the last successful sync wrote — the clients it was written for, their redirect paths and the files — written
-  after the files and before stale ones are removed; temporary files a crash left are removed and the directory is
-  fsynced; one sync runs at a time. `nativeHostOf` names a file only when the record lists it and it is on disk at
-  render time, and only while one of the record's clients is still registered on the host (enabled or not: a
-  disabled client keeps its last files until a sync; a host deleted and made again under the same name never
-  serves the old client's files). It never reads the clients' settings, so every render — a client change, the
-  minute tick, the start-up reconcile (which runs before the first sync), an unrelated site or tunnel edit — names
-  only files that exist. A directory written before the record names the files on disk while the host has a
-  client and takes its redirect paths from the clients, still only while `redirect.html` exists.
+  the last successful sync wrote — the clients it was written for, the shared files (the discovery document) and
+  the mobile client's own files and redirect paths — written after the files and before stale ones are removed;
+  temporary files a crash left are removed and the directory is fsynced; one sync runs at a time. `nativeHostOf`
+  names a file only when the record lists it and it is on disk at render time, and only while the client it was
+  written for is still registered on the host (enabled or not): the discovery document while any of the record's
+  clients is, the mobile client's files while that client is. A deleted client's files are never named, nor a
+  host's deleted and made again under the same name; a disabled client keeps its last files until a sync. It
+  never reads the clients' settings, so every render — a client change, the minute tick, the start-up reconcile
+  (which runs before the first sync), a web surface's move, an unrelated site or tunnel edit — names only files
+  that exist. A directory written before the record names the files on disk while the host has a client and
+  takes its redirect paths from the clients, still only while `redirect.html` exists.
 - **The guard never waits.** The backend guard (`Authorization` cleared, `WWW-Authenticate` hidden) follows the
-  clients alone (`nativeGuardOf`). A client change rewrites its host's vhost first — before Authelia is rendered,
-  so a new client signs no one in before its host's guard is live — then renders Authelia, syncs the files and
-  rewrites every host whose files changed. A rewrite not done is kept pending (by host; the hosts of changed files
-  by name, resolved at the next flush) and retried on every minute tick, whatever its sync's outcome
-  (`flushPendingNativeVhosts`). A web surface's move holds the tunnel and sites locks every rewrite takes, so it
-  rewrites nothing and leaves its changed hosts to the tick. `lamaste-priv`
+  clients alone (`nativeGuardOf`). A client added is left out of Authelia until a rewrite of its host's vhost has
+  succeeded since (`planNativeClients`; marked before the row is written, so no rendering — the change's own, the
+  identity tick's — knows it before its host's guard is live); the rewrite that clears it renders Authelia again.
+  A client change rewrites its host's vhost first, then renders Authelia, syncs the files and rewrites every host
+  whose files changed. A rewrite not done is kept pending (by host; the hosts of changed files by name, resolved
+  at the next flush) and retried on every minute tick, whatever its sync's outcome (`flushPendingNativeVhosts`);
+  each hold has a generation, and a rewrite releases only the holds it started with. A web surface's move holds
+  the tunnel and sites locks every rewrite takes: it renders the site's vhost with the host's native files
+  itself, rewrites nothing else, and leaves the site and any host whose files changed to the tick. `lamaste-priv`
   needed no change; its tests cover the location and the header.

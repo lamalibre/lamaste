@@ -197,15 +197,15 @@ function clientFilesOf(host) {
  * directory, the mobile client's redirect paths, and which association
  * files exist — or null when the host serves no discovery document. Read
  * from what the last successful sync wrote ({@link HOST_RECORD}) and the
- * files on disk now: a location is named only for a file the record lists
- * and that exists (the discovery document for any, `redirect.html` for the
- * redirect paths), and only while one of the clients the record was
- * written for is still registered on the host (enabled or not) — a host
- * deleted and made again under the same name never serves the files of
- * the old one's client. A sync that failed leaves record and files as they
- * were, so the vhost keeps serving the host's last good files until a sync
- * succeeds, including for a client disabled meanwhile, which Authelia no
- * longer signs in.
+ * files on disk now. A file is named only when the record lists it and it
+ * exists, and only while the client it was written for is still registered
+ * on the host (enabled or not): the discovery document while any of the
+ * record's clients is, the mobile client's files (`redirect.html`, its
+ * redirect paths, the association files) while that client is. A client
+ * deleted, or a host deleted and made again under the same name, never has
+ * its files named; a sync that failed leaves record and files as they were,
+ * so a client disabled meanwhile — which Authelia no longer signs in —
+ * keeps its last files until a sync succeeds.
  *
  * A directory without a record (written by a panel before it kept one)
  * names the files on disk while the host has any client, and takes its
@@ -224,28 +224,43 @@ export async function nativeHostOf(fqdn) {
     return null;
   }
   const record = parseHostRecord(await readIfFile(path.join(dir, HOST_RECORD)));
-  const registered = (await allClients()).filter((c) => c.fqdn === name).map((c) => c.clientId);
-  if (record ? !registered.some((id) => record.clients.includes(id)) : registered.length === 0) {
-    return null;
-  }
-  const exists = async (file) =>
-    (record === null || record.files.includes(file)) &&
-    (await readIfFile(path.join(dir, file))) !== null;
-  if (!(await exists(NATIVE_FILES.protectedResourceMetadata))) return null;
-  let redirectPaths = record?.redirectPaths ?? null;
-  if (redirectPaths === null) {
+  const registered = new Set(
+    (await allClients()).filter((c) => c.fqdn === name).map((c) => c.clientId),
+  );
+  const onDisk = async (file) => (await readIfFile(path.join(dir, file))) !== null;
+  let named;
+  let redirectPaths;
+  if (record) {
+    if (!record.clients.some((id) => registered.has(id))) return null;
+    const mobile = record.mobile && registered.has(record.mobile.clientId) ? record.mobile : null;
+    named = async (file) =>
+      (MOBILE_FILES.has(file)
+        ? Boolean(mobile?.files.includes(file))
+        : record.files.includes(file)) && (await onDisk(file));
+    redirectPaths = mobile?.redirectPaths ?? [];
+  } else {
+    if (registered.size === 0) return null;
+    named = onDisk;
     const host = (await servedHosts()).get(name);
     redirectPaths = host?.mobile ? [...host.mobile.redirectPaths] : [];
   }
+  if (!(await named(NATIVE_FILES.protectedResourceMetadata))) return null;
   return {
     dir,
-    redirectPaths: (await exists(NATIVE_FILES.redirectPage))
+    redirectPaths: (await named(NATIVE_FILES.redirectPage))
       ? redirectPaths.filter((p) => isNativeRedirectPath(p))
       : [],
-    appleAppSiteAssociation: await exists(NATIVE_FILES.appleAppSiteAssociation),
-    assetLinks: await exists(NATIVE_FILES.assetLinks),
+    appleAppSiteAssociation: await named(NATIVE_FILES.appleAppSiteAssociation),
+    assetLinks: await named(NATIVE_FILES.assetLinks),
   };
 }
+
+/** The files a host's mobile client makes (named only while it is registered). */
+const MOBILE_FILES = new Set([
+  NATIVE_FILES.redirectPage,
+  NATIVE_FILES.appleAppSiteAssociation,
+  NATIVE_FILES.assetLinks,
+]);
 
 /** A host record, or null when there is none or it cannot be read. */
 function parseHostRecord(text) {
@@ -253,30 +268,45 @@ function parseHostRecord(text) {
   try {
     const record = JSON.parse(text);
     const strings = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+    const mobile = record?.mobile ?? null;
     if (
-      record?.v !== 1 ||
-      !strings(record.redirectPaths) ||
+      record?.v !== 2 ||
+      !strings(record.clients) ||
       !strings(record.files) ||
-      !strings(record.clients)
+      (mobile !== null &&
+        (typeof mobile.clientId !== 'string' ||
+          !strings(mobile.files) ||
+          !strings(mobile.redirectPaths)))
     ) {
       return null;
     }
-    return { redirectPaths: record.redirectPaths, files: record.files, clients: record.clients };
+    return { clients: record.clients, files: record.files, mobile };
   } catch {
     return null;
   }
 }
 
-/** A host's record: its clients, their redirect paths and the files the sync wrote. */
+/**
+ * A host's record: the clients the files were written for, the files
+ * shared by them (the discovery document), and the mobile client's own
+ * files and redirect paths.
+ */
 function hostRecord(host, files) {
+  const names = [...files.keys()].sort();
   return `${JSON.stringify({
-    v: 1,
+    v: 2,
     clients: [host.mobile, host.desktop]
       .filter(Boolean)
       .map((c) => c.clientId)
       .sort(),
-    redirectPaths: host.mobile ? [...host.mobile.redirectPaths] : [],
-    files: [...files.keys()].sort(),
+    files: names.filter((f) => !MOBILE_FILES.has(f)),
+    mobile: host.mobile
+      ? {
+          clientId: host.mobile.clientId,
+          files: names.filter((f) => MOBILE_FILES.has(f)),
+          redirectPaths: [...host.mobile.redirectPaths],
+        }
+      : null,
   })}\n`;
 }
 

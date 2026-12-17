@@ -230,7 +230,9 @@ async function clientRowOr404(clientId) {
 /**
  * What Authelia is told of the served native clients of `domains` (the
  * active domains a rendering read): core `AutheliaNativeClient`s. Call it
- * under the domain rendering lock (`lib/plugin-oidc.js`).
+ * under the domain rendering lock (`lib/plugin-oidc.js`). A client whose
+ * host's vhost has not been rewritten since the client was added — its
+ * guard not yet live — is left out until it is.
  *
  * @param {ReadonlyArray<{ name: string }>} domains
  * @returns {Promise<import('@lamalibre/lamaste/server').AutheliaNativeClient[]>}
@@ -240,6 +242,7 @@ export async function planNativeClients(domains) {
   const [tunnels, sites] = await Promise.all([readTunnels(), readSites()]);
   const state = { tunnels, sites, domains: names };
   return (await clientRows())
+    .filter((c) => !guardPending.has(c.clientId))
     .map((c) => resolveNativeClient(c, state))
     .filter((c) => c.served)
     .map((c) => ({
@@ -304,7 +307,7 @@ export async function writeNativeAppsProjection(served) {
 async function syncProviders(logger, hosts = [], { locksHeld = false } = {}) {
   const warnings = [];
   for (const host of hosts) holdHostVhost(host);
-  let failed = locksHeld ? 0 : await flushPendingNativeVhosts(logger);
+  let failed = locksHeld ? 0 : await flushPendingNativeVhosts(logger, { renderReleased: false });
   try {
     const { syncOidcClients } = await import('./plugin-oidc.js');
     await syncOidcClients(logger);
@@ -346,11 +349,34 @@ async function syncProviders(logger, hosts = [], { locksHeld = false } = {}) {
 const heldVhosts = new Map();
 /** @type {Set<string>} */
 const pendingFqdns = new Set();
+/**
+ * The clients added whose host's guard is not yet known to be live: no
+ * rewrite of their host's vhost has succeeded since. They are left out of
+ * Authelia ({@link planNativeClients}), so no one signs in with a client
+ * whose host still passes `Authorization` to its backend. By client id:
+ * the host's key and the generation of the mark.
+ *
+ * @type {Map<string, { key: string, generation: number }>}
+ */
+const guardPending = new Map();
+/**
+ * Every hold and mark takes the next generation; a rewrite clears only
+ * what was there when it started, so a flush that overlaps another
+ * change never drops that change's hold.
+ */
+let generation = 0;
 
 const heldKey = (host) => `${host.kind}:${host.id}`;
 
 function holdHostVhost(host) {
-  heldVhosts.set(heldKey(host), { kind: host.kind, id: host.id });
+  generation += 1;
+  heldVhosts.set(heldKey(host), { kind: host.kind, id: host.id, generation });
+}
+
+/** Mark `clientId` as added to `host`: the host held, the client kept from Authelia until it is rewritten. */
+function markGuardPending(clientId, host) {
+  holdHostVhost(host);
+  guardPending.set(clientId, { key: heldKey(host), generation });
 }
 
 /**
@@ -368,13 +394,16 @@ export function noteNativeFilesChanged(fqdns) {
  * are resolved first (a name no host has any more is dropped — its vhost
  * went with it; a failed lookup keeps them for the next flush), then each
  * held host is rewritten; one that fails stays held. Never call it while
- * holding the tunnel or sites lock: a rewrite takes one. Returns how many
- * rewrites failed.
+ * holding the tunnel or sites lock: a rewrite takes one. A client kept
+ * from Authelia whose host's rewrite succeeded is rendered into it then
+ * (unless `renderReleased` is false: the caller renders next). Returns
+ * how many rewrites failed.
  *
  * @param {import('pino').Logger | undefined} logger
+ * @param {{ renderReleased?: boolean }} [opts]
  * @returns {Promise<number>}
  */
-export async function flushPendingNativeVhosts(logger) {
+export async function flushPendingNativeVhosts(logger, { renderReleased = true } = {}) {
   if (pendingFqdns.size > 0) {
     const names = [...pendingFqdns];
     try {
@@ -388,15 +417,34 @@ export async function flushPendingNativeVhosts(logger) {
     }
   }
   let failed = 0;
-  for (const [key, host] of [...heldVhosts]) {
+  let released = false;
+  for (const [key, held] of [...heldVhosts]) {
+    const host = { kind: held.kind, id: held.id };
     try {
       await refreshHostVhost(host, logger);
-      heldVhosts.delete(key);
+      if (heldVhosts.get(key)?.generation === held.generation) heldVhosts.delete(key);
+      for (const [clientId, mark] of [...guardPending]) {
+        if (mark.key === key && mark.generation <= held.generation) {
+          guardPending.delete(clientId);
+          released = true;
+        }
+      }
     } catch (err) {
       failed += 1;
       logger?.warn(
         { err: err.message, host },
         'The vhost of a native client’s host was not rewritten',
+      );
+    }
+  }
+  if (released && renderReleased) {
+    try {
+      const { syncOidcClients } = await import('./plugin-oidc.js');
+      await syncOidcClients(logger);
+    } catch (err) {
+      logger?.warn(
+        { err: err.message },
+        'Native clients were not rendered into Authelia; the panel renders them again within a minute',
       );
     }
   }
@@ -455,6 +503,7 @@ export function setNativeHostVhostRefreshForTests(fn) {
   vhostRefreshForTests = fn;
   if (!fn) {
     heldVhosts.clear();
+    guardPending.clear();
     pendingFqdns.clear();
   }
 }
@@ -497,6 +546,10 @@ export async function createNativeClient(input, { actor, logger }) {
   }
   const db = await getStateDb();
   const now = Date.now();
+  // Before the row exists: no rendering of Authelia (this change's, the
+  // identity tick's) knows the client until its host's guard is live.
+  const host = { kind: spec.hostKind, id: spec.hostId };
+  markGuardPending(clientId, host);
   try {
     db.prepare(
       `INSERT INTO native_clients (client_id, kind, host_kind, host_id, name,
@@ -520,6 +573,7 @@ export async function createNativeClient(input, { actor, logger }) {
       now,
     );
   } catch (err) {
+    guardPending.delete(clientId);
     if (!isUniqueViolation(err)) throw err;
     const taken = db.prepare('SELECT 1 FROM native_clients WHERE client_id = ?').get(clientId);
     throw taken
@@ -536,7 +590,7 @@ export async function createNativeClient(input, { actor, logger }) {
     },
     logger,
   );
-  const warnings = await syncProviders(logger, [{ kind: spec.hostKind, id: spec.hostId }]);
+  const warnings = await syncProviders(logger, [host]);
   return { client: await getNativeClient(clientId), ...withWarnings(warnings) };
 }
 
@@ -705,9 +759,10 @@ export async function moveNativeClientHost(from, to, { actor, logger }) {
     );
   }
   // Called inside the move's tunnel and sites locks, which every vhost
-  // rewrite takes: none here. The site's was rendered with the client
-  // already (it resolves by hostname, which the tunnel and the site share);
-  // any host whose files this sync changes is rewritten by the tick.
-  await syncProviders(logger, [], { locksHeld: true });
+  // rewrite takes: none here. The site's vhost was rendered with the
+  // host's native files already (by hostname, which the tunnel and the
+  // site share); the site is held all the same, and the tick rewrites it
+  // with any host whose files this sync changed.
+  await syncProviders(logger, [to], { locksHeld: true });
   return { moved: true, clientIds: ids };
 }
