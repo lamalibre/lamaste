@@ -50,6 +50,8 @@ let app;
 let gatekeeper;
 /** What the OIDC provider writer was last given: `{ clients, options }`. */
 let provider = null;
+/** Authelia's OIDC rendering fails while set. */
+let failProvider = false;
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {}, child: () => quiet };
 const person = (displayname, email, groups = []) => ({
@@ -291,6 +293,8 @@ before(async () => {
     ...(await import('../src/lib/native-files.js')),
     ...(await import('../src/lib/sign-in-events.js')),
     ...(await import('../src/lib/plugin-hooks.js')),
+    ...(await import('../src/lib/user-surface.js')),
+    ...(await import('../src/lib/plugin-oidc.js')),
   };
   await lib.loadConfig();
   lib.setAutheliaForTests({
@@ -300,6 +304,7 @@ before(async () => {
     writeTotp: async () => {},
     userStorage: createFakeAutheliaStorage().storage,
     oidcProvider: async (_domains, clients, options) => {
+      if (failProvider) throw new Error('Authelia’s configuration cannot be written');
       provider = { clients, options };
       return { changed: true, clients: clients.length + (options.nativeClients ?? []).length };
     },
@@ -1063,7 +1068,6 @@ test('a tunnel host’s client is signed in only once its installed vhost keeps 
     ).config;
     vhosts.set(name, publicVhost);
     enabled.add(name);
-    lib.forgetRecentNotifications();
     const before = (await lib.listNotifications({ limit: 500 })).notifications.length;
     lib.setNativeHostVhostRefreshForTests(null); // a restart: nothing held
     await lib.nativeTick(quiet);
@@ -1084,6 +1088,201 @@ test('a tunnel host’s client is signed in only once its installed vhost keeps 
     }
     lib.setNativeHostVhostRefreshForTests(null);
     lib.setNativeVhostDepsForTests(null);
+  }
+});
+
+test('a live grant whose host’s vhost loses the guard: its tokens neither served nor replayable, the grant kept, refreshed once the guard is back', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  const vhosts = new Map();
+  lib.setNativeVhostDepsForTests({ readInstalledVhost: async (n) => vhosts.get(n) ?? null });
+  // The tick's rewrite of the held host is not what this test is about.
+  lib.setNativeHostVhostRefreshForTests(async () => {
+    throw new Error('nginx -t failed');
+  });
+  lib.setServedUserSurfaceHostForTests(async () => ({
+    kind: 'tunnel',
+    id: TUNNEL.id,
+    fqdn: TUNNEL.fqdn,
+  }));
+  const bearer = (token) =>
+    lib.liveBearer(
+      { kind: 'bearer', clientId: TUNNEL_CLIENT, tokenSha256: sha(token), exp: 0 },
+      'ayse',
+      'nx',
+    );
+  try {
+    const a = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+    const b = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+    const grantA = (await lib.findRefreshToken(sha(a.refresh_token))).grant.grantId;
+    const grantB = (await lib.findRefreshToken(sha(b.refresh_token))).grant.grantId;
+    assert.equal((await bearer(a.access_token)).ok, true);
+
+    // The installed vhost loses the guard (a rewrite nginx refused, or one
+    // the reconcile leaves as it is).
+    vhosts.set(
+      name,
+      nginx.renderTunnelVhost(
+        'public',
+        TUNNEL.fqdn,
+        D,
+        8080,
+        `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+      ).config,
+    );
+    // The bearer path refuses it as a moment (503), and forgets the
+    // client's tokens: a replay of the token is unknown.
+    assert.deepEqual(await bearer(a.access_token), {
+      ok: false,
+      reason: 'token_client_not_served',
+      unavailable: true,
+    });
+    assert.deepEqual(await bearer(a.access_token), { ok: false, reason: 'token_unknown' });
+    assert.deepEqual(await bearer(b.access_token), { ok: false, reason: 'token_unknown' });
+    // A refresh answers unavailable and issues nothing; the grant is live.
+    const held = await refreshWith(a.refresh_token, TUNNEL_CLIENT);
+    assert.equal(held.statusCode, 503, held.body);
+    assert.equal((await lib.getNativeGrant(grantA)).revokedAt, null);
+
+    // A token issued another way (not through this path) is forgotten by
+    // the tick's rendering, which ends no grant.
+    const db = await lib.getStateDb();
+    db.prepare(
+      'INSERT INTO native_access_tokens (token_sha256, grant_id, expires_at) VALUES (?, ?, ?)',
+    ).run(sha('late-token'), grantB, Date.now() + 600_000);
+    await lib.nativeTick(quiet);
+    assert.equal(
+      db
+        .prepare('SELECT 1 FROM native_access_tokens WHERE token_sha256 = ?')
+        .get(sha('late-token')),
+      undefined,
+    );
+    assert.equal((await lib.getNativeGrant(grantA)).revokedAt, null);
+    assert.equal((await lib.getNativeGrant(grantB)).revokedAt, null);
+    // So does a rendering of Authelia.
+    db.prepare(
+      'INSERT INTO native_access_tokens (token_sha256, grant_id, expires_at) VALUES (?, ?, ?)',
+    ).run(sha('later-token'), grantB, Date.now() + 600_000);
+    await lib.syncOidcClients(quiet);
+    assert.equal(
+      db
+        .prepare('SELECT 1 FROM native_access_tokens WHERE token_sha256 = ?')
+        .get(sha('later-token')),
+      undefined,
+    );
+
+    // The guard back: the refresh issues a token the bearer path serves.
+    vhosts.delete(name);
+    const back = await refreshWith(a.refresh_token, TUNNEL_CLIENT);
+    assert.equal(back.statusCode, 200, back.body);
+    assert.equal((await bearer(back.json().access_token)).ok, true);
+  } finally {
+    lib.setServedUserSurfaceHostForTests(null);
+    lib.setNativeHostVhostRefreshForTests(null);
+    lib.setNativeVhostDepsForTests(null);
+  }
+});
+
+test('a client Authelia stops serving leaves Gatekeeper’s projection before Authelia is rendered, even when that rendering fails', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  const vhosts = new Map();
+  lib.setNativeVhostDepsForTests({ readInstalledVhost: async (n) => vhosts.get(n) ?? null });
+  const projected = async () =>
+    JSON.parse(await readFile(path.join(stateDir, 'native-apps.json'), 'utf-8')).clients.map(
+      (c) => c.clientId,
+    );
+  try {
+    await lib.syncOidcClients(quiet);
+    assert.ok((await projected()).includes(TUNNEL_CLIENT));
+    vhosts.set(
+      name,
+      nginx.renderTunnelVhost(
+        'public',
+        TUNNEL.fqdn,
+        D,
+        8080,
+        `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+      ).config,
+    );
+    failProvider = true;
+    await assert.rejects(lib.syncOidcClients(quiet));
+    assert.ok(!(await projected()).includes(TUNNEL_CLIENT), 'removed before Authelia was told');
+    assert.ok((await projected()).includes(CLIENT), 'the others kept');
+    // A client Authelia does not serve yet is not projected before it does.
+    vhosts.delete(name);
+    await assert.rejects(lib.syncOidcClients(quiet));
+    assert.ok(!(await projected()).includes(TUNNEL_CLIENT), 'not added before Authelia serves it');
+    failProvider = false;
+    await lib.syncOidcClients(quiet);
+    assert.ok((await projected()).includes(TUNNEL_CLIENT));
+  } finally {
+    failProvider = false;
+    lib.setNativeVhostDepsForTests(null);
+    await lib.syncOidcClients(quiet);
+  }
+});
+
+test('a vhost that cannot be read leaves only its own host’s clients out', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  lib.setNativeVhostDepsForTests({
+    readInstalledVhost: async (n) => {
+      if (n === name)
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      return null;
+    },
+  });
+  const warnings = [];
+  const logger = { ...quiet, warn: (obj, msg) => warnings.push({ obj, msg }) };
+  try {
+    const planned = (await lib.planNativeClients([{ name: D }], logger)).map((c) => c.clientId);
+    assert.ok(!planned.includes(TUNNEL_CLIENT));
+    assert.ok(planned.includes(CLIENT), 'another host’s client is still planned');
+    assert.ok(warnings.some((w) => w.obj.host === TUNNEL.fqdn && /could not be read/.test(w.msg)));
+    assert.equal((await lib.getNativeClient(TUNNEL_CLIENT)).reason, 'host_guard_pending');
+  } finally {
+    lib.setNativeVhostDepsForTests(null);
+  }
+});
+
+test('a host whose rewrite fails is raised when the tick’s retry fails, once a day, and again after a success', async () => {
+  let failing = true;
+  lib.setNativeHostVhostRefreshForTests(async () => {
+    if (failing) throw new Error('nginx -t failed');
+  });
+  const notices = async () =>
+    (await lib.listNotifications({ limit: 500 })).notifications.filter((n) =>
+      /could not be rewritten for its native clients/.test(n.message),
+    ).length;
+  try {
+    const start = await notices();
+    // The change's own attempts fail: held, nobody told.
+    const changed = await call('PATCH', `/api/native-apps/${TUNNEL_CLIENT}`, { idleDays: 31 });
+    assert.equal(changed.statusCode, 200, changed.body);
+    assert.equal(await notices(), start, 'no notice from the change’s own attempts');
+    // The tick's retry fails too: told — once, not on every tick.
+    await lib.nativeTick(quiet);
+    assert.equal(await notices(), start + 1);
+    await lib.nativeTick(quiet);
+    assert.equal(await notices(), start + 1, 'once a day');
+    // A rewrite that takes effect clears it…
+    failing = false;
+    await lib.nativeTick(quiet);
+    // …so a later failure is raised at its first retry, within the day.
+    failing = true;
+    const again = await call('PATCH', `/api/native-apps/${TUNNEL_CLIENT}`, { idleDays: 32 });
+    assert.equal(again.statusCode, 200, again.body);
+    assert.equal(await notices(), start + 1);
+    await lib.nativeTick(quiet);
+    assert.equal(await notices(), start + 2);
+  } finally {
+    failing = false;
+    const restored = await call('PATCH', `/api/native-apps/${TUNNEL_CLIENT}`, {
+      idleDays: NATIVE_LIFETIME_DAYS.idleDefault,
+    });
+    assert.equal(restored.statusCode, 200, restored.body);
+    lib.setNativeHostVhostRefreshForTests(null);
   }
 });
 
@@ -2364,9 +2563,17 @@ test('M1: a client on a public or disabled host is not served; the guard keeps A
     accessMode: 'authenticated',
     enabled: true,
   };
-  const resolve = (entry) =>
-    lib.resolveNativeClient(client, { tunnels: [entry], sites: [], domains: [D] });
+  const resolve = (entry, unguarded = new Set()) =>
+    lib.resolveNativeClient(client, { tunnels: [entry], sites: [], domains: [D], unguarded });
   assert.equal(resolve(tunnel).served, true);
+  // A state that does not say which hosts lack the guard admits nothing.
+  for (const tunnels of [[tunnel], []]) {
+    assert.throws(
+      () => lib.resolveNativeClient(client, { tunnels, sites: [], domains: [D] }),
+      TypeError,
+    );
+  }
+  assert.equal(resolve(tunnel, new Set([tunnel.fqdn])).reason, 'host_guard_pending');
   assert.equal(resolve({ ...tunnel, accessMode: 'public' }).reason, 'host_public');
   assert.equal(resolve({ ...tunnel, enabled: false }).reason, 'host_disabled');
 

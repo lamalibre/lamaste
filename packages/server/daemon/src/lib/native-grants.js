@@ -376,6 +376,24 @@ export async function deleteNativeGrantsOfClient(clientId) {
   }
 }
 
+/**
+ * Forget every access token of the grants of `clientIds` (their host's
+ * vhost lacks the guard: `native-apps.js` `forgetGuardPendingAccessTokens`).
+ * The grants and refresh tokens stay. Answers how many were forgotten.
+ *
+ * @param {readonly string[]} clientIds
+ */
+export async function forgetAccessTokensOfClients(clientIds) {
+  const db = await getStateDb();
+  const forget = db.prepare(
+    `DELETE FROM native_access_tokens
+     WHERE grant_id IN (SELECT grant_id FROM native_grants WHERE client_id = ?)`,
+  );
+  let forgotten = 0;
+  for (const id of clientIds) forgotten += Number(forget.run(id).changes);
+  return forgotten;
+}
+
 function dropGrantRowsSync(db, grantIds) {
   const tokens = db.prepare('DELETE FROM native_refresh_tokens WHERE grant_id = ?');
   const access = db.prepare('DELETE FROM native_access_tokens WHERE grant_id = ?');
@@ -747,7 +765,7 @@ export async function nativeTick(logger) {
     // A tunnel host whose clients wait for its guard is retried after a
     // restart too: read from its vhost, not from memory.
     await holdUnguardedNativeHosts(logger);
-    await flushPendingNativeVhosts(logger);
+    await flushPendingNativeVhosts(logger, { notify: true });
   } catch (err) {
     logger?.warn({ err: err.message }, 'Native hosts’ vhosts were not rewritten');
   }

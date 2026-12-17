@@ -140,8 +140,12 @@ person has signed in).
   tunnel's the reconcile left as it was, throws; a site's goes through `reconcileWebSurfaceVhost` — and one not
   done is kept pending (by host; the hosts of changed files by name, resolved at the next flush) and retried on
   every minute tick, whatever its sync's outcome (`flushPendingNativeVhosts`); the tick also holds every tunnel
-  host whose clients wait for its guard, so the retry outlives a restart. When a retry fails too, the
-  administrators are told (once a day per host). After any tunnel's rewrite Authelia is rendered again: one that
+  host whose clients wait for its guard, so the retry outlives a restart. When the minute's retry
+  fails, the administrators are told (once a day per host, again after a rewrite took effect). While a client
+  waits, its grants stay (a refresh answers unavailable) and its access tokens are forgotten — at every rendering
+  of Authelia and on the bearer path — so a token the backend may have seen is unknown when replayed. Gatekeeper's
+  projection is narrowed before Authelia is rendered and completed after it: a client Authelia stops serving
+  leaves it even when that rendering fails. After any tunnel's rewrite Authelia is rendered again: one that
   took effect admits its clients at once; one nginx refused corrects a rendering that read the vhost between its
   write and its restore. Two windows of milliseconds remain: that one, and the moment between a guarded write and
   nginx's reload. Each hold has a generation, and a rewrite releases only the hold it started with. A web surface's

@@ -442,6 +442,14 @@ export async function auditDeletedTunnelUserSurface(tunnel, opts) {
 let reconcileDepsOverride = null;
 
 /** @param {object | null} deps the deps of `reconcileUserSurfaceVhosts` */
+/** @type {((route: string) => Promise<object | null>) | null} */
+let servedHostForTests = null;
+
+/** Tests: what serves a route's user surface. */
+export function setServedUserSurfaceHostForTests(fn) {
+  servedHostForTests = fn;
+}
+
 export function setUserSurfaceReconcileDepsForTests(deps) {
   reconcileDepsOverride = deps;
 }
@@ -669,7 +677,7 @@ export async function verifyUserSurfaceRelay(request) {
  * @param {string} route
  * @returns {Promise<{ ok: true, grantId: string } | { ok: false, reason: string }>}
  */
-async function liveBearer(credential, username, route) {
+export async function liveBearer(credential, username, route) {
   const { liveAccessToken } = await import('./native-grants.js');
   const live = await liveAccessToken(credential.tokenSha256, credential.clientId, username);
   if (!live.ok) return { ok: false, reason: `token_${live.reason}` };
@@ -685,7 +693,14 @@ async function liveBearer(credential, username, route) {
   // public, its domain inactive): a moment, not the token — 503, so the app
   // keeps it rather than refreshing in a loop (security review L5).
   if (!host) return { ok: false, reason: 'token_no_host', unavailable: true };
-  if (!client.served) return { ok: false, reason: 'token_client_not_served', unavailable: true };
+  if (!client.served) {
+    // Its host's vhost lacks the guard: the token may have reached the
+    // backend — forget its tokens, so a replay is unknown.
+    if (client.reason === 'host_guard_pending') {
+      await (await import('./native-apps.js')).forgetGuardPendingAccessTokens([client]);
+    }
+    return { ok: false, reason: 'token_client_not_served', unavailable: true };
+  }
   return { ok: true, grantId: live.grantId };
 }
 
@@ -793,6 +808,7 @@ export async function verifyAccountRelay(request) {
  * @returns {Promise<import('@lamalibre/lamaste').UserSurfaceHost | null>}
  */
 async function servedUserSurfaceHost(route) {
+  if (servedHostForTests) return servedHostForTests(route);
   const [tunnels, sites] = await Promise.all([readTunnels(), readSites()]);
   const host = userSurfaceHostServing(userSurfaceHosts(tunnels, sites), route);
   if (!host) return null;

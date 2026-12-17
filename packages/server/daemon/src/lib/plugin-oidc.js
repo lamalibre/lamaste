@@ -212,9 +212,11 @@ export async function syncOidcClients(logger) {
       const plan = await planOidcClients();
       const secrets = await reconcileOidcClientSecrets(STATE_DIR, plan.confidential);
       // The native clients (lib/native-apps.js) of the active domains, and
-      // Gatekeeper's projection of them — written with the provider, so
-      // Gatekeeper never admits a client Authelia does not serve.
+      // Gatekeeper's projection of them — narrowed before the provider and
+      // completed after it, so Gatekeeper never admits a client Authelia
+      // does not serve, nor one it stopped serving when the provider fails.
       const nativeClients = await planNativeClients(domains, logger);
+      await writeNativeAppsProjection(nativeClients, { narrowOnly: true });
       const outcome = await updateOidcProvider(keyed(domains), plan.served, {
         secretDigests: secrets.digests,
         scopes: plan.scopes,
