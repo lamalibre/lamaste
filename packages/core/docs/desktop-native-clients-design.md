@@ -158,11 +158,23 @@ per device sign-in, not per refresh.
 8. On `invalid_grant` at the code exchange or a refresh, read `lamaste_error`. With
    `"not_permitted"` the person may not use this app: say so, and do not start a sign-in again
    automatically (reference, "The person refused"). Without it, sign in again: the code was bad or
-   spent, the grant's idle or absolute lifetime ended, it was reused, ended by an administrator or
-   by Authelia's refusal (`issuer_refused`), or the client was disabled. A grant already ended for
-   the person's standing (by the minute tick, an offboarding or an administrator) answers the next
-   refresh with a plain `invalid_grant`; the sign-in that follows gets `not_permitted` at its code
-   exchange and the app stops there — no loop forms.
+   spent, the grant's idle or absolute lifetime ended, it was reused, ended by an administrator
+   (`revoked_by_admin`; a new sign-in succeeds) or by Authelia's refusal (`issuer_refused`), or the
+   client was disabled. A grant already ended for the person's standing (by the minute tick, an
+   offboarding or an administrator's change to their standing) answers the next refresh with a
+   plain `invalid_grant`, and the sign-in that follows stops at one of three places. A disabled or
+   removed person: at Authelia's sign-in page. A person no longer a member of the domain, or an
+   external member without the host's grant: at the client's authorization policy
+   (`lamaste_client_<id>`, deny by default), which sends `error=access_denied` to the redirect URI
+   and no code. A member with no role, or without a restricted host's grant, and a person whose
+   username a pending cleanup still names (`cleanup_pending`): at the code exchange, with
+   `not_permitted`. A person created under a deleted user's username holds none of the groups
+   Lamaste owns until the next rendering: the policy refuses them until then, and while the cleanup
+   is pending the exchange refuses them after it. The policy reads the domain groups in Authelia's
+   users file, which Authelia reloads about a second after Lamaste writes it (longer while a failed
+   rendering waits to be retried: 5 s after a grant or group change, otherwise the minute tick), so
+   a sign-in in that window reaches the exchange and meets `not_permitted` instead. In every case the app does not start a sign-in again by itself, after `access_denied`
+   either, so no loop forms.
 9. Sign out by calling the revocation endpoint with the refresh token.
 10. Call `https://<host>/api/<route>/app/*` with `Authorization: Bearer <access token>`.
 

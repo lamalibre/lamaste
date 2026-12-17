@@ -3,7 +3,7 @@
   "meta": {
     "number": 29,
     "name": "Service Logs WebSocket",
-    "suite": "three-vm",
+    "suite": "e2e-three-vm",
     "description": "29 — Service Logs WebSocket (Three-VM)",
     "deps": [1],
     "requires": ["multipass", "jq"]
