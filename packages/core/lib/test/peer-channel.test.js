@@ -958,6 +958,62 @@ test('a provider with its calls open: 503 peer_unavailable busy, then calls go a
   assert.equal((await consumer.peers.json('directory:read', 'GET', '/units/2')).unit, '2');
 });
 
+test('a consumer with its share of calls open: 429 too_many_calls, then calls go again', async () => {
+  // A gateway whose consumer share (2) is below its provider's (10): the
+  // consumer is told it has too many calls open, never that the provider
+  // is busy. Raw streams, as a consumer that does not use the SDK.
+  const gateway = createPeerGateway({
+    ...gatewayOptions,
+    maxInFlightPerConsumer: 2,
+    maxInFlightPerProvider: 10,
+  });
+  const server = http2.createServer((req, res) => void gateway(req, res, 'leave'));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  const call = (target) =>
+    new Promise((resolve, reject) => {
+      const stream = session.request({
+        ':method': 'GET',
+        ':path': target,
+        'x-lamalibre-peer-scope': 'directory:read',
+      });
+      let headers = {};
+      let text = '';
+      stream.on('response', (h) => (headers = h));
+      stream.setEncoding('utf8');
+      stream.on('data', (d) => (text += d));
+      stream.on('end', () => resolve({ headers, body: text ? JSON.parse(text) : null }));
+      stream.on('error', reject);
+      stream.end();
+    });
+  try {
+    const open = [call('/slow'), call('/slow')];
+    await waitFor(() => state.slowWaiters.length === 2);
+    const refused = await call('/units/1');
+    assert.equal(refused.headers[':status'], 429);
+    assert.equal(refused.headers['x-lamalibre-peer-relay'], 'too_many_calls');
+    assert.equal(refused.headers['retry-after'], '1');
+    assert.equal(refused.body.peer.code, 'too_many_calls');
+    assert.equal(refused.body.maxInFlight, 2);
+    // Nothing of it reached the provider.
+    assert.equal(state.slowWaiters.length, 2);
+    releaseSlow();
+    const answered = await Promise.all(open);
+    assert.deepEqual(
+      answered.map((r) => r.headers[':status']),
+      [200, 200],
+    );
+    // The slots are given back with the answers.
+    const again = await call('/units/2');
+    assert.equal(again.headers[':status'], 200);
+    assert.equal(again.body.unit, '2');
+  } finally {
+    releaseSlow();
+    session.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("a provider's connection headers do not break the answer", async () => {
   const response = await consumer.peers.call('directory:read', 'GET', '/odd-headers');
   assert.equal(response.status, 200);

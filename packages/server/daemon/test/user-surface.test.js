@@ -1071,6 +1071,62 @@ test('user surface: no response outlives its bound', async () => {
   }
 });
 
+test('user surface: one person holds at most their share of open requests — per sign-in, per native grant', async () => {
+  const { app } = await userSurfaceApp({
+    maxInFlight: 2,
+    // Gatekeeper's word stubbed: the user, and a native grant when the request names one.
+    verifyRelay: (request) => ({
+      ok: true,
+      username: 'ayse',
+      route: PLUGIN,
+      ...(request.headers['x-test-grant']
+        ? { bearer: { grantId: request.headers['x-test-grant'] } }
+        : {}),
+    }),
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = app.server.address().port;
+  const me = (headers = {}) => app.inject({ method: 'GET', url: '/api/fx/app/me', headers });
+  const open = [];
+  try {
+    const before = streams.length;
+    open.push(await openStream(port, '/api/fx/app/stream', {}));
+    open.push(await openStream(port, '/api/fx/app/stream', {}));
+    for (const res of open) assert.equal(res.statusCode, 200);
+    for (let i = 0; i < 200 && streams.length < before + 2; i += 1) await sleep(5);
+
+    // A third request of the same sign-in: refused before anything is forwarded.
+    const seen = halfSeen;
+    const refused = await me();
+    assert.equal(refused.statusCode, 429);
+    assert.equal(refused.headers['retry-after'], '1');
+    assert.deepEqual(refused.json(), { error: 'Too many requests in progress' });
+    assert.equal(refused.headers['content-security-policy'], "sandbox; default-src 'none'");
+    assert.equal(halfSeen, seen, 'nothing reached the agent half');
+
+    // A native grant of the same person has its own share; and so has each grant.
+    assert.equal((await me({ 'x-test-grant': 'g-1' })).statusCode, 200);
+    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-1' }));
+    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-1' }));
+    for (let i = 0; i < 200 && streams.length < before + 4; i += 1) await sleep(5);
+    assert.equal((await me({ 'x-test-grant': 'g-1' })).statusCode, 429);
+    assert.equal((await me({ 'x-test-grant': 'g-2' })).statusCode, 200);
+
+    // The client goes away: its slot is given back once the forward is over.
+    open[0].destroy();
+    let again = await me();
+    for (let i = 0; i < 200 && again.statusCode === 429; i += 1) {
+      await sleep(5);
+      again = await me();
+    }
+    assert.equal(again.statusCode, 200);
+    assert.equal((await me()).statusCode, 200, 'a finished request holds no slot');
+  } finally {
+    for (const res of open) res.destroy();
+    await app.close();
+  }
+});
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

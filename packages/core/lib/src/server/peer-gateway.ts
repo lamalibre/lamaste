@@ -40,8 +40,10 @@
  * Before any of it, the consumer must still qualify (`consumerAllowed`:
  * enabled, approved, hosted, up) — a channel the relay has not closed yet
  * carries nothing for a consumer that no longer does — else `403
- * not_granted`. A provider with `PEER_PROVIDER_MAX_IN_FLIGHT` calls open
- * answers `503 peer_unavailable` (`busy`).
+ * not_granted`. A consumer with `PEER_CONSUMER_MAX_IN_FLIGHT` calls open
+ * is answered `429 too_many_calls`, and a provider with
+ * `PEER_PROVIDER_MAX_IN_FLIGHT` calls open answers `503 peer_unavailable`
+ * (`busy`) — both with `Retry-After`.
  *
  * Then the forwarding core (`forward-core.ts`) sends it to
  * `127.0.0.1:<provider port>/peer<path>` with a `peer` caller assertion —
@@ -95,6 +97,7 @@ import type { PeerCallerIdentity, PeerCallerUser } from '../caller-assertion.js'
 import { isOriginFormPath } from '../caller-assertion.js';
 import {
   AGENT_HALF_PEERS_EVENTS_PULL_PATH,
+  PEER_CONSUMER_MAX_IN_FLIGHT,
   PEER_PROVIDER_MAX_IN_FLIGHT,
   PEER_RESPONSE_MAX_MS,
   PEER_RESPONSE_SWEEP_MS,
@@ -256,6 +259,8 @@ export interface PeerGatewayOptions extends AgentForwardTimeouts {
   recheck?: ((call: PeerOpenCall) => MaybePromise<boolean>) | undefined;
   /** Calls open to one provider at most; default `PEER_PROVIDER_MAX_IN_FLIGHT`. */
   readonly maxInFlightPerProvider?: number | undefined;
+  /** Calls one consumer keeps open at most; default `PEER_CONSUMER_MAX_IN_FLIGHT`. */
+  readonly maxInFlightPerConsumer?: number | undefined;
   /** The longest an answer stays open; default `PEER_RESPONSE_MAX_MS`. */
   readonly responseMaxMs?: number | undefined;
   /** How often open answers are checked; default `PEER_RESPONSE_SWEEP_MS`. */
@@ -376,11 +381,14 @@ export function createPeerGateway(
 ): (req: Http2ServerRequest, res: Http2ServerResponse, consumer: string) => Promise<void> {
   const logger = opts.logger;
   const maxInFlight = opts.maxInFlightPerProvider ?? PEER_PROVIDER_MAX_IN_FLIGHT;
+  const maxConsumerInFlight = opts.maxInFlightPerConsumer ?? PEER_CONSUMER_MAX_IN_FLIGHT;
   const responseMaxMs = opts.responseMaxMs ?? PEER_RESPONSE_MAX_MS;
   const sweepMs = opts.sweepMs ?? PEER_RESPONSE_SWEEP_MS;
 
   /** Calls open per provider. */
   const inFlight = new Map<string, number>();
+  /** Calls open per consumer. */
+  const consumerInFlight = new Map<string, number>();
 
   interface OpenEntry {
     readonly call: PeerOpenCall;
@@ -485,12 +493,20 @@ export function createPeerGateway(
     }
   }
 
-  /** A call's answer is complete: no longer open, one less in flight to its provider. */
-  function untrack(res: Http2ServerResponse, provider: string): void {
+  function release(counts: Map<string, number>, key: string): void {
+    const left = (counts.get(key) ?? 1) - 1;
+    if (left <= 0) counts.delete(key);
+    else counts.set(key, left);
+  }
+
+  /**
+   * A call's answer is complete: no longer open, one less in flight to its
+   * provider and from its consumer.
+   */
+  function untrack(res: Http2ServerResponse, provider: string, consumer: string): void {
     open.delete(res);
-    const left = (inFlight.get(provider) ?? 1) - 1;
-    if (left <= 0) inFlight.delete(provider);
-    else inFlight.set(provider, left);
+    release(inFlight, provider);
+    release(consumerInFlight, consumer);
   }
 
   async function handleCall(
@@ -615,6 +631,18 @@ export function createPeerGateway(
       plan = built;
     }
 
+    // The consumer's own load first: one that has its share open is told
+    // so, never that the provider is busy.
+    const openFromConsumer = consumerInFlight.get(consumer) ?? 0;
+    if (openFromConsumer >= maxConsumerInFlight) {
+      return deny(
+        429,
+        'too_many_calls',
+        'Too many calls in progress',
+        { maxInFlight: maxConsumerInFlight },
+        { 'retry-after': String(BUSY_RETRY_AFTER_SECONDS) },
+      );
+    }
     const openToProvider = inFlight.get(provider) ?? 0;
     if (openToProvider >= maxInFlight) {
       return deny(
@@ -636,6 +664,7 @@ export function createPeerGateway(
       ...(user ? { user } : {}),
     };
     inFlight.set(provider, openToProvider + 1);
+    consumerInFlight.set(consumer, openFromConsumer + 1);
     track(
       res,
       {
@@ -669,7 +698,7 @@ export function createPeerGateway(
         onward !== null ? { [PEER_DELEGATION_HEADER]: onward } : {},
       );
     } finally {
-      untrack(res, provider);
+      untrack(res, provider, consumer);
     }
     done(outcome, { provider, endpoint, plan, user: user !== null });
   }

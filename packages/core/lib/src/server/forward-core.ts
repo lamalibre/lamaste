@@ -392,6 +392,7 @@ const USER_SURFACE_ERROR_TEXTS: Readonly<Record<number, string>> = Object.freeze
   403: 'Forbidden',
   404: 'Not found',
   413: 'Request body too large',
+  429: 'Too many requests in progress',
   499: 'Request cancelled',
   500: 'Internal error',
   502: 'The application is unavailable',
