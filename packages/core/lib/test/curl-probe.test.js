@@ -273,6 +273,8 @@ const dir = mkdtempSync(path.join(tmpdir(), 'curl-probe-'));
  *   and behaves as strict over TLS 1.2 (a first TLS 1.3-only connection
  *   fails there);
  * - `never`: exits 60 without connecting.
+ * - `blind`: as `never` in the probe's runs (exits 60 without a handshake),
+ *   but connects to Linux's shared-object read like any curl.
  * - `hold`: connects to the listener through a process that holds the
  *   connection open, sending nothing, for 15 s, and exits 0 itself.
  * - `forged`: offers protocol names with line breaks in them, writing
@@ -305,6 +307,7 @@ if (lockAt !== undefined && args.includes('--cacert')) {
   }
 }
 if (mode === 'never') process.exit(60);
+if (mode === 'blind' && args.includes('--cacert')) process.exit(60);
 if (mode === 'hold' && args.includes('--cacert')) {
   // Hands a connection to the listener over to a process of its own that
   // holds it open and sends nothing: it outlives the probe's budget, exits
@@ -991,8 +994,10 @@ test(
           mode,
         );
       } finally {
-        chmodSync(readFileSync(`${curl}.locked`, 'utf8'), 0o700);
+        const locked = `${curl}.locked`;
+        if (existsSync(locked)) chmodSync(readFileSync(locked, 'utf8'), 0o700);
       }
+      assert.ok(existsSync(`${curl}.locked`), `${mode}: the lock was taken`);
       const runsBefore = probeRunsOf(curl).length;
       assert.ok(
         !existsSync(path.join(state, 'curl-verdicts.json')),
@@ -1017,8 +1022,8 @@ test(
       // Presents its certificate in the first run (TLS 1.2), then the
       // directory turns read-only.
       ['leaky+lock1', 'certificate_presented'],
-      // Exits 60 without connecting in the first run: no handshake.
-      ['never+lock1', 'no_handshake'],
+      // Exits 60 without a handshake in the first run.
+      ['blind+lock1', 'no_handshake'],
       // Exits 35 where it should exit 60, in both verify runs; the first
       // control run's files then cannot be written.
       ['exit35+lock2', 'unexpected_exit'],
@@ -1036,8 +1041,10 @@ test(
           mode,
         );
       } finally {
-        chmodSync(readFileSync(`${curl}.locked`, 'utf8'), 0o700);
+        const locked = `${curl}.locked`;
+        if (existsSync(locked)) chmodSync(readFileSync(locked, 'utf8'), 0o700);
       }
+      assert.ok(existsSync(`${curl}.locked`), `${mode}: the lock was taken`);
       // Kept as the gate keeps that finding when every run took place: a
       // certificate presented on disk too, the others in memory only.
       const file = path.join(state, 'curl-verdicts.json');
