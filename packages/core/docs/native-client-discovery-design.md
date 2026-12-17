@@ -128,13 +128,16 @@ person has signed in).
   that exist. A directory written before the record names the files on disk while the host has a client and
   takes its redirect paths from the clients, still only while `redirect.html` exists.
 - **The guard never waits.** The backend guard (`Authorization` cleared, `WWW-Authenticate` hidden) follows the
-  clients alone (`nativeGuardOf`). A client added is left out of Authelia until a rewrite of its host's vhost has
-  succeeded since (`planNativeClients`; marked before the row is written, so no rendering — the change's own, the
-  identity tick's — knows it before its host's guard is live); the rewrite that clears it renders Authelia again.
-  A client change rewrites its host's vhost first, then renders Authelia, syncs the files and rewrites every host
-  whose files changed. A rewrite not done is kept pending (by host; the hosts of changed files by name, resolved
-  at the next flush) and retried on every minute tick, whatever its sync's outcome (`flushPendingNativeVhosts`);
-  each hold has a generation, and a rewrite releases only the holds it started with. A web surface's move holds
-  the tunnel and sites locks every rewrite takes: it renders the site's vhost with the host's native files
-  itself, rewrites nothing else, and leaves the site and any host whose files changed to the tick. `lamaste-priv`
+  clients alone (`nativeGuardOf`). Authelia signs no one in with a tunnel host's client while the tunnel's
+  installed, enabled vhost lacks the guard (`planNativeClients` reads the vhost on disk, `hasNativeBackendGuard`):
+  it holds across a restart, a crash between the client's row and its first rewrite, and a rewrite or start-up
+  reconcile nginx refused. A plugin-owned site needs no guard (it proxies only to the panel, `Authorization`
+  cleared). A client change rewrites its host's vhost first, then renders Authelia, syncs the files and rewrites
+  every host whose files changed. A rewrite counts only when it took effect — one nginx refused, or a tunnel's the
+  reconcile left as it was, throws — and one not done is kept pending (by host; the hosts of changed files by
+  name, resolved at the next flush) and retried on every minute tick, whatever its sync's outcome
+  (`flushPendingNativeVhosts`), which renders Authelia again after a tunnel's rewrite took effect; each hold has
+  a generation, and a rewrite releases only the hold it started with. A web surface's move holds the tunnel and
+  sites locks every rewrite takes: it renders the site's vhost with the host's native files itself, rewrites
+  nothing else, and leaves the site and any host whose files changed to the tick. `lamaste-priv`
   needed no change; its tests cover the location and the header.

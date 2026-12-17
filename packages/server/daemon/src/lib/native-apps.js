@@ -50,6 +50,7 @@ import {
 import { httpError } from './app-error.js';
 import { recordAuditBestEffort } from './audit.js';
 import { activeDomainNames } from './domains.js';
+import { appVhostName, hasNativeBackendGuard, isSiteEnabled, readInstalledVhost } from './nginx.js';
 import { deleteNativeGrantsOfClient, revokeNativeGrants } from './native-grants.js';
 import { getStateDb } from './state-db.js';
 import { readSites, readTunnels } from './state.js';
@@ -230,9 +231,15 @@ async function clientRowOr404(clientId) {
 /**
  * What Authelia is told of the served native clients of `domains` (the
  * active domains a rendering read): core `AutheliaNativeClient`s. Call it
- * under the domain rendering lock (`lib/plugin-oidc.js`). A client whose
- * host's vhost has not been rewritten since the client was added — its
- * guard not yet live — is left out until it is.
+ * under the domain rendering lock (`lib/plugin-oidc.js`).
+ *
+ * A tunnel host's client is left out while the tunnel's installed vhost
+ * passes `Authorization` to its backend — an enabled vhost without the
+ * native guard (`nginx.js` `hasNativeBackendGuard`): no one signs in with a
+ * client whose bearer token would reach the backend. Read from the vhost
+ * on disk, so it holds across restarts and failed rewrites. A plugin-owned
+ * site needs no guard: it proxies only to the panel, `Authorization`
+ * cleared.
  *
  * @param {ReadonlyArray<{ name: string }>} domains
  * @returns {Promise<import('@lamalibre/lamaste/server').AutheliaNativeClient[]>}
@@ -241,21 +248,38 @@ export async function planNativeClients(domains) {
   const names = domains.map((d) => d.name);
   const [tunnels, sites] = await Promise.all([readTunnels(), readSites()]);
   const state = { tunnels, sites, domains: names };
-  return (await clientRows())
-    .filter((c) => !guardPending.has(c.clientId))
+  const served = (await clientRows())
     .map((c) => resolveNativeClient(c, state))
-    .filter((c) => c.served)
-    .map((c) => ({
-      clientId: c.clientId,
-      name: c.name,
-      fqdn: c.fqdn,
-      domain: c.domain,
-      ...(c.kind === 'desktop'
-        ? { kind: 'desktop', loopbackPaths: c.loopbackPaths }
-        : { kind: 'mobile', redirectPaths: c.redirectPaths }),
-      accessTokenMinutes: c.accessTokenMinutes,
-      idleDays: c.idleDays,
-    }));
+    .filter((c) => c.served);
+  const admitted = [];
+  for (const c of served) {
+    if (c.hostKind !== 'tunnel' || (await tunnelGuardLive(c.fqdn))) admitted.push(c);
+  }
+  return admitted.map((c) => ({
+    clientId: c.clientId,
+    name: c.name,
+    fqdn: c.fqdn,
+    domain: c.domain,
+    ...(c.kind === 'desktop'
+      ? { kind: 'desktop', loopbackPaths: c.loopbackPaths }
+      : { kind: 'mobile', redirectPaths: c.redirectPaths }),
+    accessTokenMinutes: c.accessTokenMinutes,
+    idleDays: c.idleDays,
+  }));
+}
+
+/**
+ * Whether tunnel host `fqdn`'s vhost keeps a native app's bearer token
+ * from its backend: the guard installed, or no enabled vhost to pass it.
+ *
+ * @param {string} fqdn
+ */
+async function tunnelGuardLive(fqdn) {
+  const name = appVhostName(fqdn);
+  const installed = await (vhostDeps?.readInstalledVhost ?? readInstalledVhost)(name);
+  if (installed === null) return true;
+  if (!(await (vhostDeps?.isSiteEnabled ?? isSiteEnabled)(name))) return true;
+  return hasNativeBackendGuard(installed);
 }
 
 /**
@@ -287,16 +311,17 @@ export async function writeNativeAppsProjection(served) {
 /**
  * After a change of native clients: the vhosts of `hosts` — the hosts whose
  * client changed — rewritten first (their backend guard follows the
- * clients alone, `native-files.js` `nativeGuardOf`, so it is in place
- * before Authelia can sign anyone in with a new client), then Authelia and
+ * clients alone, `native-files.js` `nativeGuardOf`; Authelia signs no one
+ * in with a tunnel host's client before the installed vhost has it —
+ * {@link planNativeClients}), then Authelia and
  * Gatekeeper's projection rendered, then the hosts' files written
  * (`native-files.js`), then the vhosts of every host whose files changed
  * rewritten (best effort; warnings).
  *
  * Every render is safe at any time: a vhost names only the files a sync
- * wrote and that are on disk (`nativeHostOf`). A rewrite not done — it
- * failed, or the caller holds the tunnel or sites lock a rewrite takes —
- * stays pending, and the native tick does it ({@link flushPendingNativeVhosts}).
+ * wrote and that are on disk (`nativeHostOf`). A rewrite not done — nginx
+ * refused it, the reconcile left it as it was, or the caller holds the
+ * tunnel or sites lock a rewrite takes — stays pending, and the native tick does it ({@link flushPendingNativeVhosts}).
  *
  * @param {import('pino').Logger | undefined} logger
  * @param {ReadonlyArray<{ kind: 'site' | 'tunnel', id: string }>} [hosts]
@@ -350,19 +375,9 @@ const heldVhosts = new Map();
 /** @type {Set<string>} */
 const pendingFqdns = new Set();
 /**
- * The clients added whose host's guard is not yet known to be live: no
- * rewrite of their host's vhost has succeeded since. They are left out of
- * Authelia ({@link planNativeClients}), so no one signs in with a client
- * whose host still passes `Authorization` to its backend. By client id:
- * the host's key and the generation of the mark.
- *
- * @type {Map<string, { key: string, generation: number }>}
- */
-const guardPending = new Map();
-/**
- * Every hold and mark takes the next generation; a rewrite clears only
- * what was there when it started, so a flush that overlaps another
- * change never drops that change's hold.
+ * Every hold takes the next generation; a rewrite clears only the hold it
+ * started with, so a flush that overlaps another change never drops that
+ * change's hold.
  */
 let generation = 0;
 
@@ -371,12 +386,6 @@ const heldKey = (host) => `${host.kind}:${host.id}`;
 function holdHostVhost(host) {
   generation += 1;
   heldVhosts.set(heldKey(host), { kind: host.kind, id: host.id, generation });
-}
-
-/** Mark `clientId` as added to `host`: the host held, the client kept from Authelia until it is rewritten. */
-function markGuardPending(clientId, host) {
-  holdHostVhost(host);
-  guardPending.set(clientId, { key: heldKey(host), generation });
 }
 
 /**
@@ -393,10 +402,12 @@ export function noteNativeFilesChanged(fqdns) {
  * Rewrite every pending vhost once: the hosts named by a changed file set
  * are resolved first (a name no host has any more is dropped — its vhost
  * went with it; a failed lookup keeps them for the next flush), then each
- * held host is rewritten; one that fails stays held. Never call it while
- * holding the tunnel or sites lock: a rewrite takes one. A client kept
- * from Authelia whose host's rewrite succeeded is rendered into it then
- * (unless `renderReleased` is false: the caller renders next). Returns
+ * held host is rewritten; one that fails — nginx refused it, or the
+ * reconcile left it as it was — stays held. Never call it while holding
+ * the tunnel or sites lock: a rewrite takes one. After a tunnel's rewrite
+ * succeeded Authelia is rendered again (unless `renderReleased` is false:
+ * the caller renders next), so a client {@link planNativeClients} left out
+ * until its host's guard was installed is signed in with at once. Returns
  * how many rewrites failed.
  *
  * @param {import('pino').Logger | undefined} logger
@@ -423,12 +434,7 @@ export async function flushPendingNativeVhosts(logger, { renderReleased = true }
     try {
       await refreshHostVhost(host, logger);
       if (heldVhosts.get(key)?.generation === held.generation) heldVhosts.delete(key);
-      for (const [clientId, mark] of [...guardPending]) {
-        if (mark.key === key && mark.generation <= held.generation) {
-          guardPending.delete(clientId);
-          released = true;
-        }
-      }
+      if (host.kind === 'tunnel') released = true;
     } catch (err) {
       failed += 1;
       logger?.warn(
@@ -474,9 +480,12 @@ async function hostsOfFqdns(fqdns) {
 }
 
 /**
- * Bring the vhost of one application host in line with its native client:
- * a site through its web surface's refresh, a tunnel through the
- * user-surface reconcile.
+ * Bring the vhost of one application host in line with its native client —
+ * a site's under the sites lock (`web-surface.js`
+ * `reconcileWebSurfaceVhost`), a tunnel's through the user-surface
+ * reconcile — and throw when it was not: nginx refused it, or the
+ * reconcile left the tunnel's as it was (a host gone, or a tunnel without
+ * a vhost, is nothing to do).
  *
  * @param {{ kind: 'site' | 'tunnel', id: string }} host
  * @param {import('pino').Logger | undefined} logger
@@ -487,12 +496,31 @@ async function refreshHostVhost(host, logger) {
     const site = (await readSites()).find((s) => s.id === host.id);
     const route = site ? siteUserSurfaceRoute(site) : null;
     if (!route) return;
-    const { refreshWebSurface } = await import('./web-surface.js');
-    await refreshWebSurface(route, logger);
+    const { reconcileWebSurfaceVhost } = await import('./web-surface.js');
+    await reconcileWebSurfaceVhost(route);
     return;
   }
   const { reconcileUserSurfaceVhosts } = await import('./vhost-reconcile.js');
-  await reconcileUserSurfaceVhosts(logger ?? SILENT, null, { ids: [host.id] });
+  const result = await reconcileUserSurfaceVhosts(
+    logger ?? SILENT,
+    null,
+    { ids: [host.id] },
+    vhostDeps?.tunnelReconcileDeps ?? undefined,
+  );
+  const failure =
+    result.failed[0]?.error ??
+    result.skipped.find((s) => s.reason !== 'no vhost installed')?.reason;
+  if (failure) throw new Error(`The tunnel's vhost was not rewritten: ${failure}`);
+}
+
+/**
+ * @type {{ readInstalledVhost?: (name: string) => Promise<string | null>, isSiteEnabled?: (name: string) => Promise<boolean>, tunnelReconcileDeps?: object } | null}
+ */
+let vhostDeps = null;
+
+/** Tests: the installed vhosts a tunnel host's guard is read from, and the reconcile's deps; null restores. */
+export function setNativeVhostDepsForTests(deps) {
+  vhostDeps = deps;
 }
 
 /** @type {((host: { kind: 'site' | 'tunnel', id: string }, logger: unknown) => Promise<void>) | null} */
@@ -503,7 +531,6 @@ export function setNativeHostVhostRefreshForTests(fn) {
   vhostRefreshForTests = fn;
   if (!fn) {
     heldVhosts.clear();
-    guardPending.clear();
     pendingFqdns.clear();
   }
 }
@@ -546,10 +573,7 @@ export async function createNativeClient(input, { actor, logger }) {
   }
   const db = await getStateDb();
   const now = Date.now();
-  // Before the row exists: no rendering of Authelia (this change's, the
-  // identity tick's) knows the client until its host's guard is live.
   const host = { kind: spec.hostKind, id: spec.hostId };
-  markGuardPending(clientId, host);
   try {
     db.prepare(
       `INSERT INTO native_clients (client_id, kind, host_kind, host_id, name,
@@ -573,7 +597,6 @@ export async function createNativeClient(input, { actor, logger }) {
       now,
     );
   } catch (err) {
-    guardPending.delete(clientId);
     if (!isUniqueViolation(err)) throw err;
     const taken = db.prepare('SELECT 1 FROM native_clients WHERE client_id = ?').get(clientId);
     throw taken

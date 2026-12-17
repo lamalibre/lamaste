@@ -323,6 +323,21 @@ async function reconcileOwnedSiteVhost(site, route, tunnels) {
 }
 
 /**
+ * Bring the vhost of plugin `route`'s site in line now (under the sites
+ * lock), throwing when it could not be — the native clients' host
+ * rewrites (`native-apps.js`), which keep a host pending until it is.
+ * Nothing when the plugin owns no site.
+ *
+ * @param {string} route
+ */
+export async function reconcileWebSurfaceVhost(route) {
+  await withSitesLock(async () => {
+    const site = ownedSiteOf(route, await readSites());
+    if (site) await reconcileOwnedSiteVhost(site, route, await readTunnels());
+  });
+}
+
+/**
  * Whether plugin `route`'s web surface is served may have changed — its
  * version was approved, updated or reverted, it was hosted, unhosted or
  * uninstalled: serve its approved tree, then bring its site's vhost in

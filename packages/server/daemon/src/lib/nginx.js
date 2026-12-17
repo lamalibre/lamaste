@@ -1762,6 +1762,19 @@ const NATIVE_BACKEND_GUARD = `
         proxy_hide_header WWW-Authenticate;`;
 
 /**
+ * Whether an installed vhost keeps a native app's bearer token from its
+ * backend ({@link NATIVE_BACKEND_GUARD}): what Authelia waits for before it
+ * signs anyone in with a native client of a tunnel host
+ * (`native-apps.js` `planNativeClients`).
+ *
+ * @param {string} config
+ * @returns {boolean}
+ */
+export function hasNativeBackendGuard(config) {
+  return config.includes(NATIVE_BACKEND_GUARD);
+}
+
+/**
  * Write a public vhost — no authentication, direct proxy.
  * Used for tunnels with accessMode='public'.
  */

@@ -940,18 +940,51 @@ test('a client change rewrites its host’s vhost at once, whether its files syn
   }
 });
 
-test('a client added is kept from Authelia until its host’s vhost is rewritten — whatever renders Authelia meanwhile', async () => {
-  const domains = [{ name: D }];
-  const planned = async () => (await lib.planNativeClients(domains)).map((c) => c.clientId);
-  let failRewrite = true;
-  const seenDuringRewrite = [];
-  lib.setNativeHostVhostRefreshForTests(async () => {
-    // What the identity tick would render while the host is held.
-    seenDuringRewrite.push(await planned());
-    if (failRewrite) throw new Error('nginx -t failed');
+test('a tunnel host’s client is signed in only once its installed vhost keeps the token from the backend — across a restart and failed rewrites', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const { servedUserSurfaceRoutes } = await import('../src/lib/user-surface.js');
+  const { reconcileUserSurfaceVhosts } = await import('../src/lib/vhost-reconcile.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  // The tunnel's vhost as installed before it had a native client.
+  const unguarded = nginx.renderTunnelVhost(
+    'restricted',
+    TUNNEL.fqdn,
+    D,
+    8080,
+    `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+  ).config;
+  assert.equal(nginx.hasNativeBackendGuard(unguarded), false);
+  const vhosts = new Map([[name, unguarded]]);
+  const enabled = new Set([name]);
+  let failInstall = true;
+  const readInstalledVhost = async (n) => vhosts.get(n) ?? null;
+  const isSiteEnabled = async (n) => enabled.has(n);
+  const reconcileDeps = {
+    readTunnels: lib.readTunnels,
+    readInstalledVhost,
+    isSiteEnabled,
+    async installVhost(n, config) {
+      if (failInstall) throw new Error('nginx -t failed');
+      vhosts.set(n, config);
+    },
+    servedUserSurface: servedUserSurfaceRoutes,
+    // The files' directory shown under the web root nginx is given.
+    nativeHostOf: async (fqdn) => {
+      const native = await lib.nativeHostOf(fqdn);
+      return native && { ...native, dir: `/var/www/lamaste/native/${fqdn}` };
+    },
+    nativeGuardOf: lib.nativeGuardOf,
+  };
+  lib.setNativeVhostDepsForTests({
+    readInstalledVhost,
+    isSiteEnabled,
+    tunnelReconcileDeps: reconcileDeps,
   });
+  const planned = async () => (await lib.planNativeClients([{ name: D }])).map((c) => c.clientId);
+  const rendered = () => provider.options.nativeClients.map((c) => c.clientId);
   let clientId;
   try {
+    // nginx refuses the rewrite: a warning, and Authelia does not know it.
     const created = await call('POST', '/api/native-apps', {
       kind: 'desktop',
       slug: 'guarded',
@@ -966,23 +999,52 @@ test('a client added is kept from Authelia until its host’s vhost is rewritten
       created.json().warnings?.some((w) => w.step === 'vhost'),
       created.body,
     );
-    // Not in Authelia: not while the rewrite ran, not in this change's
-    // rendering, not in a later one (the identity tick's).
-    assert.ok(seenDuringRewrite.length > 0);
-    for (const ids of seenDuringRewrite) assert.ok(!ids.includes(clientId));
-    assert.ok(!provider.options.nativeClients.some((c) => c.clientId === clientId));
     assert.ok(!(await planned()).includes(clientId));
-    // A tick whose rewrite succeeds: the guard is live, the client known.
-    failRewrite = false;
+    assert.ok(!rendered().includes(clientId));
+    // A tick whose rewrite nginx refuses too: still held, still left out.
     await lib.nativeTick(quiet);
+    assert.ok(!(await planned()).includes(clientId));
+    assert.equal(nginx.hasNativeBackendGuard(vhosts.get(name)), false);
+
+    // nginx takes it at the next tick: the guard installed, the client
+    // rendered into Authelia by that tick, not a minute later.
+    failInstall = false;
+    await lib.nativeTick(quiet);
+    assert.ok(nginx.hasNativeBackendGuard(vhosts.get(name)));
     assert.ok((await planned()).includes(clientId));
-    assert.ok(provider.options.nativeClients.some((c) => c.clientId === clientId));
+    assert.ok(rendered().includes(clientId));
+
+    // A restart (nothing held in memory) with the vhost on disk unguarded:
+    // left out — read from the vhost, not from what the panel remembers.
+    vhosts.set(name, unguarded);
+    lib.setNativeHostVhostRefreshForTests(null);
+    assert.ok(!(await planned()).includes(clientId));
+    // The start-up reconcile fails: still left out.
+    failInstall = true;
+    const refused = await reconcileUserSurfaceVhosts(
+      quiet,
+      null,
+      { ids: [TUNNEL.id] },
+      reconcileDeps,
+    );
+    assert.equal(refused.failed.length, 1);
+    assert.ok(!(await planned()).includes(clientId));
+    // It installs the guard: signed in with.
+    failInstall = false;
+    await reconcileUserSurfaceVhosts(quiet, null, { ids: [TUNNEL.id] }, reconcileDeps);
+    assert.ok((await planned()).includes(clientId));
+    // A vhost not enabled passes nothing to the backend: admitted.
+    vhosts.set(name, unguarded);
+    enabled.clear();
+    assert.ok((await planned()).includes(clientId));
   } finally {
-    failRewrite = false;
+    failInstall = false;
+    lib.setNativeHostVhostRefreshForTests(async () => {});
     if (clientId) {
       assert.equal((await call('DELETE', `/api/native-apps/${clientId}`)).statusCode, 200);
     }
     lib.setNativeHostVhostRefreshForTests(null);
+    lib.setNativeVhostDepsForTests(null);
   }
 });
 
@@ -1074,6 +1136,19 @@ test('a web surface’s move, holding the tunnel and sites locks, rewrites no vh
     assert.equal(outcome, 'done', 'the move returns while it holds the locks');
 
     // The tick rewrites the host whose files the move's sync changed.
+    lib.setNativeHostVhostRefreshForTests(record);
+    rewrites.length = 0;
+    await lib.nativeTick(quiet);
+    assert.deepEqual(rewrites, [`tunnel:${TUNNEL.id}`]);
+
+    // A move that changes no file: its destination is held all the same,
+    // and rewritten by the tick.
+    lib.setNativeHostVhostRefreshForTests(null);
+    await withTunnelLock(() =>
+      lib.withSitesLock(() =>
+        lib.moveNativeClientHost(tunnel, tunnel, { actor: 'admin', logger: quiet }),
+      ),
+    );
     lib.setNativeHostVhostRefreshForTests(record);
     rewrites.length = 0;
     await lib.nativeTick(quiet);
