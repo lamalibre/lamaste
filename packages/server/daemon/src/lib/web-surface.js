@@ -323,6 +323,21 @@ async function reconcileOwnedSiteVhost(site, route, tunnels) {
 }
 
 /**
+ * Bring the vhost of plugin `route`'s site in line now (under the sites
+ * lock), throwing when it could not be — the native clients' host
+ * rewrites (`native-apps.js`), which keep a host pending until it is.
+ * Nothing when the plugin owns no site.
+ *
+ * @param {string} route
+ */
+export async function reconcileWebSurfaceVhost(route) {
+  await withSitesLock(async () => {
+    const site = ownedSiteOf(route, await readSites());
+    if (site) await reconcileOwnedSiteVhost(site, route, await readTunnels());
+  });
+}
+
+/**
  * Whether plugin `route`'s web surface is served may have changed — its
  * version was approved, updated or reverted, it was hosted, unhosted or
  * uninstalled: serve its approved tree, then bring its site's vhost in
@@ -971,11 +986,15 @@ export function moveWebSurfaceFromTunnel(route, tunnelId, { actor, logger }) {
         wroteSites = true;
         await writeTunnels(movedTunnels);
         wroteTunnels = true;
+        // The host's native files go with the hostname (named by it, read
+        // under these locks without taking any).
+        const { nativeHostOf } = await import('./native-files.js');
         await deps.moveAppVhostToWebSurface(tunnel.fqdn, site, certDir, domain, {
           route,
           served: (await webSurfaceServing(route, movedTunnels)).served,
           maxBodySizeMb: agentHalfMaxBodyMb(plugin),
           treesDir: webTreesDir(route),
+          native: await nativeHostOf(tunnel.fqdn),
         });
       } catch (err) {
         const undo = async (what, step) => {

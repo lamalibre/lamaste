@@ -111,8 +111,51 @@ person has signed in).
   shape; the bearer `401`'s `WWW-Authenticate` gains `resource_metadata` only on hosts with a served client
   (`bearerChallenge`, the hostname checked literal before it is written inside single quotes). Hosts without one
   render byte for byte as before — `nginx-vhosts.test.js` pins five such renderings by SHA-256.
-- A host whose clients the pure renderers refuse (`clientFilesOf`) is logged and left without files, and
-  `nativeHostOf` applies the same check, so its vhost has no locations and its `401` no `resource_metadata`; the
-  state database (the redirect page's brand and language) is read first, outside that check, so a failing read
-  throws and every host keeps its last good files. `lamaste-priv`
+- A host whose clients the pure renderers refuse (`clientFilesOf`) is logged and left without files, so its vhost
+  has no locations and its `401` no `resource_metadata`. The redirect page is rendered first, once per domain from
+  the state database (its brand and language), outside that check, so a failing read throws and every host keeps
+  its last good files.
+- **A vhost names only files on disk.** Each host's directory also holds `native-host.json` (never served): what
+  the last successful sync wrote — the clients it was written for, the shared files (the discovery document) and
+  the mobile client's own files and redirect paths — written after the files and before stale ones are removed;
+  temporary files a crash left are removed and the directory is fsynced; one sync runs at a time. `nativeHostOf`
+  names a file only when the record lists it and it is on disk at render time, and only while the client it was
+  written for is still registered on the host (enabled or not): the discovery document while any of the record's
+  clients is, the mobile client's files while that client is. A deleted client's files are never named, nor a
+  host's deleted and made again under the same name; a disabled client keeps its last files until a sync. It
+  never reads the clients' settings, so every render — a client change, the minute tick, the start-up reconcile
+  (which runs before the first sync), a web surface's move, an unrelated site or tunnel edit — names only files
+  that exist. A directory written before the record names the files on disk while the host has a client and
+  takes its redirect paths from the clients, still only while `redirect.html` exists.
+- **The guard never waits.** The backend guard (`Authorization` cleared, `WWW-Authenticate` hidden) follows the
+  clients alone (`nativeGuardOf`). A tunnel host's client is not served — `reason: host_guard_pending`, so neither
+  Authelia nor Gatekeeper's projection nor the broker admits it, and the panel and CLI say why — while the tunnel's
+  installed vhost lacks the guard, linked or not (a link can come back without a rewrite); a tunnel without a
+  vhost passes nothing (`readHostState` → `unguardedTunnelHosts`, read from disk, `hasNativeBackendGuard`; a vhost
+  that cannot be read counts as unguarded, logged). It holds across a restart, a crash between the client's row
+  and its first rewrite, and a rewrite or start-up reconcile nginx refused; Authelia is rendered again right after
+  the start-up tunnel reconcile. A plugin-owned site needs no guard (it proxies only to the panel,
+  `Authorization` cleared). A client change rewrites its host's vhost first, then renders Authelia, syncs the files
+  and rewrites every host whose files changed. A rewrite counts only when it took effect — one nginx refused, or a
+  tunnel's the reconcile left as it was, throws; a site's goes through `reconcileWebSurfaceVhost` — and one not
+  done is kept pending (by host; the hosts of changed files by name, resolved at the next flush) and retried on
+  every minute tick, whatever its sync's outcome (`flushPendingNativeVhosts`); the tick also holds every tunnel
+  host whose clients wait for its guard, so the retry outlives a restart. When the minute's retry
+  fails, the administrators are told (once a day per host, again after a rewrite took effect). While a client
+  waits, its grants stay (a refresh answers unavailable) and its access tokens are forgotten — at every rendering
+  of Authelia, at every minute tick before its rewrite (one that installs the guard leaves the rendering after it
+  nothing to find), and on the bearer path; planning forgets nothing — so a token the backend may have seen is
+  unknown when replayed. A projection that cannot be parsed — read as Gatekeeper reads it (core `parseNativeAppsProjection`) — counts as
+  empty and is written anew. So does a projection another version wrote, after a downgrade: until the full write after
+  Authelia's rendering, the narrowed write admits no client (fail closed), and if that rendering fails no native
+  client signs anyone in until the next one succeeds. The tokens of waiting clients are forgotten before either
+  write, so a failed write skips nothing. Gatekeeper's
+  projection is narrowed before Authelia is rendered and completed after it: a client Authelia stops serving
+  leaves it even when that rendering fails. After any tunnel's rewrite Authelia is rendered again: one that
+  took effect admits its clients at once; one nginx refused corrects a rendering that read the vhost between its
+  write and its restore. Two windows of milliseconds remain: that one, and the moment between a guarded write and
+  nginx's reload. Each hold has a generation, and a rewrite releases only the hold it started with. A web surface's
+  move holds the tunnel and sites locks every rewrite takes: it renders the site's vhost with the host's native
+  files itself, rewrites nothing else, and leaves the site and any host whose files changed to the tick.
+  `lamaste-priv`
   needed no change; its tests cover the location and the header.

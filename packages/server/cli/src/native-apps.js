@@ -246,6 +246,8 @@ export function nativeClientStateText(client) {
       host_public: 'not served — its host is public',
       host_disabled: 'not served — its host is disabled',
       domain_inactive: 'not served — its host lies under no active domain',
+      host_guard_pending:
+        'not served — its host’s vhost could not be rewritten to keep the token from the backend; reconfigure the tunnel',
     }[client.reason] ?? 'not served'
   );
 }

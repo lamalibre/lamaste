@@ -376,6 +376,31 @@ export async function deleteNativeGrantsOfClient(clientId) {
   }
 }
 
+/**
+ * Forget every access token of the grants of `clientIds` (their host's
+ * vhost lacks the guard: `native-apps.js` `forgetGuardPendingAccessTokens`).
+ * The grants and refresh tokens stay. Answers how many were forgotten.
+ *
+ * @param {readonly string[]} clientIds
+ */
+export async function forgetAccessTokensOfClients(clientIds) {
+  const db = await getStateDb();
+  const forget = db.prepare(
+    `DELETE FROM native_access_tokens
+     WHERE grant_id IN (SELECT grant_id FROM native_grants WHERE client_id = ?)`,
+  );
+  let forgotten = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const id of clientIds) forgotten += Number(forget.run(id).changes);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return forgotten;
+}
+
 function dropGrantRowsSync(db, grantIds) {
   const tokens = db.prepare('DELETE FROM native_refresh_tokens WHERE grant_id = ?');
   const access = db.prepare('DELETE FROM native_access_tokens WHERE grant_id = ?');
@@ -716,7 +741,8 @@ export function scheduleNativeStandingCheck({ checkHostGrant = false, logger } =
  * One tick: native clients whose host is gone removed, every live grant
  * checked (restricted hosts' grants too), old rows pruned, the hosts'
  * discovery documents, association files and redirect pages written where
- * they changed.
+ * they changed, then the vhosts still pending rewritten (those hosts', and
+ * any a change left).
  *
  * @param {import('pino').Logger} [logger]
  */
@@ -731,11 +757,24 @@ export async function nativeTick(logger) {
   }
   // The hosts' files follow the clients and their domains' brand and
   // language (a change of either is seen within a minute).
+  // Then the vhosts still to rewrite — of the hosts whose files changed,
+  // and any a change left pending — whatever the sync's outcome: every
+  // render names only files on disk.
   try {
     const { syncNativeAppFiles } = await import('./native-files.js');
-    await syncNativeAppFiles({ logger });
+    const { noteNativeFilesChanged } = await import('./native-apps.js');
+    noteNativeFilesChanged(await syncNativeAppFiles({ logger }));
   } catch (err) {
     logger?.warn({ err: err.message }, 'Native app files were not written');
+  }
+  try {
+    const { flushPendingNativeVhosts, holdUnguardedNativeHosts } = await import('./native-apps.js');
+    // A tunnel host whose clients wait for its guard is retried after a
+    // restart too: read from its vhost, not from memory.
+    await holdUnguardedNativeHosts(logger);
+    await flushPendingNativeVhosts(logger, { notify: true });
+  } catch (err) {
+    logger?.warn({ err: err.message }, 'Native hosts’ vhosts were not rewritten');
   }
 }
 

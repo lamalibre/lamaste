@@ -441,6 +441,14 @@ export async function auditDeletedTunnelUserSurface(tunnel, opts) {
 /** Replaces the reconcile's nginx and state access (tests: no nginx to read or write). */
 let reconcileDepsOverride = null;
 
+/** @type {((route: string) => Promise<object | null>) | null} */
+let servedHostForTests = null;
+
+/** Tests: what serves a route's user surface. */
+export function setServedUserSurfaceHostForTests(fn) {
+  servedHostForTests = fn;
+}
+
 /** @param {object | null} deps the deps of `reconcileUserSurfaceVhosts` */
 export function setUserSurfaceReconcileDepsForTests(deps) {
   reconcileDepsOverride = deps;
@@ -642,7 +650,7 @@ export async function verifyUserSurfaceRelay(request) {
   if (caller.credential === undefined) {
     return { ok: true, username: caller.username, route: target.route };
   }
-  const live = await liveBearer(caller.credential, caller.username, target.route);
+  const live = await liveBearer(caller.credential, caller.username, target.route, request.log);
   if (!live.ok) {
     request.log.info({ reason: live.reason }, 'User-surface bearer token not live');
     return live.unavailable
@@ -667,9 +675,10 @@ export async function verifyUserSurfaceRelay(request) {
  * @param {import('@lamalibre/lamaste').RelayBearerCredential} credential
  * @param {string} username
  * @param {string} route
+ * @param {import('pino').Logger} [logger] where a failed forget is logged
  * @returns {Promise<{ ok: true, grantId: string } | { ok: false, reason: string }>}
  */
-async function liveBearer(credential, username, route) {
+export async function liveBearer(credential, username, route, logger) {
   const { liveAccessToken } = await import('./native-grants.js');
   const live = await liveAccessToken(credential.tokenSha256, credential.clientId, username);
   if (!live.ok) return { ok: false, reason: `token_${live.reason}` };
@@ -685,7 +694,19 @@ async function liveBearer(credential, username, route) {
   // public, its domain inactive): a moment, not the token — 503, so the app
   // keeps it rather than refreshing in a loop (security review L5).
   if (!host) return { ok: false, reason: 'token_no_host', unavailable: true };
-  if (!client.served) return { ok: false, reason: 'token_client_not_served', unavailable: true };
+  if (!client.served) {
+    // Its host's vhost lacks the guard: the token may have reached the
+    // backend — forget its tokens, so a replay is unknown. The rows carry
+    // no issue time, so a token a refresh issued between the vhost read
+    // above and this forget (the guard installed meanwhile) goes too: that
+    // app meets one 401 and refreshes again.
+    if (client.reason === 'host_guard_pending') {
+      await (
+        await import('./native-apps.js')
+      ).forgetGuardPendingAccessTokens([client.clientId], logger);
+    }
+    return { ok: false, reason: 'token_client_not_served', unavailable: true };
+  }
   return { ok: true, grantId: live.grantId };
 }
 
@@ -793,6 +814,7 @@ export async function verifyAccountRelay(request) {
  * @returns {Promise<import('@lamalibre/lamaste').UserSurfaceHost | null>}
  */
 async function servedUserSurfaceHost(route) {
+  if (servedHostForTests) return servedHostForTests(route);
   const [tunnels, sites] = await Promise.all([readTunnels(), readSites()]);
   const host = userSurfaceHostServing(userSurfaceHosts(tunnels, sites), route);
   if (!host) return null;

@@ -883,6 +883,111 @@ test('move: a tunnel without an access mode is restricted, and its grants follow
   assert.ok(grants.some((g) => g.resourceType === 'site' && g.resourceId === ws.site.id));
 });
 
+test('move: the site serves the host’s native files from the start — discovery, association, redirect paths', async () => {
+  const t = await addTunnel('nativeapp');
+  await bound('na', t);
+  const files = await import('../src/lib/native-files.js');
+  const root = path.join(dir, 'native');
+  files.setNativeFilesDepsForTests({
+    root,
+    // The host's mobile client, as the panel resolves it (by hostname).
+    listNativeClients: async () => [
+      {
+        clientId: 'lamaste-native-na',
+        kind: 'mobile',
+        fqdn: t.fqdn,
+        domain: 'relay.test',
+        served: true,
+        redirectPaths: ['/oauth/callback'],
+        loopbackPaths: [],
+        associations: { ios: { teamId: 'ABCDE12345', bundleIds: ['com.example.na'] } },
+      },
+    ],
+    pageInputsOf: async () => ({ brand: null, language: 'en' }),
+  });
+  // The real handover, the files' directory shown under the web root nginx
+  // is given (the test keeps them elsewhere).
+  lib.setWebSurfaceDepsForTests({
+    readInstalledVhost: sudo.read,
+    moveAppVhostToWebSurface: (fqdn, site, certDir, domain, opts) =>
+      lib.moveAppVhostToWebSurface(fqdn, site, certDir, domain, {
+        ...opts,
+        native: opts.native && { ...opts.native, dir: `/var/www/lamaste/native/${fqdn}` },
+      }),
+  });
+  try {
+    await files.syncNativeAppFiles({});
+    const res = await call('POST', '/api/plugins/na/web-surface/move', { tunnelId: t.id });
+    assert.equal(res.statusCode, 200, res.body);
+    const vhost = await sudo.read(`lamalibre-lamaste-site-${res.json().webSurface.site.id}`);
+    assert.match(vhost, /location = \/\.well-known\/oauth-protected-resource/);
+    assert.match(vhost, /location = \/\.well-known\/apple-app-site-association/);
+    assert.match(vhost, /location = \/oauth\/callback/);
+    assert.match(vhost, /resource_metadata=/);
+  } finally {
+    lib.setWebSurfaceDepsForTests({ readInstalledVhost: sudo.read });
+    files.setNativeFilesDepsForTests(null);
+  }
+});
+
+test('a native client’s site whose vhost nginx refuses keeps its warning and stays held until a rewrite takes', async () => {
+  const ws = await withSite('ns');
+  const native = await import('../src/lib/native-apps.js');
+  const files = await import('../src/lib/native-files.js');
+  // No native files: the site's vhost names none either way.
+  files.setNativeFilesDepsForTests({
+    root: path.join(dir, 'native-m8'),
+    listNativeClients: async () => [],
+  });
+  let refuse = true;
+  let installs = 0;
+  lib.setWebSurfaceDepsForTests({
+    readInstalledVhost: sudo.read,
+    async installVhost(name, config, fqdn, opts) {
+      installs += 1;
+      if (refuse) throw new Error('nginx -t failed');
+      return lib.installVhost(name, config, fqdn, opts);
+    },
+  });
+  // A vhost out of line with the state (here: gone), so a rewrite writes.
+  await rm(path.join(sudo.captured, `lamalibre-lamaste-site-${ws.site.id}`));
+  let clientId;
+  try {
+    const created = await native.createNativeClient(
+      {
+        kind: 'desktop',
+        slug: 'nsdesk',
+        hostKind: 'site',
+        hostId: ws.site.id,
+        name: 'NS desk',
+        loopbackPaths: ['/callback'],
+      },
+      { actor: 'admin', logger },
+    );
+    clientId = created.client.clientId;
+    assert.ok(
+      created.warnings?.some((w) => w.step === 'vhost'),
+      JSON.stringify(created),
+    );
+    // Held: the next flush tries again, and fails again.
+    const tried = installs;
+    assert.equal(await native.flushPendingNativeVhosts(logger), 1);
+    assert.ok(installs > tried);
+    // nginx takes it: released, nothing left to rewrite.
+    refuse = false;
+    assert.equal(await native.flushPendingNativeVhosts(logger), 0);
+    const done = installs;
+    assert.equal(await native.flushPendingNativeVhosts(logger), 0);
+    assert.equal(installs, done, 'no longer held');
+    assert.notEqual(await sudo.read(`lamalibre-lamaste-site-${ws.site.id}`), null);
+  } finally {
+    refuse = false;
+    lib.setWebSurfaceDepsForTests({ readInstalledVhost: sudo.read });
+    if (clientId) await native.deleteNativeClient(clientId, { actor: 'admin', logger });
+    files.setNativeFilesDepsForTests(null);
+  }
+});
+
 test('move: a failure after the grants were copied revokes them and changes nothing', async () => {
   const t = await addTunnel('vault2', { accessMode: 'restricted' });
   await bound('vt', t);
