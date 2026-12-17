@@ -284,9 +284,15 @@ export async function writeNativeAppsProjection(served) {
 /**
  * Render Authelia and Gatekeeper's projection again, then what the hosts
  * serve: the discovery documents, app association files and redirect pages
- * (`native-files.js`)
- * and the vhosts of `hosts` — the hosts whose client changed (best effort;
- * warnings).
+ * (`native-files.js`), and then the vhosts of `hosts` — the hosts whose
+ * client changed (best effort; warnings).
+ *
+ * A host's vhost names the files the sync writes, so it is rewritten only
+ * after the sync has written them. When the sync fails, the vhosts of
+ * `hosts` are left as they were — they still match the files the host
+ * kept — and are held until a later sync succeeds (the native tick's,
+ * within a minute, {@link refreshHeldNativeHostVhosts}); so is a vhost
+ * whose rewrite failed.
  *
  * @param {import('pino').Logger | undefined} logger
  * @param {ReadonlyArray<{ kind: 'site' | 'tunnel', id: string }>} [hosts]
@@ -307,27 +313,72 @@ async function syncProviders(logger, hosts = []) {
     const { syncNativeAppFiles } = await import('./native-files.js');
     await syncNativeAppFiles({ logger });
   } catch (err) {
+    for (const host of hosts) holdHostVhost(host);
     logger?.warn({ err: err.message }, 'Native app files were not written');
     warnings.push({
       step: 'files',
-      message: `The hosts' native app files (discovery document, association files) were not written (${err.message}); the panel writes them again within a minute`,
+      message: `The hosts' native app files (discovery document, association files) were not written (${err.message}); the host's vhost is left as it was, and the panel writes both again within a minute`,
     });
+    return warnings;
   }
   for (const host of hosts) {
     try {
       await refreshHostVhost(host, logger);
+      heldVhosts.delete(heldKey(host));
     } catch (err) {
+      holdHostVhost(host);
       logger?.warn(
         { err: err.message, host },
         'The vhost of a native client’s host was not rewritten',
       );
       warnings.push({
         step: 'vhost',
-        message: `The host's vhost was not rewritten (${err.message}); the panel's start rewrites it`,
+        message: `The host's vhost was not rewritten (${err.message}); the panel rewrites it within a minute`,
       });
     }
   }
   return warnings;
+}
+
+/**
+ * The hosts whose vhost waits for a successful files sync (in memory: the
+ * panel's start rewrites every vhost — `vhost-reconcile.js` — after its
+ * first sync).
+ *
+ * @type {Map<string, { kind: 'site' | 'tunnel', id: string }>}
+ */
+const heldVhosts = new Map();
+
+const heldKey = (host) => `${host.kind}:${host.id}`;
+
+function holdHostVhost(host) {
+  heldVhosts.set(heldKey(host), { kind: host.kind, id: host.id });
+}
+
+/**
+ * Rewrite the vhosts held back by {@link syncProviders}. Called by the
+ * native tick right after a files sync succeeded, so each vhost names the
+ * files just written. A vhost whose rewrite fails stays held for the next
+ * tick.
+ *
+ * @param {import('pino').Logger | undefined} logger
+ * @returns {Promise<number>} how many were rewritten
+ */
+export async function refreshHeldNativeHostVhosts(logger) {
+  let rewritten = 0;
+  for (const [key, host] of [...heldVhosts]) {
+    try {
+      await refreshHostVhost(host, logger);
+      heldVhosts.delete(key);
+      rewritten += 1;
+    } catch (err) {
+      logger?.warn(
+        { err: err.message, host },
+        'The vhost of a native client’s host was not rewritten',
+      );
+    }
+  }
+  return rewritten;
 }
 
 /**
@@ -339,6 +390,7 @@ async function syncProviders(logger, hosts = []) {
  * @param {import('pino').Logger | undefined} logger
  */
 async function refreshHostVhost(host, logger) {
+  if (vhostRefreshForTests) return vhostRefreshForTests(host, logger);
   if (host.kind === 'site') {
     const site = (await readSites()).find((s) => s.id === host.id);
     const route = site ? siteUserSurfaceRoute(site) : null;
@@ -349,6 +401,15 @@ async function refreshHostVhost(host, logger) {
   }
   const { reconcileUserSurfaceVhosts } = await import('./vhost-reconcile.js');
   await reconcileUserSurfaceVhosts(logger ?? SILENT, null, { ids: [host.id] });
+}
+
+/** @type {((host: { kind: 'site' | 'tunnel', id: string }, logger: unknown) => Promise<void>) | null} */
+let vhostRefreshForTests = null;
+
+/** Tests: record (or fail) the host vhost rewrites instead of rendering nginx; null restores. */
+export function setNativeHostVhostRefreshForTests(fn) {
+  vhostRefreshForTests = fn;
+  if (!fn) heldVhosts.clear();
 }
 
 const SILENT = Object.freeze({ info() {}, warn() {}, error() {} });

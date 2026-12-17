@@ -139,8 +139,10 @@ export function nativeFilesDir(fqdn) {
  * a mobile client, its association files — rendered by the core's pure
  * renderers, with the host's directory name checked. Throws when a client
  * is one the renderers refuse: such a host serves nothing, neither files
- * nor vhost locations ({@link nativeHostOf}), so the vhost never names a
- * file that is not there. The redirect page is not here: it follows the
+ * nor vhost locations ({@link nativeHostOf}), so a vhost rendered after a
+ * successful sync never names a file that is not there (a client change
+ * rewrites its host's vhost only after its sync succeeded — `syncProviders`
+ * in `native-apps.js`). The redirect page is not here: it follows the
  * domain's brand and language, read from the state database — a failure
  * there concerns every host of the domain and is thrown by the sync.
  *
@@ -247,9 +249,10 @@ async function writeIfChanged(file, content) {
  * removed, the directories of hosts without a served client removed.
  * A host whose clients' files cannot be rendered ({@link clientFilesOf}) is
  * logged and left without files (its directory removed, its vhost without
- * locations); the others are not held up. The state database is read
- * first, outside that check: a failed read throws before anything is
- * written or removed, so every host keeps its last good files. Returns the
+ * locations); the others are not held up. The redirect pages are rendered
+ * first, once per domain, from the state database: a failed read or render
+ * throws before anything is written or removed, so every host keeps its
+ * last good files. Returns the
  * hosts whose files changed. Throws on a read or write failure (the callers
  * log it; the next sync tries again).
  *
@@ -258,12 +261,15 @@ async function writeIfChanged(file, content) {
  */
 export async function syncNativeAppFiles({ logger } = {}) {
   const hosts = await servedHosts();
-  // The redirect pages' brand and language, once per domain, before any
-  // file is touched: a database that fails or is busy throws here.
-  const inputsOf = new Map();
+  // The redirect page, rendered once per domain from the domain's brand and
+  // language before any file is touched: a database that fails or is busy,
+  // or a page that cannot be rendered, throws here.
+  const pageOf = new Map();
   for (const host of hosts.values()) {
     const domain = host.mobile?.domain;
-    if (domain && !inputsOf.has(domain)) inputsOf.set(domain, await pageInputs(domain));
+    if (!domain || pageOf.has(domain)) continue;
+    const { brand, language } = await pageInputs(domain);
+    pageOf.set(domain, renderNativeRedirectPage({ brand, language, domain }));
   }
   const base = root();
   await mkdir(base, { recursive: true, mode: DIR_MODE });
@@ -286,13 +292,7 @@ export async function syncNativeAppFiles({ logger } = {}) {
       );
       continue;
     }
-    if (host.mobile) {
-      const { brand, language } = inputsOf.get(host.mobile.domain);
-      files.set(
-        NATIVE_FILES.redirectPage,
-        renderNativeRedirectPage({ brand, language, domain: host.mobile.domain }),
-      );
-    }
+    if (host.mobile) files.set(NATIVE_FILES.redirectPage, pageOf.get(host.mobile.domain));
     const dir = nativeFilesDir(host.fqdn);
     keep.add(path.basename(dir));
     await mkdir(dir, { recursive: true, mode: DIR_MODE });

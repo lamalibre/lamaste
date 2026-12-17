@@ -113,6 +113,8 @@ person has signed in).
   render byte for byte as before — `nginx-vhosts.test.js` pins five such renderings by SHA-256.
 - A host whose clients the pure renderers refuse (`clientFilesOf`) is logged and left without files, and
   `nativeHostOf` applies the same check, so its vhost has no locations and its `401` no `resource_metadata`; the
-  state database (the redirect page's brand and language) is read first, outside that check, so a failing read
-  throws and every host keeps its last good files. `lamaste-priv`
+  redirect page is rendered first, once per domain from the state database (its brand and language), outside that
+  check, so a failing read throws and every host keeps its last good files. A client change rewrites its host's
+  vhost only after the sync succeeded; when it fails, the vhost is left as it was (it matches the files the host
+  kept) and the minute tick rewrites it after its own sync succeeds (`refreshHeldNativeHostVhosts`). `lamaste-priv`
   needed no change; its tests cover the location and the header.

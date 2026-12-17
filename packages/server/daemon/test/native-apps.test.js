@@ -862,6 +862,60 @@ test('a state database that fails while files are synced removes nothing: every 
   }
 });
 
+test('a client change whose files sync fails leaves its host’s vhost as it was until a sync succeeds', async () => {
+  const rewrites = [];
+  let failRewrite = false;
+  lib.setNativeHostVhostRefreshForTests(async (host) => {
+    if (failRewrite) throw new Error('nginx -t failed');
+    rewrites.push(`${host.kind}:${host.id}`);
+  });
+  let busy = false;
+  lib.setNativeFilesDepsForTests({
+    pageInputsOf: async () => {
+      if (busy) throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+      return { brand: null, language: 'en' };
+    },
+  });
+  try {
+    // A served mobile client: every sync reads its domain's page inputs.
+    const enabled = await call('PATCH', `/api/native-apps/${CLIENT}`, { enabled: true });
+    assert.equal(enabled.statusCode, 200, enabled.body);
+    const { hostKind, hostId } = enabled.json().client;
+    const host = `${hostKind}:${hostId}`;
+    assert.deepEqual(rewrites, [host], 'a successful sync rewrites the vhost at once');
+
+    rewrites.length = 0;
+    busy = true;
+    const changed = await call('PATCH', `/api/native-apps/${CLIENT}`, { idleDays: 31 });
+    assert.equal(changed.statusCode, 200, changed.body);
+    const warning = changed.json().warnings?.find((w) => w.step === 'files');
+    assert.ok(warning, changed.body);
+    assert.match(warning.message, /vhost is left as it was/);
+    assert.ok(!changed.json().warnings.some((w) => w.step === 'vhost'));
+    assert.deepEqual(rewrites, [], 'no vhost rewritten after a failed sync');
+
+    // The tick's sync fails too: still nothing rewritten.
+    await lib.nativeTick(quiet);
+    assert.deepEqual(rewrites, []);
+
+    // A rewrite that fails after a good sync keeps the host held.
+    busy = false;
+    failRewrite = true;
+    await lib.nativeTick(quiet);
+    assert.deepEqual(rewrites, []);
+
+    // The next good sync rewrites it, once.
+    failRewrite = false;
+    await lib.nativeTick(quiet);
+    assert.deepEqual(rewrites, [host]);
+    await lib.nativeTick(quiet);
+    assert.deepEqual(rewrites, [host], 'held only until rewritten');
+  } finally {
+    lib.setNativeFilesDepsForTests(null);
+    lib.setNativeHostVhostRefreshForTests(null);
+  }
+});
+
 test('a desktop client’s sign-in, refresh and reuse go through the broker as a mobile client’s', async () => {
   const issued = await signIn('ali', { clientId: DESK, deviceName: 'Checkout PC' });
   assert.equal(issued.statusCode, 200, issued.body);
