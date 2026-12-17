@@ -143,10 +143,12 @@ per device sign-in, not per refresh.
    Optionally send `device_name` (≤ 64 printable characters).
 6. Keep the refresh token in the OS credential store (Windows Credential Manager, macOS Keychain,
    libsecret), never in a file. Keep the access token in memory.
-7. Refresh **one at a time**: a second concurrent refresh with the same token is reuse, and ends the
-   grant.
-8. On `invalid_grant` at refresh, sign in again. Its idle or absolute lifetime ended, or the person
-   lost their standing.
+7. Refresh **one at a time**, always with the latest refresh token. Within 30 seconds of a rotation a
+   second refresh with the spent token gets the first's answer again (the broker's grace window);
+   after that it is reuse, and ends the grant.
+8. On `invalid_grant` at refresh, sign in again: its idle or absolute lifetime ended. With
+   `"lamaste_error": "not_permitted"` the person lost their standing: say so, and do not start a
+   sign-in again automatically (reference, "The person refused").
 9. Sign out by calling the revocation endpoint with the refresh token.
 10. Call `https://<host>/api/<route>/app/*` with `Authorization: Bearer <access token>`.
 
