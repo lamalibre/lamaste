@@ -419,6 +419,7 @@ const RULES = {
     // A user surface streams its requests to the panel, which checks
     // Gatekeeper's assertion as the headers arrive.
     proxy_request_buffering: { args: oneOf('on', 'off') },
+    client_body_timeout: { args: (a) => a.length === 1 && /^\d{1,7}[smhd]?$/.test(a[0]) },
     proxy_read_timeout: { args: (a) => a.length === 1 && /^\d{1,7}[smhd]?$/.test(a[0]) },
     proxy_send_timeout: { args: (a) => a.length === 1 && /^\d{1,7}[smhd]?$/.test(a[0]) },
     proxy_buffers: {

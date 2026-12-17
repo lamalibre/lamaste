@@ -205,8 +205,14 @@ test('every other "not available" 503 of the panel carries Retry-After: the plug
   await app.ready();
   try {
     // resolveTarget: the plugin disabled, not hosted, or its hosting down.
-    for (const reason of ['tunnel', 'app', 'disabled']) {
-      target = { kind: 'down', reason };
+    for (const refusal of [
+      { kind: 'disabled' },
+      { kind: 'not_hosted' },
+      { kind: 'down', reason: 'tunnel' },
+      { kind: 'down', reason: 'app' },
+    ]) {
+      target = refusal;
+      const reason = JSON.stringify(refusal);
       const res = await app.inject({ method: 'GET', url: URL });
       assert.equal(res.statusCode, 503, reason);
       assert.equal(res.headers['retry-after'], '30', reason);

@@ -15,6 +15,7 @@ import {
   SITE_UPLOAD_MAX_REQUEST_MIB,
   USER_SURFACE_MAX_RESPONSE_SECONDS,
   USER_SURFACE_RETRY_AFTER_SECONDS,
+  USER_SURFACE_BODY_IDLE_SECONDS,
   isUserSurfaceRoute,
   labelUnder,
   userSurfaceApiPath,
@@ -1593,6 +1594,9 @@ ${USER_SURFACE_PROXY_HEADERS}
         # the panel checks Gatekeeper's assertion when the headers come, so
         # an upload slower than the assertion lives is never refused for it
         proxy_request_buffering off;
+        # A client silent this long between two reads of its body gets 408:
+        # a stalled upload holds no connection to the panel
+        client_body_timeout ${USER_SURFACE_BODY_IDLE_SECONDS}s;
         # No response lives longer (the panel ends one then)
         proxy_read_timeout ${USER_SURFACE_MAX_RESPONSE_SECONDS}s;
         proxy_send_timeout ${USER_SURFACE_MAX_RESPONSE_SECONDS}s;

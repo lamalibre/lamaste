@@ -1294,10 +1294,10 @@ test('a served web surface keeps its 4.9.0 vhost but for its internal locationsâ
  */
 function withoutUnbufferedSurface(text) {
   const unbuffered =
-    /\n {8}# The request reaches the panel as it arrives, its body streamed:\n {8}# the panel checks Gatekeeper's assertion when the headers come, so\n {8}# an upload slower than the assertion lives is never refused for it\n {8}proxy_request_buffering off;/g;
+    /\n {8}# The request reaches the panel as it arrives, its body streamed:\n {8}# the panel checks Gatekeeper's assertion when the headers come, so\n {8}# an upload slower than the assertion lives is never refused for it\n {8}proxy_request_buffering off;\n {8}# A client silent this long between two reads of its body gets 408:\n {8}# a stalled upload holds no connection to the panel\n {8}client_body_timeout 30s;/g;
   const retryAfter = /\n {8}add_header Retry-After "30" always;/g;
   const out = text.replace(unbuffered, '').replace(retryAfter, '');
-  assert.doesNotMatch(out, /proxy_request_buffering|Retry-After/);
+  assert.doesNotMatch(out, /proxy_request_buffering|client_body_timeout|Retry-After/);
   return out;
 }
 
@@ -1675,11 +1675,13 @@ test('a bound route not served is answered by nginx, never by the tunnel; a refu
   for (const m of ['= /api/demo/app', '^~ /api/demo/app/']) {
     const body = locationBody(config, m);
     assert.match(body, /^\s*proxy_request_buffering off;$/m);
+    assert.match(body, /^\s*client_body_timeout 30s;$/m);
     assert.match(body, /^\s*client_max_body_size 10m;$/m);
     assert.match(body, /^\s*proxy_http_version 1\.1;$/m);
   }
   // Only the user surface's own locations: the rest of the host is as before.
   assert.equal(config.match(/proxy_request_buffering/g).length, 2);
+  assert.equal(config.match(/client_body_timeout/g).length, 2);
   assert.match(
     locationBody(config, '= /api/demo/app'),
     /auth_request \/internal\/lamaste\/user-surface-authz;/,

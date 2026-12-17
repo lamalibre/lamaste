@@ -90,6 +90,16 @@ export const USER_SURFACE_MAX_RESPONSE_SECONDS = 3600;
 export const USER_SURFACE_RETRY_AFTER_SECONDS = 30;
 
 /**
+ * How long, in seconds, nginx waits between two reads of a user-surface
+ * request's body (`client_body_timeout`): a client silent for longer gets
+ * `408` and the request goes no further. The request is streamed to the
+ * panel, so this — with the forwarder's own `requestBodyIdleTimeoutMs`
+ * (45 s, past this one) — is what keeps a stalled upload from holding the
+ * panel's and the agent half's connections.
+ */
+export const USER_SURFACE_BODY_IDLE_SECONDS = 30;
+
+/**
  * The longest route a user surface is bound for: what a relay assertion's
  * target may carry.
  */

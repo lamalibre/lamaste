@@ -146,6 +146,11 @@ async function startFakeHalf() {
       }, 20);
       return;
     }
+    if (url.pathname === '/admin/deaf') {
+      // Never reads the body it is sent, never answers.
+      req.pause();
+      return;
+    }
     if (url.pathname === '/admin/slow') {
       setTimeout(() => {
         head(200);
@@ -459,6 +464,7 @@ async function forwarderApp() {
         guard: (request) =>
           request.headers['x-test-guard'] ? { status: 503, body: { error: 'guarded' } } : null,
         headersTimeoutMs: 300,
+        requestBodyIdleTimeoutMs: 600,
       });
     },
     { prefix: '/api' },
@@ -871,6 +877,90 @@ test('forwarder: a 25 MiB upload streams through to the agent half under a 26 Mi
     });
     assert.equal(tooLarge.statusCode, 413);
     assert.equal(halfSeen, null);
+  } finally {
+    await app.close();
+  }
+});
+
+test('forwarder: a body slower than the headers timeout reaches the half whole; a stalled one is 408; a half that never reads is 504', async () => {
+  const app = await forwarderApp();
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    const address = await app.listen({ host: '127.0.0.1', port: 0 });
+    const post = (pathname, send) =>
+      new Promise((resolve, reject) => {
+        const started = Date.now();
+        const req = http.request(
+          `${address}/api/${pathname}`,
+          {
+            method: 'POST',
+            headers: {
+              'x-test-role': 'admin',
+              'content-type': 'application/octet-stream',
+              'transfer-encoding': 'chunked',
+            },
+          },
+          (res) => {
+            let text = '';
+            res.on('data', (c) => (text += c));
+            res.on('end', () => {
+              resolve({
+                status: res.statusCode,
+                body: text,
+                ms: Date.now() - started,
+                connection: res.headers.connection ?? null,
+              });
+              // A body the relay stopped reading is the client's to drop.
+              req.destroy();
+            });
+          },
+        );
+        req.on('error', (err) => (err.code === 'ECONNRESET' ? null : reject(err)));
+        send(req).catch(reject);
+      });
+
+    // 1.5 s of body in 100 ms steps — five times the 300 ms headers timeout,
+    // each pause well inside the 600 ms idle timeout. The half answers only
+    // once it has read the whole body: 200, every byte.
+    echoReceived = 0;
+    const slow = await post(`${PLUGIN}/echo`, async (req) => {
+      for (let i = 0; i < 15; i += 1) {
+        req.write(Buffer.alloc(1024, 's'));
+        await pause(100);
+      }
+      req.end();
+    });
+    assert.equal(slow.status, 200, slow.body);
+    assert.equal(JSON.parse(slow.body).bytes, 15 * 1024);
+    assert.ok(slow.ms >= 1_400, `the body took ${slow.ms} ms`);
+
+    // The client falls silent for longer than the idle timeout: 408, and
+    // the half's request is ended (it never answers it).
+    echoReceived = 0;
+    const stalled = await post(`${PLUGIN}/echo`, async (req) => {
+      req.write(Buffer.alloc(1024, 'x'));
+      await pause(1_200);
+      if (!req.destroyed) req.end();
+    });
+    assert.equal(stalled.status, 408, stalled.body);
+    assert.match(stalled.body, /stalled/);
+    // The rest of the body is never read: the connection closes after the answer.
+    assert.equal(stalled.connection, 'close');
+    assert.ok(stalled.ms < 1_100, `answered after ${stalled.ms} ms`);
+    assert.equal(echoReceived, 1024);
+
+    // A half that never reads what it is sent: once its socket is full the
+    // wait is its own — 504 after the headers timeout, not the client's 408.
+    // (Under the 26 MiB limit, so the body is not refused first.)
+    const deaf = await post('big/deaf', async (req) => {
+      const chunk = Buffer.alloc(256 * 1024, 'd');
+      for (let i = 0; i < 96 && !req.destroyed; i += 1) {
+        if (!req.write(chunk)) await new Promise((r) => req.once('drain', r).once('close', r));
+      }
+    });
+    assert.equal(deaf.status, 504, deaf.body);
+    assert.match(deaf.body, /did not read/);
+    assert.equal(deaf.connection, 'close');
   } finally {
     await app.close();
   }

@@ -29,6 +29,8 @@ const refused = {
   'proxy_hide_header naming a variable': location('  proxy_hide_header $x;'),
   'proxy_request_buffering at server level': server(' proxy_request_buffering off;'),
   'proxy_request_buffering with another value': location('  proxy_request_buffering $x;'),
+  'client_body_timeout with a variable': location('  client_body_timeout $x;'),
+  'client_body_timeout with two values': location('  client_body_timeout 30s 40s;'),
   'log_format at http level': "log_format x '$request';\n" + server(''),
   error_log: server(' error_log /etc/cron.d/x;'),
   'include of an arbitrary file': server(' include /etc/shadow;'),
@@ -279,7 +281,11 @@ test('accepts a host’s Protected Resource Metadata and the bearer refusal that
 });
 
 test('accepts an unbuffered request in a location: a user surface streams its requests to the panel', () => {
-  validateVhost(location('  proxy_request_buffering off;\n  proxy_pass http://127.0.0.1:3100;'));
+  validateVhost(
+    location(
+      '  proxy_request_buffering off;\n  client_body_timeout 30s;\n  proxy_pass http://127.0.0.1:3100;',
+    ),
+  );
 });
 
 test('accepts the backend guard of a host with a native client: no Authorization, no challenge back', () => {
