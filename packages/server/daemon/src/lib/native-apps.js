@@ -282,26 +282,29 @@ export async function writeNativeAppsProjection(served) {
 }
 
 /**
- * Render Authelia and Gatekeeper's projection again, then what the hosts
- * serve: the discovery documents, app association files and redirect pages
- * (`native-files.js`), and then the vhosts of `hosts` — the hosts whose
- * client changed — and of every host whose files the sync changed (best
- * effort; warnings).
+ * After a change of native clients: the vhosts of `hosts` — the hosts whose
+ * client changed — rewritten first (their backend guard follows the
+ * clients alone, `native-files.js` `nativeGuardOf`, so it is in place
+ * before Authelia can sign anyone in with a new client), then Authelia and
+ * Gatekeeper's projection rendered, then the hosts' files written
+ * (`native-files.js`), then the vhosts of every host whose files changed
+ * rewritten (best effort; warnings).
  *
- * A vhost names only the files a sync wrote and that are on disk
- * (`native-files.js` `nativeHostOf`), and keeps `Authorization` from the
- * backend whenever the host has a native client (`nativeGuardOf`, from the
- * clients alone). So the vhosts of `hosts` are rewritten even when the
- * sync failed: the guard takes effect at once, and the native locations
- * stay those of the files the host kept. Those hosts are then held, with
- * any whose rewrite failed, and rewritten after the next sync that
- * succeeds ({@link refreshNativeHostVhostsAfterSync}, the native tick's).
+ * Every render is safe at any time: a vhost names only the files a sync
+ * wrote and that are on disk (`nativeHostOf`). A rewrite not done — it
+ * failed, or the caller holds the tunnel or sites lock a rewrite takes —
+ * stays pending, and the native tick does it ({@link flushPendingNativeVhosts}).
  *
  * @param {import('pino').Logger | undefined} logger
  * @param {ReadonlyArray<{ kind: 'site' | 'tunnel', id: string }>} [hosts]
+ * @param {{ locksHeld?: boolean }} [opts] `locksHeld`: the caller holds the
+ *   tunnel and sites locks (a web surface's move) — no vhost is rewritten
+ *   here, every one is left pending for the tick
  */
-async function syncProviders(logger, hosts = []) {
+async function syncProviders(logger, hosts = [], { locksHeld = false } = {}) {
   const warnings = [];
+  for (const host of hosts) holdHostVhost(host);
+  let failed = locksHeld ? 0 : await flushPendingNativeVhosts(logger);
   try {
     const { syncOidcClients } = await import('./plugin-oidc.js');
     await syncOidcClients(logger);
@@ -312,23 +315,17 @@ async function syncProviders(logger, hosts = []) {
       message: `Authelia's OIDC clients were not rendered (${err.message}); the panel renders them again within a minute`,
     });
   }
-  let changed = [];
-  let synced = true;
   try {
     const { syncNativeAppFiles } = await import('./native-files.js');
-    changed = await syncNativeAppFiles({ logger });
+    for (const fqdn of await syncNativeAppFiles({ logger })) pendingFqdns.add(fqdn);
   } catch (err) {
-    synced = false;
     logger?.warn({ err: err.message }, 'Native app files were not written');
     warnings.push({
       step: 'files',
       message: `The hosts' native app files (discovery document, association files) were not written (${err.message}); the host keeps serving its last files, and the panel writes them again within a minute`,
     });
   }
-  const failed = await refreshHostVhosts([...hosts, ...(await hostsOfFqdns(changed))], logger);
-  // Rewritten from the files the hosts kept: rewritten again once a sync
-  // has written theirs.
-  if (!synced) for (const host of hosts) holdHostVhost(host);
+  if (!locksHeld) failed = await flushPendingNativeVhosts(logger);
   if (failed > 0) {
     warnings.push({
       step: 'vhost',
@@ -339,14 +336,16 @@ async function syncProviders(logger, hosts = []) {
 }
 
 /**
- * The hosts whose vhost is rewritten after the next sync that succeeds: a
- * change's hosts when its sync failed, and any whose rewrite failed (in
- * memory: the panel's start rewrites every vhost — `vhost-reconcile.js` —
- * from the files on disk).
+ * The vhost rewrites still to do, in memory (the panel's start rewrites
+ * every vhost — `vhost-reconcile.js` — from the files on disk): hosts by
+ * kind and id, and hosts by name whose files a sync changed, resolved to a
+ * site or tunnel when they are flushed.
  *
  * @type {Map<string, { kind: 'site' | 'tunnel', id: string }>}
  */
 const heldVhosts = new Map();
+/** @type {Set<string>} */
+const pendingFqdns = new Set();
 
 const heldKey = (host) => `${host.kind}:${host.id}`;
 
@@ -355,21 +354,45 @@ function holdHostVhost(host) {
 }
 
 /**
- * Rewrite each of `hosts`' vhosts once; one that fails is held. Returns how
- * many failed.
+ * Record that the files of hosts `fqdns` changed: their vhosts are
+ * rewritten at the next flush (the native tick's sync).
  *
- * @param {ReadonlyArray<{ kind: 'site' | 'tunnel', id: string }>} hosts
- * @param {import('pino').Logger | undefined} logger
+ * @param {readonly string[]} fqdns
  */
-async function refreshHostVhosts(hosts, logger) {
-  const unique = new Map(hosts.map((h) => [heldKey(h), h]));
+export function noteNativeFilesChanged(fqdns) {
+  for (const fqdn of fqdns) pendingFqdns.add(String(fqdn).toLowerCase());
+}
+
+/**
+ * Rewrite every pending vhost once: the hosts named by a changed file set
+ * are resolved first (a name no host has any more is dropped — its vhost
+ * went with it; a failed lookup keeps them for the next flush), then each
+ * held host is rewritten; one that fails stays held. Never call it while
+ * holding the tunnel or sites lock: a rewrite takes one. Returns how many
+ * rewrites failed.
+ *
+ * @param {import('pino').Logger | undefined} logger
+ * @returns {Promise<number>}
+ */
+export async function flushPendingNativeVhosts(logger) {
+  if (pendingFqdns.size > 0) {
+    const names = [...pendingFqdns];
+    try {
+      for (const host of await hostsOfFqdns(names)) holdHostVhost(host);
+      for (const name of names) pendingFqdns.delete(name);
+    } catch (err) {
+      logger?.warn(
+        { err: err.message },
+        'The hosts whose native files changed were not looked up; tried again at the next tick',
+      );
+    }
+  }
   let failed = 0;
-  for (const [key, host] of unique) {
+  for (const [key, host] of [...heldVhosts]) {
     try {
       await refreshHostVhost(host, logger);
       heldVhosts.delete(key);
     } catch (err) {
-      holdHostVhost(host);
       failed += 1;
       logger?.warn(
         { err: err.message, host },
@@ -382,7 +405,7 @@ async function refreshHostVhosts(hosts, logger) {
 
 /**
  * The application hosts named `fqdns` (a plugin-owned site or a tunnel);
- * a name no host has any more is skipped — its vhost went with it.
+ * a name no host has any more is skipped.
  *
  * @param {readonly string[]} fqdns
  * @returns {Promise<Array<{ kind: 'site' | 'tunnel', id: string }>>}
@@ -400,20 +423,6 @@ async function hostsOfFqdns(fqdns) {
     }
   }
   return out;
-}
-
-/**
- * After a files sync that succeeded (the native tick's): rewrite the vhosts
- * of the hosts whose files it changed — a host change the tick noticed, a
- * client whose files a failed sync had left behind — and of the held ones.
- * A rewrite that fails stays held for the next tick.
- *
- * @param {readonly string[]} changed the hosts whose files the sync changed
- * @param {import('pino').Logger | undefined} logger
- * @returns {Promise<number>} how many rewrites failed
- */
-export async function refreshNativeHostVhostsAfterSync(changed, logger) {
-  return refreshHostVhosts([...heldVhosts.values(), ...(await hostsOfFqdns(changed))], logger);
 }
 
 /**
@@ -444,7 +453,10 @@ let vhostRefreshForTests = null;
 /** Tests: record (or fail) the host vhost rewrites instead of rendering nginx; null restores. */
 export function setNativeHostVhostRefreshForTests(fn) {
   vhostRefreshForTests = fn;
-  if (!fn) heldVhosts.clear();
+  if (!fn) {
+    heldVhosts.clear();
+    pendingFqdns.clear();
+  }
 }
 
 const SILENT = Object.freeze({ info() {}, warn() {}, error() {} });
@@ -692,9 +704,10 @@ export async function moveNativeClientHost(from, to, { actor, logger }) {
       logger,
     );
   }
-  // Called inside the move's tunnel and sites locks: no vhost here — the
-  // site's was rendered with the client already (it resolves by hostname,
-  // which the tunnel and the site share).
-  await syncProviders(logger);
+  // Called inside the move's tunnel and sites locks, which every vhost
+  // rewrite takes: none here. The site's was rendered with the client
+  // already (it resolves by hostname, which the tunnel and the site share);
+  // any host whose files this sync changes is rewritten by the tick.
+  await syncProviders(logger, [], { locksHeld: true });
   return { moved: true, clientIds: ids };
 }

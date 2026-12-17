@@ -33,9 +33,10 @@
  * its redirect paths and its files. A host's vhost renders its native
  * locations and its bearer `401`'s `resource_metadata` from that record and
  * the files actually on disk ({@link nativeHostOf}), never from the live
- * clients, so whenever and by whomever a vhost is rendered — a client
+ * clients' settings, so whenever and by whomever a vhost is rendered — a client
  * change, the native tick, the start-up reconcile, an unrelated site or
- * tunnel edit — it names only files that exist. Whether `Authorization` is
+ * tunnel edit — it names only files that exist, and only while a client it
+ * was written for is still registered on that host. Whether `Authorization` is
  * kept from the host's backend follows the clients themselves
  * ({@link nativeGuardOf}), never the files: it is never delayed.
  */
@@ -67,6 +68,8 @@ const syncMutex = new PromiseChainMutex();
 const DIR_MODE = 0o750;
 /** A host's directory name: its fqdn, lower case. */
 const HOST_DIR_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+/** A temporary file {@link writeIfChanged} left behind (a crash between write and rename). */
+const TEMP_FILE_RE = /\.tmp-[0-9a-f]{12}$/;
 
 let deps = null;
 
@@ -194,15 +197,20 @@ function clientFilesOf(host) {
  * directory, the mobile client's redirect paths, and which association
  * files exist — or null when the host serves no discovery document. Read
  * from what the last successful sync wrote ({@link HOST_RECORD}) and the
- * files on disk now: a location is named only for a file that exists (the
- * discovery document for any, `redirect.html` for the redirect paths). A
- * sync that failed leaves both as they were, so the vhost keeps serving
- * the host's last good files until a sync succeeds — including a client
- * deleted or disabled meanwhile, which Authelia no longer signs in.
+ * files on disk now: a location is named only for a file the record lists
+ * and that exists (the discovery document for any, `redirect.html` for the
+ * redirect paths), and only while one of the clients the record was
+ * written for is still registered on the host (enabled or not) — a host
+ * deleted and made again under the same name never serves the files of
+ * the old one's client. A sync that failed leaves record and files as they
+ * were, so the vhost keeps serving the host's last good files until a sync
+ * succeeds, including for a client disabled meanwhile, which Authelia no
+ * longer signs in.
  *
  * A directory without a record (written by a panel before it kept one)
- * takes its redirect paths from the served clients, still only where
- * `redirect.html` exists; the next sync writes the record.
+ * names the files on disk while the host has any client, and takes its
+ * redirect paths from the served clients, still only where `redirect.html`
+ * exists; the next sync writes the record.
  *
  * @param {string} fqdn
  * @returns {Promise<{ dir: string, redirectPaths: string[], appleAppSiteAssociation: boolean, assetLinks: boolean } | null>}
@@ -215,9 +223,16 @@ export async function nativeHostOf(fqdn) {
   } catch {
     return null;
   }
-  const exists = async (file) => (await readIfFile(path.join(dir, file))) !== null;
+  const record = parseHostRecord(await readIfFile(path.join(dir, HOST_RECORD)));
+  const registered = (await allClients()).filter((c) => c.fqdn === name).map((c) => c.clientId);
+  if (record ? !registered.some((id) => record.clients.includes(id)) : registered.length === 0) {
+    return null;
+  }
+  const exists = async (file) =>
+    (record === null || record.files.includes(file)) &&
+    (await readIfFile(path.join(dir, file))) !== null;
   if (!(await exists(NATIVE_FILES.protectedResourceMetadata))) return null;
-  let redirectPaths = recordedRedirectPaths(await readIfFile(path.join(dir, HOST_RECORD)));
+  let redirectPaths = record?.redirectPaths ?? null;
   if (redirectPaths === null) {
     const host = (await servedHosts()).get(name);
     redirectPaths = host?.mobile ? [...host.mobile.redirectPaths] : [];
@@ -232,22 +247,34 @@ export async function nativeHostOf(fqdn) {
   };
 }
 
-/** The redirect paths a host record names, or null without a readable record. */
-function recordedRedirectPaths(text) {
+/** A host record, or null when there is none or it cannot be read. */
+function parseHostRecord(text) {
   if (text === null) return null;
   try {
     const record = JSON.parse(text);
-    if (record?.v !== 1 || !Array.isArray(record.redirectPaths)) return null;
-    return record.redirectPaths.filter((p) => typeof p === 'string');
+    const strings = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+    if (
+      record?.v !== 1 ||
+      !strings(record.redirectPaths) ||
+      !strings(record.files) ||
+      !strings(record.clients)
+    ) {
+      return null;
+    }
+    return { redirectPaths: record.redirectPaths, files: record.files, clients: record.clients };
   } catch {
     return null;
   }
 }
 
-/** A host's record: its redirect paths and the files the sync wrote. */
+/** A host's record: its clients, their redirect paths and the files the sync wrote. */
 function hostRecord(host, files) {
   return `${JSON.stringify({
     v: 1,
+    clients: [host.mobile, host.desktop]
+      .filter(Boolean)
+      .map((c) => c.clientId)
+      .sort(),
     redirectPaths: host.mobile ? [...host.mobile.redirectPaths] : [],
     files: [...files.keys()].sort(),
   })}\n`;
@@ -282,6 +309,16 @@ async function writeIfChanged(file, content) {
     throw err;
   }
   return true;
+}
+
+/** Make a directory's renames and removals durable. */
+async function syncDirectory(dir) {
+  const fh = await open(dir, 'r');
+  try {
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
 }
 
 /**
@@ -347,6 +384,10 @@ async function syncLocked(logger) {
     keep.add(path.basename(dir));
     await mkdir(dir, { recursive: true, mode: DIR_MODE });
     let touched = false;
+    // Temporary files a crash left behind: only this sync writes here.
+    for (const entry of await readdir(dir)) {
+      if (TEMP_FILE_RE.test(entry)) await rm(path.join(dir, entry), { force: true });
+    }
     for (const [name, content] of files) {
       if (await writeIfChanged(path.join(dir, name), content)) touched = true;
     }
@@ -359,13 +400,17 @@ async function syncLocked(logger) {
         touched = true;
       }
     }
-    if (touched) changed.push(host.fqdn);
+    if (touched) {
+      await syncDirectory(dir);
+      changed.push(host.fqdn);
+    }
   }
   for (const entry of await readdir(base)) {
     if (keep.has(entry) || !HOST_DIR_RE.test(entry)) continue;
     await rm(path.join(base, entry), { recursive: true, force: true });
     changed.push(entry);
   }
+  if (changed.length > 0) await syncDirectory(base);
   if (changed.length > 0) logger?.info({ hosts: changed.length }, 'Native app files written');
   if (failed.length > 0) logger?.error({ hosts: failed.length }, 'Native app files not rendered');
   return changed;

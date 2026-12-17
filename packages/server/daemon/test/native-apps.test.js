@@ -22,6 +22,7 @@ import http from 'node:http';
 import { readdir } from 'node:fs/promises';
 
 import {
+  NATIVE_LIFETIME_DAYS,
   NATIVE_REFUSAL_MEMBER,
   NATIVE_REFUSAL_NOT_PERMITTED,
   normalizeIdentityBlock,
@@ -800,6 +801,8 @@ test('a host whose files cannot be rendered serves none, and holds up no other h
   try {
     assert.deepEqual((await lib.syncNativeAppFiles({ logger })).sort(), [good, bad].sort());
     assert.deepEqual((await readdir(root)).sort(), [good, bad].sort());
+    // A temporary file a crash left is removed by the next sync.
+    await writeFile(path.join(root, good, 'oauth-protected-resource.json.tmp-0123456789ab'), 'x');
     // The second host's client turns into one the renderer refuses: that host
     // is left without files (nothing stale served), the first is unaffected.
     clients = [desktopOf(good, DESK), desktopOf(bad, 'not-a-native-client')];
@@ -873,7 +876,7 @@ test('a state database that fails while files are synced removes nothing: every 
   }
 });
 
-test('a client change whose files sync fails rewrites its host’s vhost at once, and again after a good sync', async () => {
+test('a client change rewrites its host’s vhost at once, whether its files sync fails; a failed rewrite is retried every tick', async () => {
   const rewrites = [];
   let failRewrite = false;
   lib.setNativeHostVhostRefreshForTests(async (host) => {
@@ -905,32 +908,91 @@ test('a client change whose files sync fails rewrites its host’s vhost at once
     // Rewritten at once all the same: the backend guard never waits for files.
     assert.deepEqual(rewrites, [host]);
 
-    // The tick's sync fails too: nothing rewritten.
+    // Nothing left to rewrite: a tick, its sync failing too, rewrites none.
     rewrites.length = 0;
     await lib.nativeTick(quiet);
     assert.deepEqual(rewrites, []);
 
-    // A rewrite that fails after a good sync keeps the host held.
-    busy = false;
+    // A rewrite that fails keeps the host pending, with a warning.
     failRewrite = true;
-    await lib.nativeTick(quiet);
+    const again = await call('PATCH', `/api/native-apps/${CLIENT}`, { idleDays: 32 });
+    assert.equal(again.statusCode, 200, again.body);
+    assert.ok(
+      again.json().warnings?.some((w) => w.step === 'vhost'),
+      again.body,
+    );
     assert.deepEqual(rewrites, []);
-
-    // The next good sync rewrites it, once.
+    // The next tick rewrites it, though its sync still fails: every render
+    // names only files on disk, so nothing waits for a good sync.
     failRewrite = false;
     await lib.nativeTick(quiet);
     assert.deepEqual(rewrites, [host]);
     await lib.nativeTick(quiet);
-    assert.deepEqual(rewrites, [host], 'held only until rewritten');
+    assert.deepEqual(rewrites, [host], 'pending only until rewritten');
   } finally {
+    failRewrite = false;
+    const restored = await call('PATCH', `/api/native-apps/${CLIENT}`, {
+      idleDays: NATIVE_LIFETIME_DAYS.idleDefault,
+    });
+    assert.equal(restored.statusCode, 200, restored.body);
     lib.setNativeFilesDepsForTests(null);
+    lib.setNativeHostVhostRefreshForTests(null);
+  }
+});
+
+test('a web surface’s move, holding the tunnel and sites locks, rewrites no vhost under them — the tick does', async () => {
+  const { withTunnelLock } = await import('@lamalibre/lamaste/server');
+  const rewrites = [];
+  const record = async (host) => {
+    rewrites.push(`${host.kind}:${host.id}`);
+  };
+  lib.setNativeHostVhostRefreshForTests(record);
+  const created = await call('POST', '/api/native-apps', {
+    kind: 'desktop',
+    slug: 'mover',
+    hostKind: 'tunnel',
+    hostId: TUNNEL.id,
+    name: 'Mover',
+    loopbackPaths: ['/callback'],
+  });
+  assert.equal(created.statusCode, 201, created.body);
+  const { clientId } = created.json().client;
+  try {
+    // The real rewrites from here on: each takes the tunnel or sites lock.
+    lib.setNativeHostVhostRefreshForTests(null);
+    // Files out of date, so the move's sync changes the host's files.
+    await rm(path.join(dir, 'native', TUNNEL.fqdn, 'native-host.json'));
+    const tunnel = { kind: 'tunnel', id: TUNNEL.id };
+    const move = withTunnelLock(() =>
+      lib.withSitesLock(() =>
+        lib.moveNativeClientHost(tunnel, tunnel, { actor: 'admin', logger: quiet }),
+      ),
+    );
+    let timer;
+    const outcome = await Promise.race([
+      move.then(() => 'done'),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('deadlock'), 5000);
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(outcome, 'done', 'the move returns while it holds the locks');
+
+    // The tick rewrites the host whose files the move's sync changed.
+    lib.setNativeHostVhostRefreshForTests(record);
+    rewrites.length = 0;
+    await lib.nativeTick(quiet);
+    assert.deepEqual(rewrites, [`tunnel:${TUNNEL.id}`]);
+  } finally {
+    lib.setNativeHostVhostRefreshForTests(record);
+    assert.equal((await call('DELETE', `/api/native-apps/${clientId}`)).statusCode, 200);
     lib.setNativeHostVhostRefreshForTests(null);
   }
 });
 
 test('a vhost names only the files a sync wrote: the guard at once, the locations from disk', async () => {
   const { renderTunnelVhost } = await import('../src/lib/nginx.js');
-  const { existsSync, unlinkSync } = await import('node:fs');
+  const { existsSync, readFileSync, unlinkSync, writeFileSync } = await import('node:fs');
   const root = path.join(dir, 'native-snapshot');
   const SERVED_ROOT = '/var/www/lamaste/native';
   const pos = `pos.${D}`;
@@ -1005,14 +1067,30 @@ test('a vhost names only the files a sync wrote: the guard at once, the location
     assert.ok(config.includes('resource_metadata='));
     assert.ok(config.includes(GUARD));
 
-    // Deleted while the sync fails: the host keeps its last files and its
+    // Disabled while the sync fails: the host keeps its last files and its
     // locations — the redirect paths from its record, not from the clients.
-    clients = [mobileOf(till, 'lamaste-native-till')];
+    clients = [
+      mobileOf(till, 'lamaste-native-till'),
+      { ...mobileOf(pos, CLIENT), served: false, redirectPaths: ['/elsewhere'] },
+    ];
     busy = true;
     await assert.rejects(lib.syncNativeAppFiles({ logger: quiet }), { code: 'SQLITE_BUSY' });
     config = await render(pos);
-    assert.equal(assertNamesOnlyFiles(config, 'deleted, sync failed'), 4);
+    assert.equal(assertNamesOnlyFiles(config, 'disabled, sync failed'), 4);
     assert.ok(config.includes('location = /oauth/callback'));
+    assert.ok(!config.includes('/elsewhere'));
+    // Deleted, and the host made again under its name with another client,
+    // while the sync fails: the old client's files are on disk, named by no
+    // location; the guard follows the new client.
+    clients = [mobileOf(till, 'lamaste-native-till'), mobileOf(pos, 'lamaste-native-other')];
+    config = await render(pos);
+    assert.equal(assertNamesOnlyFiles(config, 'made again, sync failed'), 0);
+    assert.ok(existsSync(path.join(root, pos, 'apple-app-site-association')));
+    assert.ok(config.includes(GUARD));
+    // Deleted: none either.
+    clients = [mobileOf(till, 'lamaste-native-till')];
+    config = await render(pos);
+    assert.equal(assertNamesOnlyFiles(config, 'deleted, sync failed'), 0);
     // A good sync removes them; the vhost then names none.
     busy = false;
     assert.ok((await lib.syncNativeAppFiles({ logger: quiet })).includes(pos));
@@ -1021,6 +1099,17 @@ test('a vhost names only the files a sync wrote: the guard at once, the location
     assert.equal(assertNamesOnlyFiles(config, 'deleted, synced'), 0);
     assert.ok(!config.includes('resource_metadata='));
 
+    // A file the record does not list — one a crash between the record and
+    // the removal of stale files left — is named by no location.
+    const tillRecord = path.join(root, till, 'native-host.json');
+    const recorded = JSON.parse(readFileSync(tillRecord, 'utf-8'));
+    writeFileSync(
+      tillRecord,
+      JSON.stringify({ ...recorded, files: recorded.files.filter((f) => f !== 'assetlinks.json') }),
+    );
+    assert.equal(assertNamesOnlyFiles(await render(till), 'not recorded'), 3);
+    assert.equal((await lib.nativeHostOf(till)).assetLinks, false);
+    writeFileSync(tillRecord, JSON.stringify(recorded));
     // Whatever renders it (the start-up reconcile included), a file gone
     // from disk is named by no location.
     unlinkSync(path.join(root, till, 'assetlinks.json'));

@@ -716,8 +716,8 @@ export function scheduleNativeStandingCheck({ checkHostGrant = false, logger } =
  * One tick: native clients whose host is gone removed, every live grant
  * checked (restricted hosts' grants too), old rows pruned, the hosts'
  * discovery documents, association files and redirect pages written where
- * they changed, then the vhosts of those hosts (and of any a change held)
- * rewritten.
+ * they changed, then the vhosts still pending rewritten (those hosts', and
+ * any a change left).
  *
  * @param {import('pino').Logger} [logger]
  */
@@ -732,20 +732,19 @@ export async function nativeTick(logger) {
   }
   // The hosts' files follow the clients and their domains' brand and
   // language (a change of either is seen within a minute).
-  // Then the vhosts of the hosts whose files changed, and of those a
-  // change's failed sync or rewrite held: each names the files just
-  // written.
-  let changed;
+  // Then the vhosts still to rewrite — of the hosts whose files changed,
+  // and any a change left pending — whatever the sync's outcome: every
+  // render names only files on disk.
   try {
     const { syncNativeAppFiles } = await import('./native-files.js');
-    changed = await syncNativeAppFiles({ logger });
+    const { noteNativeFilesChanged } = await import('./native-apps.js');
+    noteNativeFilesChanged(await syncNativeAppFiles({ logger }));
   } catch (err) {
     logger?.warn({ err: err.message }, 'Native app files were not written');
-    return;
   }
   try {
-    const { refreshNativeHostVhostsAfterSync } = await import('./native-apps.js');
-    await refreshNativeHostVhostsAfterSync(changed, logger);
+    const { flushPendingNativeVhosts } = await import('./native-apps.js');
+    await flushPendingNativeVhosts(logger);
   } catch (err) {
     logger?.warn({ err: err.message }, 'Native hosts’ vhosts were not rewritten');
   }
