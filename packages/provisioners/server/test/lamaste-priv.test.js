@@ -240,6 +240,42 @@ test('accepts a native app’s locations: no access log, an alias under the web 
   );
 });
 
+test('accepts a host’s Protected Resource Metadata and the bearer refusal that names it (RFC 9728)', () => {
+  const metadata =
+    ' location = /.well-known/oauth-protected-resource {\n  auth_request off;\n' +
+    '  alias /var/www/lamaste/native/app.example.com/oauth-protected-resource.json;\n' +
+    '  default_type application/json;\n' +
+    '  add_header Cache-Control "max-age=300" always;\n' +
+    '  add_header X-Content-Type-Options "nosniff" always;\n }\n';
+  // A desktop-only host: the document alone
+  validateVhost(server(metadata));
+  validateVhost(
+    server(
+      metadata +
+        ' location = /internal/lamaste/user-surface-invalid-token {\n  internal;\n' +
+        '  add_header WWW-Authenticate \'Bearer error="invalid_token", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource"\' always;\n' +
+        '  return 401 \'{"error":"invalid_token"}\';\n }',
+    ),
+  );
+  // The document is a file under the web root, never anywhere else
+  assert.throws(() =>
+    validateVhost(
+      server(
+        ' location = /.well-known/oauth-protected-resource {\n  auth_request off;\n' +
+          '  alias /etc/lamalibre/lamaste/native-apps.json;\n }',
+      ),
+    ),
+  );
+  assert.throws(() =>
+    validateVhost(
+      server(
+        ' location = /.well-known/oauth-protected-resource {\n' +
+          '  alias /var/www/lamaste/native/../../../../etc/shadow;\n }',
+      ),
+    ),
+  );
+});
+
 test('accepts the backend guard of a host with a native client: no Authorization, no challenge back', () => {
   validateVhost(
     location(

@@ -715,7 +715,8 @@ export function scheduleNativeStandingCheck({ checkHostGrant = false, logger } =
 /**
  * One tick: native clients whose host is gone removed, every live grant
  * checked (restricted hosts' grants too), old rows pruned, the hosts'
- * association files and redirect pages written where they changed.
+ * discovery documents, association files and redirect pages written where
+ * they changed.
  *
  * @param {import('pino').Logger} [logger]
  */

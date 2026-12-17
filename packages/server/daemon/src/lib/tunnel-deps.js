@@ -23,8 +23,9 @@ import { readTunnels, writeTunnels } from './state.js';
 
 /**
  * An `authenticated` or `restricted` tunnel's vhost, with what the host's
- * served native client needs (native-apps-design.md D6, R2): its
- * association files and redirect paths, and no `Authorization` to the
+ * served native clients need (native-apps-design.md D6, R2): its
+ * discovery document, a mobile client's association files and redirect
+ * paths, the bearer refusal naming the document, and no `Authorization` to the
  * backend. A failed lookup fails the write — never a vhost without them.
  */
 async function writeGatekeeperVhost(fqdn, domain, port, certPath, opts = {}) {
