@@ -23,16 +23,41 @@
  * are given.
  */
 
-/** The languages a domain's pages can speak. */
+/**
+ * The languages a domain's pages can speak. Adding one is data only — this
+ * entry, its {@link PAGE_LANGUAGE_INFO}, its catalogue in
+ * {@link PAGE_MESSAGES} and its Authelia tables (`authelia-locales.ts`);
+ * every table is a `Record<PageLanguage, …>`, so a missing one fails the
+ * build (page-language-design.md, "Adding a page language").
+ */
 export const PAGE_LANGUAGES = ['en', 'tr'] as const;
 
 export type PageLanguage = (typeof PAGE_LANGUAGES)[number];
 
-/** Each language's own name, as a picker shows it. */
-export const PAGE_LANGUAGE_NAMES: Readonly<Record<PageLanguage, string>> = Object.freeze({
-  en: 'English',
-  tr: 'Türkçe',
+/** What a page language needs besides its words. */
+export interface PageLanguageInfo {
+  /** The language's own name, as a picker shows it. */
+  readonly name: string;
+  /**
+   * The BCP 47 locale its dates are written in where the language alone
+   * does not settle the format (the mails' `Intl.DateTimeFormat`: `en`
+   * alone would write American dates).
+   */
+  readonly dateLocale: string;
+}
+
+/** Each page language's name and date locale. */
+export const PAGE_LANGUAGE_INFO: Readonly<Record<PageLanguage, PageLanguageInfo>> = Object.freeze({
+  en: Object.freeze({ name: 'English', dateLocale: 'en-GB' }),
+  tr: Object.freeze({ name: 'Türkçe', dateLocale: 'tr-TR' }),
 });
+
+/** Each language's own name, as a picker shows it. */
+export const PAGE_LANGUAGE_NAMES: Readonly<Record<PageLanguage, string>> = Object.freeze(
+  Object.fromEntries(
+    PAGE_LANGUAGES.map((language) => [language, PAGE_LANGUAGE_INFO[language].name]),
+  ) as Record<PageLanguage, string>,
+);
 
 export function isPageLanguage(value: unknown): value is PageLanguage {
   return typeof value === 'string' && (PAGE_LANGUAGES as readonly string[]).includes(value);

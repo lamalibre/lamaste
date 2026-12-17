@@ -1325,8 +1325,11 @@ export async function getDomainBrandingPreview(name) {
       code: 'authelia_unavailable',
     });
   }
+  /** @param {string | null} locale  null: a language the running Authelia has no locale of */
   const portalOf = (locale) =>
-    all.files.find((f) => f.locale === locale && f.namespace === 'portal')?.messages;
+    locale === null
+      ? undefined
+      : all.files.find((f) => f.locale === locale && f.namespace === 'portal')?.messages;
   const english = portalOf('en');
   const messages =
     english && language !== null

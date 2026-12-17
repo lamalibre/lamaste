@@ -21,7 +21,9 @@
  *   branding <domain> favicon <file.ico|.png> | --remove
  *   branding <domain> remove          Back to the stock pages
  *   branding <domain> preview         The title, footer, theme and the generated stylesheet
- *   language <domain> [en|tr|--unset] The language of its pages: shown, set or cleared
+ *   language <domain> [<language>|--unset]
+ *                                     The language of its pages: shown, set or cleared
+ *                                     (the languages: core PAGE_LANGUAGES)
  *   mail <domain> <subcommand> …      Its mail override ({@link runMail}: show, set-smtp,
  *                                     google, sender, limit, test, resume, clear)
  *
@@ -43,6 +45,7 @@ import {
   autheliaVersionText,
   domainPath,
   domainRows,
+  LANGUAGE_USAGE,
   languageRequest,
   languageText,
   memberRequest,
@@ -111,7 +114,8 @@ ${b('Subcommands:')}
                                     The favicon: an ICO, or a PNG of at most 256 pixels a side; at most 64 KiB
   ${c('branding <domain> remove')}          Back to the stock pages
   ${c('branding <domain> preview')}         The title, footer, theme and the generated stylesheet
-  ${c('language <domain> [en|tr|--unset]')} The language of its pages — shown without an argument
+  ${c(LANGUAGE_USAGE)}
+                                    The language of its pages — shown without an argument
   ${c('mail <domain> <subcommand>')}       Its mail override: a sender, or a transport of its own
                                     (lamaste-server domains mail <domain> for the subcommands)
 
@@ -154,7 +158,7 @@ async function listDomains({ json }) {
 }
 
 /**
- * `domains language <domain> [en|tr|--unset]`: the language of the
+ * `domains language <domain> [<language>|--unset]`: the language of the
  * domain's pages — shown with its rendering's state, set, or cleared.
  *
  * @param {string} domain

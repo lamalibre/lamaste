@@ -19,7 +19,7 @@
  * A domain's page language (lib/domains.js `setDomainLanguage`,
  * packages/core/docs/page-language-design.md):
  *
- *   PUT    /api/domains/:name/language           `{ language: 'en' | 'tr' | null }` — 400
+ *   PUT    /api/domains/:name/language           `{ language: <one of core PAGE_LANGUAGES> | null }` — 400
  *                                                `invalid_language`, 404 `domain_not_found`
  *
  * A domain's brand on its auth pages (lib/auth-branding.js):

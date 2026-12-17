@@ -3,7 +3,11 @@
  * helpers, exported for tests (the command is src/commands/domains.js).
  */
 
-import { PAGE_LANGUAGE_NAMES, isPageLanguage } from '@lamalibre/lamaste/page-messages';
+import {
+  PAGE_LANGUAGES,
+  PAGE_LANGUAGE_NAMES,
+  isPageLanguage,
+} from '@lamalibre/lamaste/page-messages';
 import { terminalText } from './plugin-settings.js';
 
 /**
@@ -21,6 +25,9 @@ export function domainRows(domains) {
     language: isPageLanguage(d.language) ? d.language : null,
   }));
 }
+
+/** The `domains language` command line, naming every page language core knows. */
+export const LANGUAGE_USAGE = `language <domain> [${PAGE_LANGUAGES.join('|')}|--unset]`;
 
 /** A page language in words — `tr (Türkçe)` —, or the "not set" words. */
 export function languageText(language) {
