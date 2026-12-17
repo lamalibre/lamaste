@@ -31,7 +31,7 @@ import {
   ASSET_LINKS_PATH,
   PROTECTED_RESOURCE_METADATA_PATH,
   isNativeRedirectPath,
-  protectedResourceMetadataUrl,
+  nativeBearerChallenge,
 } from '@lamalibre/lamaste';
 import {
   nativeRedirectPageHeaders,
@@ -1646,11 +1646,11 @@ ${routes.join('')}${withheld.join('')}`;
 
 /**
  * The `WWW-Authenticate` value of a refused bearer token on host `fqdn`:
- * `Bearer error="invalid_token"`, and on a host with a served native client
- * `resource_metadata="https://<fqdn>/.well-known/oauth-protected-resource"`
- * (RFC 9728 §5.1). Written inside single quotes in the vhost: the hostname
- * is checked here as a literal hostname (letters, digits, `-` and `.`
- * only), so the value holds no quote, backslash, `$`, `;`, brace or
+ * core `nativeBearerChallenge` — the panel's own `401 invalid_token` uses
+ * the same renderer — naming the host's metadata only on a host with a
+ * served native client. Written inside single quotes in the vhost: the
+ * hostname is checked here as a literal hostname (letters, digits, `-` and
+ * `.` only), so the value holds no quote, backslash, `$`, `;`, brace or
  * whitespace nginx would read.
  *
  * @param {string} fqdn
@@ -1658,10 +1658,9 @@ ${routes.join('')}${withheld.join('')}`;
  * @returns {string}
  */
 function bearerChallenge(fqdn, native) {
-  const challenge = 'Bearer error="invalid_token"';
-  if (!native) return challenge;
+  if (!native) return nativeBearerChallenge(null);
   assertLiteralHostname(fqdn);
-  return `${challenge}, resource_metadata="${protectedResourceMetadataUrl(fqdn)}"`;
+  return nativeBearerChallenge(fqdn);
 }
 
 /**

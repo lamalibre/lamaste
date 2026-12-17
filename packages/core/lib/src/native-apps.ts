@@ -388,6 +388,31 @@ export function protectedResourceMetadataUrl(fqdn: string): string {
   return `${nativeAudience(fqdn)}${PROTECTED_RESOURCE_METADATA_PATH}`;
 }
 
+/** A refused bearer token's challenge, without the host's metadata (RFC 6750 §3). */
+export const NATIVE_BEARER_CHALLENGE = 'Bearer error="invalid_token"';
+
+/**
+ * The `WWW-Authenticate` value of a `401 invalid_token` on the user surface,
+ * whoever answers it — nginx for the tokens Gatekeeper refuses, the panel
+ * for those it finds no longer live (a grant revoked or expired, a reused
+ * refresh token, a client gone): {@link NATIVE_BEARER_CHALLENGE}, and on a
+ * host with a served native client (`nativeHost`, its hostname) the URL of
+ * its Protected Resource Metadata (RFC 9728 §5.1), so an app holding only a
+ * stale token finds its way back. `nativeHost` must be a literal hostname
+ * (letters, digits, `-` and `.`): the value is written into a vhost inside
+ * single quotes, and into a header.
+ */
+export function nativeBearerChallenge(nativeHost: string | null): string {
+  if (nativeHost === null) return NATIVE_BEARER_CHALLENGE;
+  if (!LITERAL_HOSTNAME_RE.test(nativeHost)) {
+    throw new Error('A bearer challenge names a literal hostname');
+  }
+  return `${NATIVE_BEARER_CHALLENGE}, resource_metadata="${protectedResourceMetadataUrl(nativeHost)}"`;
+}
+
+const LITERAL_HOSTNAME_RE =
+  /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+
 /** One served native client of a host, as its discovery document lists it. */
 export type ProtectedResourceMetadataClient =
   | {

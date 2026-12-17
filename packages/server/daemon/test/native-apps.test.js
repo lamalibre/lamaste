@@ -25,7 +25,12 @@ import {
   NATIVE_LIFETIME_DAYS,
   NATIVE_REFUSAL_MEMBER,
   NATIVE_REFUSAL_NOT_PERMITTED,
+  RELAY_ASSERTION_HEADER,
+  RELAY_PANEL_AUDIENCE,
+  RELAY_PANEL_PORT,
+  nativeBearerChallenge,
   normalizeIdentityBlock,
+  signRelayAssertion,
 } from '@lamalibre/lamaste';
 import { createCallerAssertionVerifier, createSignInEventsHandler } from '@lamalibre/lamaste/agent';
 
@@ -1228,6 +1233,102 @@ test('a tick whose rewrite installs the guard still forgets the tokens the backe
   } finally {
     lib.setNativeHostVhostRefreshForTests(null);
     lib.setNativeVhostDepsForTests(null);
+  }
+});
+
+test('a bearer token the panel finds no longer live is answered with the challenge nginx gives: the host’s metadata where it serves a native client', async () => {
+  const { relaySigner } = await import('../src/lib/relay-signing.js');
+  const key = await relaySigner.current();
+  const root = path.join(dir, 'native-challenge');
+  const served = {
+    clientId: TUNNEL_CLIENT,
+    kind: 'desktop',
+    fqdn: TUNNEL.fqdn,
+    domain: D,
+    served: true,
+    redirectPaths: [],
+    loopbackPaths: ['/callback'],
+    associations: {},
+  };
+  let clients = [served];
+  lib.setNativeFilesDepsForTests({
+    root,
+    listNativeClients: async () => clients,
+    pageInputsOf: async () => ({ brand: null, language: 'en' }),
+  });
+  lib.setServedUserSurfaceHostForTests(async (route) => (route === 'nx' ? TUNNEL : null));
+  const url = '/api/nx/app/echo';
+  const relayed = (token) => ({
+    method: 'GET',
+    headers: {
+      [RELAY_ASSERTION_HEADER]: signRelayAssertion(
+        {
+          aud: RELAY_PANEL_AUDIENCE,
+          port: RELAY_PANEL_PORT,
+          caller: {
+            type: 'user',
+            username: 'ayse',
+            credential: {
+              kind: 'bearer',
+              clientId: TUNNEL_CLIENT,
+              tokenSha256: sha(token),
+              exp: Math.floor(Date.now() / 1000) + 600,
+            },
+          },
+          method: 'GET',
+          target: { route: 'nx', path: url },
+        },
+        key,
+      ),
+    },
+    raw: { url },
+    log: quiet,
+  });
+  try {
+    await lib.syncNativeAppFiles({ logger: quiet });
+    const issued = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+    const { grant } = await lib.findRefreshToken(sha(issued.refresh_token));
+    // Every way a token stops being live is the one refusal: an unknown
+    // token, then its grant revoked.
+    for (const [why, token, change] of [
+      ['unknown token', 'not-a-token-the-broker-issued', async () => {}],
+      [
+        'grant revoked',
+        issued.access_token,
+        () => lib.revokeNativeGrants({ grantId: grant.grantId }, 'revoked_by_admin'),
+      ],
+    ]) {
+      await change();
+      const refused = await lib.verifyUserSurfaceRelay(relayed(token));
+      assert.equal(refused.ok, false, why);
+      assert.equal(refused.invalidToken, true, why);
+      assert.equal(refused.nativeHost, TUNNEL.fqdn, why);
+      // What core's forwarder sends, byte for byte what the vhost's own 401
+      // carries (nginx-vhosts.test.js pins the vhost line).
+      assert.equal(
+        nativeBearerChallenge(refused.nativeHost),
+        `Bearer error="invalid_token", resource_metadata="https://${TUNNEL.fqdn}/.well-known/oauth-protected-resource"`,
+        why,
+      );
+    }
+
+    // The host serving no native client any more (its discovery document
+    // gone): the plain challenge, as the vhost then renders it.
+    clients = [{ ...served, served: false, reason: 'disabled' }];
+    await lib.syncNativeAppFiles({ logger: quiet });
+    const plain = await lib.verifyUserSurfaceRelay(relayed(issued.access_token));
+    assert.equal(plain.invalidToken, true);
+    assert.equal(plain.nativeHost, null);
+    assert.equal(nativeBearerChallenge(plain.nativeHost), 'Bearer error="invalid_token"');
+
+    // The route served by no host: no host to name.
+    clients = [served];
+    await lib.syncNativeAppFiles({ logger: quiet });
+    assert.equal(await lib.nativeHostOfRoute('nx', quiet), TUNNEL.fqdn);
+    assert.equal(await lib.nativeHostOfRoute('elsewhere', quiet), null);
+  } finally {
+    lib.setNativeFilesDepsForTests(null);
+    lib.setServedUserSurfaceHostForTests(null);
   }
 });
 

@@ -96,6 +96,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { parseCallerIdentity } from '../caller-assertion.js';
 import type { UserCallerIdentity } from '../caller-assertion.js';
 import { RESERVED_API_PREFIXES } from '../constants.js';
+import { nativeBearerChallenge } from '../native-apps.js';
 import { AGENT_HALF_HOOKS_PREFIX } from '../hooks/index.js';
 import { AGENT_HALF_IDENTITY_PREFIX } from '../identity.js';
 import { AGENT_HALF_PEERS_PREFIX, PEER_DELEGATION_HEADER } from '../peers.js';
@@ -510,7 +511,9 @@ export interface UserSurfaceOptions extends AgentForwardTimeouts {
  *    request) — unless it came with a native app's bearer token
  *    (`bearer` on the relay check; no browser attaches one by itself). A
  *    bearer token that is not live is answered 401 `{ error:
- *    'invalid_token' }` with `WWW-Authenticate`, one whose route or client
+ *    'invalid_token' }` with `WWW-Authenticate` (core
+ *    `nativeBearerChallenge`: the host's metadata when it serves a native
+ *    client, as nginx's own 401 names it), one whose route or client
  *    is not served for now 503;
  * 5. the directory must know the user for this plugin
  *    (`resolveUserCaller`) — else its 403, 404 or 503;
@@ -573,7 +576,7 @@ export async function userSurfacePlugin(
     if (!relay.ok && relay.invalidToken === true) {
       return reply
         .code(401)
-        .header('www-authenticate', 'Bearer error="invalid_token"')
+        .header('www-authenticate', nativeBearerChallenge(relay.nativeHost ?? null))
         .send({ error: 'invalid_token' });
     }
     if (!relay.ok || relay.route !== route) {

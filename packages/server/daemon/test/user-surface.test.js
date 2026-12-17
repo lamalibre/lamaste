@@ -1151,12 +1151,21 @@ test('user surface: a bearer request needs no Origin; its token never reaches th
     verifyRelay: (request) =>
       request.headers['x-test-bearer'] === 'dead'
         ? { ok: false, reason: 'token_revoked', invalidToken: true }
-        : {
-            ok: true,
-            username: 'ayse',
-            route: PLUGIN,
-            ...(request.headers['x-test-bearer'] === 'live' ? { bearer: { grantId: 'g-1' } } : {}),
-          },
+        : request.headers['x-test-bearer'] === 'stale'
+          ? {
+              ok: false,
+              reason: 'token_revoked',
+              invalidToken: true,
+              nativeHost: 'app.beta.example',
+            }
+          : {
+              ok: true,
+              username: 'ayse',
+              route: PLUGIN,
+              ...(request.headers['x-test-bearer'] === 'live'
+                ? { bearer: { grantId: 'g-1' } }
+                : {}),
+            },
     trackResponse: (response) => {
       tracked.push(response.grantId);
       return () => {};
@@ -1185,6 +1194,16 @@ test('user surface: a bearer request needs no Origin; its token never reaches th
     assert.equal(dead.statusCode, 401);
     assert.deepEqual(dead.json(), { error: 'invalid_token' });
     assert.equal(dead.headers['www-authenticate'], 'Bearer error="invalid_token"');
+    // On a host that serves a native client, the panel's own 401 names the
+    // host's metadata (RFC 9728 §5.1), as the vhost's 401 does — the same
+    // value nginx-vhosts.test.js pins in the vhost.
+    const stale = await post({ 'x-test-bearer': 'stale' });
+    assert.equal(stale.statusCode, 401);
+    assert.deepEqual(stale.json(), { error: 'invalid_token' });
+    assert.equal(
+      stale.headers['www-authenticate'],
+      'Bearer error="invalid_token", resource_metadata="https://app.beta.example/.well-known/oauth-protected-resource"',
+    );
   } finally {
     await app.close();
   }

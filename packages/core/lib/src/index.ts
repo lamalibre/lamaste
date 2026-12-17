@@ -319,6 +319,8 @@ export {
   PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER,
   PROTECTED_RESOURCE_BEARER_METHODS,
   protectedResourceMetadataUrl,
+  nativeBearerChallenge,
+  NATIVE_BEARER_CHALLENGE,
   renderProtectedResourceMetadata,
   nativeClientUpdateKindError,
   NativeClientCreateSchema,
