@@ -132,7 +132,13 @@ async function enablePanel(label, config, port, isJson, localOnly = false) {
   //    up to this one's (see refreshPanelServiceUnit)
   const loaded = await isPanelServiceLoaded(label);
   if (loaded) {
-    let unit = { rewritten: false, reenabled: false, restarted: false, backup: null };
+    let unit = {
+      rewritten: false,
+      reenabled: false,
+      restarted: false,
+      pruned: [],
+      backup: null,
+    };
     let unitError = null;
     try {
       unit = await refreshPanelServiceUnit(label);
@@ -162,6 +168,7 @@ async function enablePanel(label, config, port, isJson, localOnly = false) {
       console.log(chalk.green('Panel service unit: finished its last refresh.'));
     }
     if (unit.reenabled) console.log('  Enabled into default.target.');
+    for (const link of unit.pruned) console.log(`  Removed the earlier link ${link}.`);
     if (unit.backup) {
       console.log(
         chalk.yellow(

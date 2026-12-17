@@ -194,7 +194,7 @@ test('the invocation is read back from a unit’s ExecStart', async () => {
 const pendingPath = () => path.join(agent.agentDataDir(LABEL), 'panel-unit-pending.json');
 const strayLink = () => path.join(path.dirname(unitPath), 'multi-user.target.wants', unitName);
 const readPending = async () => JSON.parse(await readFile(pendingPath(), 'utf8'));
-const nothing = { rewritten: false, reenabled: false, restarted: false, backup: null };
+const nothing = { rewritten: false, reenabled: false, restarted: false, pruned: [], backup: null };
 
 test('a running, enabled 4.16 unit is rewritten, re-enabled and restarted, keeping its port and agentd', async () => {
   const oldAgentd = path.join(work, 'old', 'lamaste-agentd');
@@ -205,6 +205,7 @@ test('a running, enabled 4.16 unit is rewritten, re-enabled and restarted, keepi
     rewritten: true,
     reenabled: true,
     restarted: true,
+    pruned: [],
     backup: null,
   });
   const unit = await readFile(unitPath, 'utf8');
@@ -225,7 +226,6 @@ test('a running, enabled 4.16 unit is rewritten, re-enabled and restarted, keepi
     `--user show --property=InvocationID --value ${unitName}`,
     '--user daemon-reload',
     `--user enable ${unitName}`,
-    '--user daemon-reload',
     `--user is-active ${unitName}`,
     `--user show --property=InvocationID --value ${unitName}`,
   ]);
@@ -255,6 +255,7 @@ test('a stopped, disabled pre-4.3 unit is rewritten into default.target and left
     rewritten: true,
     reenabled: false,
     restarted: false,
+    pruned: [],
     backup: null,
   });
   const unit = await readFile(unitPath, 'utf8');
@@ -271,28 +272,40 @@ test('a stopped, disabled pre-4.3 unit is rewritten into default.target and left
   assert.equal(existsSync(pendingPath()), false);
 });
 
-test('an enabled pre-4.3 unit loses its multi-user.target link and stays enabled throughout', async () => {
+test('an enabled pre-4.3 unit loses the multi-user.target link it was given, keeps a user’s other links, and stays enabled throughout', async () => {
   await install(unitOf416(9393, agentd, 'multi-user.target'));
   await setUnit({ active: 'inactive' });
+  const unitDir = path.dirname(unitPath);
   await mkdir(path.dirname(strayLink()), { recursive: true });
   await symlink(unitPath, strayLink());
-  const keep = path.join(path.dirname(unitPath), 'default.target.wants', unitName);
-  await mkdir(path.dirname(keep), { recursive: true });
-  await symlink(unitPath, keep);
+  const keep = path.join(unitDir, 'default.target.wants', unitName);
+  // A link the user added (`systemctl --user add-wants graphical-session.target …`).
+  const users = path.join(unitDir, 'graphical-session.target.wants', unitName);
+  for (const link of [keep, users]) {
+    await mkdir(path.dirname(link), { recursive: true });
+    await symlink(unitPath, link);
+  }
   assert.deepEqual(await service.refreshPanelServiceUnit(LABEL, restartRecorder()), {
     rewritten: true,
     reenabled: true,
     restarted: false,
+    pruned: [strayLink()],
     backup: null,
   });
   assert.equal(existsSync(strayLink()), false);
   assert.equal((await lstat(keep)).isSymbolicLink(), true);
-  // Never disabled on the way.
+  assert.equal((await lstat(users)).isSymbolicLink(), true, 'a user’s link is kept');
+  // Never disabled on the way; the manager reloaded after the link went.
+  const made = await systemctlCalls();
   assert.equal(
-    (await systemctlCalls()).some((c) => / disable /.test(`${c} `)),
+    made.some((c) => / disable /.test(`${c} `)),
     false,
   );
+  assert.deepEqual(made.slice(-2), [`--user enable ${unitName}`, '--user daemon-reload']);
+  // Nothing more on the next refresh.
+  assert.deepEqual(await service.refreshPanelServiceUnit(LABEL, restartRecorder()), nothing);
   await rm(keep);
+  await rm(users);
 });
 
 test('a unit lamaste-agent did not write is refused and left as it is', async () => {
@@ -333,6 +346,7 @@ test('an enable that fails is retried by the next refresh, though the unit is cu
       rewritten: false,
       reenabled: true,
       restarted: true,
+      pruned: [],
       backup: null,
     });
     assert.deepEqual(restarted, [LABEL]);
@@ -410,6 +424,28 @@ test('a restart launched that never took place is launched again; one that took 
   assert.equal(existsSync(pendingPath()), false);
 });
 
+test('a running panel whose invocation cannot be read is unknown: no restart, the record kept', async () => {
+  await install(unitOf416());
+  await setUnit({ enabled: 'disabled' });
+  const launched = restartRecorder({ launchedOnly: true });
+  assert.equal((await service.refreshPanelServiceUnit(LABEL, launched)).restarted, true);
+  // `systemctl show` answers nothing (it failed, or the manager is busy).
+  await writeFile(path.join(unitState, 'invocation'), '\n');
+  const none = restartRecorder();
+  assert.deepEqual(await service.refreshPanelServiceUnit(LABEL, none), nothing);
+  assert.deepEqual(none.restarted, []);
+  assert.deepEqual((await readPending()).restart, { invocation: 'inv-1' });
+  // Once it can be read again, the record decides: still the old one, restarted.
+  await writeFile(path.join(unitState, 'invocation'), 'inv-1\n');
+  assert.deepEqual(await service.refreshPanelServiceUnit(LABEL, none), {
+    ...nothing,
+    restarted: true,
+  });
+  assert.deepEqual(none.restarted, [LABEL]);
+  assert.deepEqual(await service.refreshPanelServiceUnit(LABEL, none), nothing);
+  assert.equal(existsSync(pendingPath()), false);
+});
+
 test('a record that is not a regular file of this user nobody else writes owes nothing, and never throws', async () => {
   const current = await service.generatePanelServiceConfig(LABEL, 9393);
   const owing = `${JSON.stringify({ v: 2, enable: { expect: 'enabled' }, restart: { invocation: 'inv-1' } })}\n`;
@@ -455,6 +491,7 @@ test('a record that is not a regular file of this user nobody else writes owes n
     rewritten: false,
     reenabled: true,
     restarted: true,
+    pruned: [],
     backup: null,
   });
   assert.deepEqual(restarted, [LABEL]);
@@ -499,6 +536,7 @@ test('a unit edited by hand is kept as <unit>.bak, and its refresh says so', asy
     rewritten: true,
     reenabled: true,
     restarted: false,
+    pruned: [],
     backup: `${unitPath}.bak`,
   });
   assert.equal(await readFile(`${unitPath}.bak`, 'utf8'), edited);

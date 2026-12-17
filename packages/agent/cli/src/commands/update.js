@@ -66,7 +66,7 @@ export async function runUpdate({ label }) {
             );
             return;
           }
-          const { rewritten, reenabled, restarted, backup } = outcome;
+          const { rewritten, reenabled, restarted, pruned, backup } = outcome;
           if (!rewritten && !reenabled && !restarted) {
             task.skip('Panel unit is current');
             return;
@@ -74,6 +74,7 @@ export async function runUpdate({ label }) {
           task.output = [
             rewritten ? 'Panel unit rewritten' : 'Panel unit current; finishing its last refresh',
             reenabled ? 'enabled into default.target' : null,
+            pruned.length > 0 ? `removed the earlier link ${pruned.join(', ')}` : null,
             restarted ? 'panel restarting' : null,
             backup
               ? `your edits are kept in ${backup} (put customisation in a drop-in, ${path.basename(backup, '.bak')}.d/*.conf)`

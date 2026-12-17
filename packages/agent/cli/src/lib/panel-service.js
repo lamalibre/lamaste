@@ -9,17 +9,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import {
-  writeFile,
-  rename,
-  mkdir,
-  unlink,
-  access,
-  readFile,
-  rm,
-  lstat,
-  readdir,
-} from 'node:fs/promises';
+import { writeFile, rename, mkdir, unlink, access, readFile, rm, lstat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { execa } from 'execa';
@@ -455,10 +445,16 @@ async function systemctlAnswer(args) {
  *
  * @param {string} label - Agent label
  * @param {{ restart?: (label: string) => Promise<unknown> }} [deps]
- * @returns {Promise<{ rewritten: boolean, reenabled: boolean, restarted: boolean, backup: string | null }>}
+ * @returns {Promise<{ rewritten: boolean, reenabled: boolean, restarted: boolean, pruned: string[], backup: string | null }>}
  */
 export async function refreshPanelServiceUnit(label, { restart = restartPanelService } = {}) {
-  const unchanged = { rewritten: false, reenabled: false, restarted: false, backup: null };
+  const unchanged = {
+    rewritten: false,
+    reenabled: false,
+    restarted: false,
+    pruned: [],
+    backup: null,
+  };
   if (isDarwin()) return unchanged;
   const filePath = panelSystemdUnitPath(label);
   let content;
@@ -519,33 +515,31 @@ export async function refreshPanelServiceUnit(label, { restart = restartPanelSer
 }
 
 /**
- * Remove the links to the panel unit in the user unit directory's
- * `*.wants/` and `*.requires/` directories other than `default.target`'s —
- * the only target the unit's `[Install]` names. Only symbolic links named
- * after the unit are touched.
+ * The one link an earlier version made that the current unit's `[Install]`
+ * no longer names: `multi-user.target.wants/<unit>` in the user unit
+ * directory, which units written before 4.3 were enabled into (a target a
+ * user manager does not have). Removed when it is a symbolic link; any other
+ * link to the unit — one a user added (`systemctl --user add-wants …`) — is
+ * left alone.
+ *
+ * @returns {Promise<string[]>} the links removed
  */
-async function removeStrayPanelLinks(label, unit) {
-  const unitDir = path.dirname(panelSystemdUnitPath(label));
-  let entries;
+async function removeEarlierPanelLinks(label, unit) {
+  const link = path.join(
+    path.dirname(panelSystemdUnitPath(label)),
+    'multi-user.target.wants',
+    unit,
+  );
+  let info;
   try {
-    entries = await readdir(unitDir, { withFileTypes: true });
+    info = await lstat(link);
   } catch (err) {
-    if (err.code === 'ENOENT') return;
+    if (err.code === 'ENOENT') return [];
     throw err;
   }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (!/\.(wants|requires)$/.test(entry.name) || entry.name === 'default.target.wants') continue;
-    const link = path.join(unitDir, entry.name, unit);
-    let info;
-    try {
-      info = await lstat(link);
-    } catch (err) {
-      if (err.code === 'ENOENT') continue;
-      throw err;
-    }
-    if (info.isSymbolicLink()) await unlink(link);
-  }
+  if (!info.isSymbolicLink()) return [];
+  await unlink(link);
+  return [link];
 }
 
 /** The panel's systemd `InvocationID` (a new one at each start), or '' when it has none. */
@@ -572,18 +566,19 @@ async function completePanelUnitSteps(
   await runUserSystemctl(['daemon-reload']);
 
   let reenabled = false;
+  /** @type {string[]} */
+  let pruned = [];
   if (record.enable) {
     if (retry && (await systemctlAnswer(['is-enabled', unit])) !== record.enable.expect) {
       // Someone changed the unit's enablement since: theirs stands.
       record.enable = null;
     } else {
-      // enable links the unit per the new [Install]; then the links an older
-      // [Install] made elsewhere (a pre-4.3 unit's multi-user.target.wants/,
-      // a target a user manager does not have) go. The unit stays enabled
-      // throughout.
+      // enable links the unit per the new [Install]; then the link a pre-4.3
+      // [Install] made (multi-user.target.wants/, a target a user manager
+      // does not have) goes. The unit stays enabled throughout.
       await runUserSystemctl(['enable', unit]);
-      await removeStrayPanelLinks(label, unit);
-      await runUserSystemctl(['daemon-reload']);
+      pruned = await removeEarlierPanelLinks(label, unit);
+      if (pruned.length > 0) await runUserSystemctl(['daemon-reload']);
       reenabled = true;
       record.enable = null;
     }
@@ -593,9 +588,16 @@ async function completePanelUnitSteps(
   let restarted = false;
   if (record.restart) {
     const active = (await systemctlAnswer(['is-active', unit])) === 'active';
-    if (!active || (await panelInvocation(unit)) !== record.restart.invocation) {
-      // Stopped (it starts with the current unit), or started after the
-      // rewrite: no restart owed.
+    const now = active ? await panelInvocation(unit) : '';
+    if (!active) {
+      // Stopped: it starts with the current unit, no restart owed.
+      record.restart = null;
+    } else if (now === '') {
+      // Running, but its invocation could not be read: unknown — neither
+      // done nor owed for certain. Nothing is restarted; the record stays
+      // for the next refresh to decide.
+    } else if (now !== record.restart.invocation) {
+      // Started after the rewrite: the restart is done.
       record.restart = null;
     } else {
       await restartPanel(label);
@@ -606,7 +608,7 @@ async function completePanelUnitSteps(
     await restartPanel(label);
     restarted = true;
   }
-  return { reenabled, restarted };
+  return { reenabled, restarted, pruned };
 }
 
 async function writePanelSystemdUnit(content, label) {
