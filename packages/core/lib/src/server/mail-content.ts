@@ -15,6 +15,7 @@ import type { MailSender } from '../mail.js';
 import { PASSWORD_RESET_TTL_MINUTES } from '../account.js';
 import { AUTH_PAGE_DEFAULT_ACCENT_LIGHT } from '../auth-branding.js';
 import {
+  PAGE_LANGUAGE_INFO,
   escapeHtml,
   formatMessage,
   formatMessageHtml,
@@ -55,8 +56,7 @@ function brandName(brand: MailBrand | null): string {
 
 /** A date as the mail's language writes it, in UTC (the relay knows no reader's zone). */
 function formatMailDate(language: PageLanguage, date: Date): string {
-  const locale = language === 'tr' ? 'tr-TR' : 'en-GB';
-  const text = new Intl.DateTimeFormat(locale, {
+  const text = new Intl.DateTimeFormat(PAGE_LANGUAGE_INFO[language].dateLocale, {
     dateStyle: 'long',
     timeStyle: 'short',
     timeZone: 'UTC',

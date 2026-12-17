@@ -1051,6 +1051,7 @@ export type {
 // (page-language-design.md)
 export {
   PAGE_LANGUAGES,
+  PAGE_LANGUAGE_INFO,
   PAGE_LANGUAGE_NAMES,
   isPageLanguage,
   PAGE_MESSAGES_EN,
@@ -1076,7 +1077,12 @@ export {
   htmlAsciiReferences,
   pageMessagesJson,
 } from './page-messages.js';
-export type { PageLanguage, PageMessageKey, HtmlMessageValue } from './page-messages.js';
+export type {
+  PageLanguage,
+  PageLanguageInfo,
+  PageMessageKey,
+  HtmlMessageValue,
+} from './page-messages.js';
 export {
   AUTHELIA_FORCED_NAMESPACES,
   AUTHELIA_LANGUAGE_DETECTION_ORDER,

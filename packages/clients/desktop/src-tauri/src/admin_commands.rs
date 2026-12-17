@@ -482,9 +482,9 @@ pub async fn admin_remove_domain_member(
     admin_refusable_task("DELETE", domain_member_path(&name, &user), None).await
 }
 
-/// The language of every page on the domain (`en`, `tr`), or `None` to clear
-/// it. The panel validates it. Rejects with the panel's refusal (`code`
-/// `invalid_language`, `domain_not_found`).
+/// The language of every page on the domain (one of core `PAGE_LANGUAGES`), or
+/// `None` to clear it. The panel validates it. Rejects with the panel's
+/// refusal (`code` `invalid_language`, `domain_not_found`).
 #[tauri::command]
 pub async fn admin_set_domain_language(
     name: String,

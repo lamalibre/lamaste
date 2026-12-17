@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { PAGE_MESSAGES_TR } from '@lamalibre/lamaste';
+import { PAGE_LANGUAGES, PAGE_MESSAGES, PAGE_MESSAGES_TR } from '@lamalibre/lamaste';
 import {
   buildAccessRequestPage,
   buildDomainRefusalPage,
@@ -157,10 +157,10 @@ test('English, no language set: each page reads as 4.9.0’s, in the same shape,
 });
 
 test('the copy buttons carry their words in attributes; the script copies the template’s own element and holds no word', () => {
-  for (const language of ['en', 'tr']) {
+  for (const language of PAGE_LANGUAGES) {
     const html = buildAccessRequestPage('alice', 'app.alpha.example', { ...SETTINGS, language });
-    const copy = language === 'en' ? 'Copy' : 'Kopyala';
-    const copied = language === 'en' ? 'Copied' : 'Kopyalandı';
+    const copy = PAGE_MESSAGES[language]['access.copy'];
+    const copied = PAGE_MESSAGES[language]['access.copied'];
     for (const id of ['tpl-email', 'tpl-slack', 'tpl-whatsapp']) {
       assert.ok(html.includes(`<div id="${id}">`), `${id}: the template in an element of its own`);
       assert.ok(
@@ -170,7 +170,9 @@ test('the copy buttons carry their words in attributes; the script copies the te
       );
     }
     const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
-    assert.doesNotMatch(script, /Copy|Kopyala/, 'no label in the script');
+    for (const words of PAGE_LANGUAGES.map((l) => PAGE_MESSAGES[l]['access.copy'])) {
+      assert.ok(!script.includes(words), 'no label in the script');
+    }
     assert.match(script, /writeText\(el\.textContent\)/);
   }
   // One script for every language: nothing in it depends on the words.
@@ -318,7 +320,7 @@ test('a Turkish domain: the refusal pages in Turkish, the sign-out link built ar
 });
 
 test('what a page names is escaped, and never read as a template, in every language', () => {
-  for (const language of ['en', 'tr']) {
+  for (const language of PAGE_LANGUAGES) {
     const html = buildAccessRequestPage('a{host}<b>', 'x.example', {
       adminName: '{username} & <i>',
       language,
@@ -353,8 +355,8 @@ test('the "not allowed" page (P9): in the domain’s language and brand, naming 
   assert.ok(turkish.includes('Yardım: <a href="https://beta.example/help"'));
 });
 
-test('a message box keeps the copy button off its text, in both languages', () => {
-  for (const language of ['en', 'tr']) {
+test('a message box keeps the copy button off its text, in every language', () => {
+  for (const language of PAGE_LANGUAGES) {
     const html = buildAccessRequestPage('alice', 'app.alpha.example', { ...SETTINGS, language });
     const box = /\.template-box \{([^}]*)\}/.exec(html)?.[1] ?? '';
     const top = Number(/padding: ([\d.]+)rem/.exec(box)?.[1]);

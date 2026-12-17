@@ -56,11 +56,17 @@ export const AUTHELIA_NOSCRIPT_TRANSLATIONS: Readonly<Record<PageLanguage, strin
   },
 );
 
-/** Authelia's own locale for each language: the embedded file a forced file starts from. */
-export const AUTHELIA_LOCALE_OF_LANGUAGE: Readonly<Record<PageLanguage, string>> = Object.freeze({
-  en: 'en',
-  tr: 'tr-TR',
-});
+/**
+ * Authelia's own locale for each language: the embedded file a forced file
+ * starts from — null for a language the pinned Authelia ships no locale of,
+ * whose {@link AUTHELIA_SUPPLEMENT} must then hold every key (the core
+ * tests check its coverage against the pinned fixtures either way).
+ */
+export const AUTHELIA_LOCALE_OF_LANGUAGE: Readonly<Record<PageLanguage, string | null>> =
+  Object.freeze({
+    en: 'en',
+    tr: 'tr-TR',
+  });
 
 /** Where a domain's forced locale files are rendered: `locales/forced/<namespace>.json`. */
 export const AUTHELIA_FORCED_LOCALES_DIR = 'locales/forced';
