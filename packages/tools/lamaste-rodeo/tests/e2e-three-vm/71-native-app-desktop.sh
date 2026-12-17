@@ -11,7 +11,9 @@
 #
 # 1. A desktop client on the plugin's site: kind desktop, its redirect URI
 #    http://127.0.0.1/callback (no port), rendered so into Authelia; the
-#    host serves no association files and no redirect page for it.
+#    host serves no association files and no redirect page for it — only
+#    its Protected Resource Metadata (RFC 9728), before any sign-in: the
+#    host's resource, the domain's sign-in, the desktop client.
 # 2. Sign-in: the code arrives on the listener's own port with the state;
 #    exchanged at the domain's token endpoint (the relay's broker) with the
 #    same redirect URI and a device name — a JWT access token for the host's
@@ -22,13 +24,17 @@
 # 4. Rotation; a spent refresh token reused after its grace window ends the
 #    grant (reuse, audited, admins notified); a new sign-in revoked from the
 #    panel (DELETE …/grants/:id) ends that grant too — refresh and bearer
-#    refused at once.
+#    refused at once; a refused bearer's WWW-Authenticate names the host's
+#    metadata (resource_metadata, RFC 9728 §5.1).
 # 5. A mobile client beside it on the same host: created (one client of
-#    each kind per host), its association files served, its own sign-in
-#    works, and the desktop client keeps working; a second desktop client on
-#    the host is 409 host_has_client.
+#    each kind per host), its association files served, the host's metadata
+#    lists both, its own sign-in works, and the desktop client keeps
+#    working; a second desktop client on the host is 409 host_has_client.
 # 6. Refused at authorization, no code delivered: an unregistered loopback
 #    path, http://localhost, and http://[::1].
+# 7. Discovery follows the served clients: the desktop client disabled is
+#    listed no more; with no served client left the host serves no
+#    metadata, and a refused bearer's challenge names none.
 # ============================================================================
 
 set -euo pipefail
@@ -87,6 +93,22 @@ echo_refused() {
   local out
   out=$(bearer "$1" - "https://${FQDN}/api/${PLUGIN}/app/echo")
   [ "$(visit_status "$out") $(visit_body "$out" | jq -r '.error' 2>/dev/null)" = "401 invalid_token" ]
+}
+
+# discovery — GET https://<site>/.well-known/oauth-protected-resource from the
+# visitor VM, without a session (as visit prints it)
+discovery() { visit - "https://${FQDN}/.well-known/oauth-protected-resource"; }
+# discovery_lists <kinds> — the host's metadata is served (200) and lists
+# clients of exactly these kinds, in order ("mobile,desktop"); "" — no
+# document (anything but 200)
+discovery_lists() {
+  local out
+  out=$(discovery)
+  if [ -z "$1" ]; then
+    [ "$(visit_status "$out")" != "200" ]
+  else
+    [ "$(visit_status "$out")" = "200" ] && [ "$(visit_body "$out" | jq -r '[.lamaste_native_clients[].kind] | join(",")' 2>/dev/null)" = "$1" ]
+  fi
 }
 
 # in_audience <userId> — the audience holds the user as an active member
@@ -347,6 +369,20 @@ visitor_exec "grep -q ' ${FQDN}\$' /etc/hosts || echo '${HOST_IP} ${FQDN}' >> /e
 assert_not_eq "$(visit_status "$(visit - "https://${FQDN}/.well-known/apple-app-site-association")")" "200" "No apple-app-site-association on the host: a desktop client claims nothing there" || true
 assert_not_eq "$(visit_status "$(visit - "https://${FQDN}/.well-known/assetlinks.json")")" "200" "…no assetlinks.json" || true
 assert_not_eq "$(visit_status "$(visit - "https://${FQDN}${LOOPBACK_PATH}?code=e2e71&state=e2e")")" "200" "…and no redirect page at ${LOOPBACK_PATH} without a session" || true
+if wait_for 60 discovery_lists desktop; then
+  log_pass "The host publishes its Protected Resource Metadata, listing the desktop client"
+else
+  log_fail "The host's metadata: $(visit_status "$(discovery)") $(visit_body "$(discovery)")"
+fi
+RESP=$(discovery)
+assert_eq "$(visit_status "$RESP")" "200" "GET https://${FQDN}/.well-known/oauth-protected-resource before any sign-in: 200" || true
+assert_contains "$(visit_headers "$RESP" | tr '[:upper:]' '[:lower:]')" "content-type: application/json" "…JSON" || true
+DOC=$(visit_body "$RESP")
+assert_json_field "$DOC" '.resource' "https://${FQDN}" "…resource: the host's origin, the access token's audience" || true
+assert_json_field "$DOC" '.authorization_servers | join(",")' "https://auth.${DOMAIN}" "…authorization_servers: the domain's sign-in" || true
+assert_json_field "$DOC" '"\(.bearer_methods_supported | join(",")) \(.scopes_supported | join(","))"' "header openid,offline_access,profile" "…the bearer in the header; the client's scopes" || true
+assert_json_field "$DOC" '.lamaste_native_clients | map("\(.client_id) \(.kind) \(.redirect_uris | join(","))") | join(";")' "${CLIENT_DESK} desktop http://127.0.0.1${LOOPBACK_PATH}" "…lamaste_native_clients: the desktop client, its redirect URI as Authelia has it" || true
+assert_json_field "$DOC" 'keys | sort | join(",")' "authorization_servers,bearer_methods_supported,lamaste_native_clients,resource,scopes_supported" "…and nothing else" || true
 
 # ===========================================================================
 # 2. Sign-in on the device's loopback
@@ -426,6 +462,8 @@ else
   log_fail "The grant: $(native_grant_of "${CLIENT_DESK}" "E2E Workstation")"
 fi
 assert_eq "$(echo_refused "${AT1}" && echo refused || echo admitted)" "refused" "Its live access token is refused at once: 401 invalid_token" || true
+RESP=$(bearer "${AT1}" - "https://${FQDN}/api/${PLUGIN}/app/echo")
+assert_contains "$(visit_headers "$RESP")" "resource_metadata=\"https://${FQDN}/.well-known/oauth-protected-resource\"" "…its WWW-Authenticate names the host's metadata (RFC 9728 §5.1)" || true
 assert_eq "$(native_audits native-app.grant.reuse-detected ".clientId == \"${CLIENT_DESK}\" and .userId == \"${PERSON_ID}\"")" "1" "Audited once: native-app.grant.reuse-detected" || true
 
 desktop_sign_in "E2E Till"
@@ -466,6 +504,12 @@ fi
 RESP=$(visit - "https://${FQDN}/.well-known/apple-app-site-association")
 assert_eq "$(visit_status "$RESP")" "200" "The mobile client's apple-app-site-association is served now" || true
 assert_json_field "$(visit_body "$RESP")" '[.applinks.details[0].components[]?."/"] | join(",")' "${NATIVE_REDIRECT_PATH}" "…claiming its redirect path alone — nothing of the desktop client's" || true
+if wait_for 60 discovery_lists mobile,desktop; then
+  log_pass "The host's metadata lists both clients, mobile first"
+else
+  log_fail "The host's metadata: $(visit_body "$(discovery)")"
+fi
+assert_json_field "$(visit_body "$(discovery)")" '[.lamaste_native_clients[] | select(.kind == "mobile") | "\(.client_id) \(.redirect_uris | join(","))"] | join(";")' "${CLIENT_MOBILE} https://${FQDN}${NATIVE_REDIRECT_PATH}" "…the mobile client with its redirect URI on the host" || true
 
 native_sign_in "${JAR}" "${CLIENT_MOBILE}" "${FQDN}" "E2E Phone"
 assert_eq "${NATIVE_SIGN_IN}" "ok" "A phone signs in with the mobile client" || true
@@ -487,5 +531,30 @@ assert_eq "$(refused_at_authorization "http://127.0.0.1:${DESK_PORT:-50000}/othe
 assert_eq "$(refused_at_authorization "http://localhost:${DESK_PORT:-50000}${LOOPBACK_PATH}" && echo refused || echo delivered)" "refused" "http://localhost: no code delivered (127.0.0.1 only)" || true
 assert_eq "$(refused_at_authorization "http://[::1]:${DESK_PORT:-50000}${LOOPBACK_PATH}" && echo refused || echo delivered)" "refused" "http://[::1]: no code delivered" || true
 assert_eq "$(refused_at_authorization "https://${FQDN}${LOOPBACK_PATH}" && echo refused || echo delivered)" "refused" "The path on the host (a mobile client's form): no code delivered" || true
+
+# ===========================================================================
+# 7. Discovery follows the served clients
+# ===========================================================================
+
+log_section "Discovery follows the served clients"
+
+KIOSK_AT="${NATIVE_AT}"
+RESP=$(host_api_call PATCH "native-apps/${CLIENT_DESK}" '{"enabled":false}')
+assert_eq "$(status_of "$RESP")" "200" "PATCH ${CLIENT_DESK} {enabled: false}" || true
+if wait_for 60 discovery_lists mobile; then
+  log_pass "…the host's metadata lists the mobile client alone"
+else
+  log_fail "The host's metadata: $(visit_body "$(discovery)")"
+fi
+RESP=$(host_api_call PATCH "native-apps/${CLIENT_MOBILE}" '{"enabled":false}')
+assert_eq "$(status_of "$RESP")" "200" "PATCH ${CLIENT_MOBILE} {enabled: false}" || true
+if wait_for 60 discovery_lists ""; then
+  log_pass "…no served client left: the host serves no metadata"
+else
+  log_fail "The host still serves metadata: $(visit_body "$(discovery)")"
+fi
+RESP=$(bearer "${KIOSK_AT}" - "https://${FQDN}/api/${PLUGIN}/app/echo")
+assert_eq "$(visit_status "$RESP") $(visit_body "$RESP" | jq -r '.error' 2>/dev/null)" "401 invalid_token" "The desktop app's token on the host now: 401 invalid_token" || true
+assert_not_contains "$(visit_headers "$RESP")" "resource_metadata" "…its WWW-Authenticate names no metadata" || true
 
 end_test
