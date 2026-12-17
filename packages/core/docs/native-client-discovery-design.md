@@ -1,0 +1,108 @@
+# Native-Client Discovery — Design Document
+
+> **Status:** proposed and agreed 2026-12-17; implemented the same day. Reference:
+> [Native Apps — Discovery](04-api-reference/native-apps.md#discovery-protected-resource-metadata). Revises D3 of
+> `desktop-native-clients-design.md`. Three-VM spec 71 covers it (written, not yet run on rodeo).
+
+The question, from native-client use: should an application host publish the native client ids it serves, so a
+desktop app can be set up from the host's address alone and can check its client id before opening the browser?
+
+## Recommendation
+
+Yes: publish **OAuth 2.0 Protected Resource Metadata (RFC 9728)** on every application host with a served native
+client, at `https://<host>/.well-known/oauth-protected-resource`, with the host's served native clients in one
+Lamaste extension member. Always on, no per-client switch (reasons under _Privacy_). Also point at it from the
+bearer path's `401` (`WWW-Authenticate: … resource_metadata="…"`, RFC 9728 §5.1).
+
+## What is exposed
+
+```json
+{
+  "resource": "https://<fqdn>",
+  "authorization_servers": ["https://auth.<domain>"],
+  "bearer_methods_supported": ["header"],
+  "scopes_supported": ["openid", "offline_access", "profile"],
+  "lamaste_native_clients": [
+    {
+      "client_id": "lamaste-native-<slug>",
+      "kind": "desktop",
+      "redirect_uris": ["http://127.0.0.1/callback"]
+    },
+    {
+      "client_id": "lamaste-native-<slug2>",
+      "kind": "mobile",
+      "redirect_uris": ["https://<fqdn>/app/callback"]
+    }
+  ]
+}
+```
+
+- `resource` is the host's origin, which is already the access token's audience (`https://<fqdn>`); RFC 9728 §3.3
+  has the client check it equals the URL it fetched from.
+- `authorization_servers` is the host's domain's sign-in (the issuer whose `/.well-known/openid-configuration`
+  the app reads next). One entry: a host belongs to one domain.
+- `lamaste_native_clients`: only **served** clients (enabled, host present/enabled/not public, active domain) —
+  at most one per kind, so ≤ 2 entries. Per client: id, kind, and the redirect URIs exactly as rendered for
+  Authelia (desktop: `http://127.0.0.1<path>`, no port). Nothing else: no lifetimes, associations, grants, people,
+  routes or plugins.
+- No served native client → no document (`404`), as today for the association files.
+
+## How an app uses it
+
+1. The person types the host's address. The app fetches the document, checks `resource`.
+2. It picks the client of its own kind, or — configured with an id — checks the id is listed. Not listed: "this
+   app is not set up for this host (or is switched off)", before any browser opens.
+3. It reads `authorization_servers[0]` + `/.well-known/openid-configuration` and signs in as documented today.
+4. A `401` from the host carries `resource_metadata`, so an app holding only a stale token finds its way back.
+
+## To whom, privacy and enumeration
+
+Served to anyone, before authorization, as the association files are (it must be: the app needs it before the
+person has signed in).
+
+- **Client ids of public clients are not secrets** (RFC 6749 §2.2, RFC 8252 §8.4/8.5). Each one is already in
+  every authorization URL the browser shows and in every copy of the app. Knowing it lets someone _start_ a
+  sign-in, which still needs the person's password and second factor, Authelia's policy, consent, and the
+  broker's standing check.
+- **What is new to an anonymous visitor:** that the host has a native client, of which kind, and its redirect
+  paths. A mobile client's bundle ids and redirect paths are already public in `apple-app-site-association` /
+  `assetlinks.json`; host names are public in certificate transparency logs. The only new fact is a desktop
+  client's existence and loopback path — low value.
+- **No enumeration beyond the host asked:** the document names that host's clients only. Nothing on `auth.<domain>`
+  lists clients or hosts; finding hosts stays as hard as it is today.
+- **Switching a client off shows**: an unserved client disappears from the document. That is the point (the app
+  can tell), and it reveals only what a failed sign-in would.
+- **Why no per-client opt-out:** it would cost a migration, panel and CLI surface to hide something that is not
+  secret and that every install of the app already carries. If an operator wants a host to show nothing, the
+  host has no native client.
+
+## Prior art and alternatives
+
+- **RFC 9728** (Protected Resource Metadata, 2025) — the standard way for a resource server to name its
+  authorization servers and bearer methods; extension members are allowed (§2, registry §8.1 for registered
+  names; an unregistered one is vendor-prefixed). Also what MCP uses for discovery.
+- **RFC 8414 / OIDC Discovery** at `auth.<domain>` — rejected for the client list: it describes the
+  authorization server, Authelia owns it, and listing clients there would list **every** host's clients on the
+  domain — the relay-wide enumeration this design avoids.
+- **OAuth Client ID Metadata Document** (IETF draft) — the inverse direction (a client publishes its own metadata
+  at a URL that is its id); not applicable, Lamaste registers the clients.
+- **Dynamic Client Registration (RFC 7591)** — rejected: clients are an administrator's decision, one per kind per
+  host.
+
+## As implemented
+
+- Core `native-apps.ts` (also `./native-apps`): `renderProtectedResourceMetadata({ fqdn, domain, clients })` — the five
+  members in a fixed order, mobile first, `null` without a client; it refuses a host not strictly under its domain,
+  a client id not `lamaste-native-*`, two clients of one kind, or a bad path. `PROTECTED_RESOURCE_METADATA_PATH`,
+  `PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER`, `PROTECTED_RESOURCE_BEARER_METHODS`, `protectedResourceMetadataUrl`.
+  `nativeClientRedirectUris(client)` is now the one redirect-URI rule by kind (it replaced the copies in
+  `server/authelia.ts` and serverd).
+- serverd `lib/native-files.js`: `oauth-protected-resource.json` for every host with a served client of either kind
+  (a desktop-only host gets that file alone); same modes, rename-on-change and removal; re-rendered on the
+  association files' triggers (client changes and host moves, and the minute tick, which covers domain and host
+  changes). Two served clients of one kind on one hostname: that kind is left out, as in Gatekeeper's projection.
+- `lib/nginx.js` `nativeAppLocations`: `location = /.well-known/oauth-protected-resource` in the association files'
+  shape; the bearer `401`'s `WWW-Authenticate` gains `resource_metadata` only on hosts with a served client
+  (`bearerChallenge`, the hostname checked literal before it is written inside single quotes). Hosts without one
+  render byte for byte as before — `nginx-vhosts.test.js` pins five such renderings by SHA-256. `lamaste-priv`
+  needed no change; its tests cover the location and the header.
