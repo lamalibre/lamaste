@@ -20,6 +20,8 @@ import {
   APPLE_APP_SITE_ASSOCIATION_PATH,
   ASSET_LINKS_PATH,
   AGENT_HALF_SIGN_IN_EVENTS_PATH,
+  PROTECTED_RESOURCE_METADATA_PATH,
+  PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER,
   ManifestValidationError,
   NATIVE_REDIRECT_PAGE_KEYS,
   NativeAssociationsSchema,
@@ -49,6 +51,7 @@ import {
   nativeClientId,
   nativeClientLifetimesValid,
   nativeClientOfHost,
+  nativeClientRedirectUris,
   nativeClientsOfHost,
   nativeClientUpdateKindError,
   nativeLoopbackRedirectUris,
@@ -63,8 +66,10 @@ import {
   parseNativeIssuerKeys,
   parseSignInEvents,
   parseSignInEventsWire,
+  protectedResourceMetadataUrl,
   renderAppleAppSiteAssociation,
   renderAssetLinks,
+  renderProtectedResourceMetadata,
   sealGraceAnswer,
   sealSignInEvents,
   signCallerAssertion,
@@ -437,6 +442,144 @@ test('associations: AASA claims only the redirect paths; assetlinks per package'
   assert.equal(renderAppleAppSiteAssociation({}, ['/cb']), null);
   assert.equal(renderAssetLinks({ ios: setting.ios }), null);
   assert.throws(() => renderAppleAppSiteAssociation(setting, ['/api/x']), /redirect path/);
+});
+
+test('Protected Resource Metadata (RFC 9728): the host, its sign-in, its served clients by kind — the same bytes every time', () => {
+  assert.equal(PROTECTED_RESOURCE_METADATA_PATH, '/.well-known/oauth-protected-resource');
+  assert.equal(PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER, 'lamaste_native_clients');
+  assert.equal(
+    protectedResourceMetadataUrl('App.Example.com'),
+    'https://app.example.com/.well-known/oauth-protected-resource',
+  );
+  // One rule for redirect URIs, by kind.
+  assert.deepEqual(nativeClientRedirectUris({ kind: 'desktop', loopbackPaths: ['/callback'] }), [
+    'http://127.0.0.1/callback',
+  ]);
+  assert.deepEqual(nativeClientRedirectUris({ fqdn: 'app.example.com', redirectPaths: ['/cb'] }), [
+    'https://app.example.com/cb',
+  ]);
+
+  const desktop = {
+    clientId: 'lamaste-native-desk',
+    kind: 'desktop',
+    loopbackPaths: ['/callback', '/oauth/done'],
+  };
+  const mobile = {
+    clientId: 'lamaste-native-pos',
+    kind: 'mobile',
+    redirectPaths: ['/app/callback'],
+  };
+  // Listed by kind, mobile first, whatever order they come in; members in a fixed order.
+  const both = renderProtectedResourceMetadata({
+    fqdn: 'app.example.com',
+    domain: 'example.com',
+    clients: [desktop, mobile],
+  });
+  assert.equal(
+    JSON.stringify(both),
+    JSON.stringify({
+      resource: 'https://app.example.com',
+      authorization_servers: ['https://auth.example.com'],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['openid', 'offline_access', 'profile'],
+      lamaste_native_clients: [
+        {
+          client_id: 'lamaste-native-pos',
+          kind: 'mobile',
+          redirect_uris: ['https://app.example.com/app/callback'],
+        },
+        {
+          client_id: 'lamaste-native-desk',
+          kind: 'desktop',
+          redirect_uris: ['http://127.0.0.1/callback', 'http://127.0.0.1/oauth/done'],
+        },
+      ],
+    }),
+  );
+  assert.equal(
+    JSON.stringify(
+      renderProtectedResourceMetadata({
+        fqdn: 'app.example.com',
+        domain: 'example.com',
+        clients: [mobile, desktop],
+      }),
+    ),
+    JSON.stringify(both),
+  );
+  // A desktop client alone, on a deeper host; a client without a kind is mobile.
+  assert.deepEqual(
+    renderProtectedResourceMetadata({
+      fqdn: 'a.b.example.com',
+      domain: 'example.com',
+      clients: [desktop],
+    })?.lamaste_native_clients,
+    [
+      {
+        client_id: 'lamaste-native-desk',
+        kind: 'desktop',
+        redirect_uris: ['http://127.0.0.1/callback', 'http://127.0.0.1/oauth/done'],
+      },
+    ],
+  );
+  const kindless = { clientId: mobile.clientId, redirectPaths: mobile.redirectPaths };
+  assert.equal(
+    renderProtectedResourceMetadata({
+      fqdn: 'app.example.com',
+      domain: 'example.com',
+      clients: [kindless],
+    })?.lamaste_native_clients[0]?.kind,
+    'mobile',
+  );
+  // Nothing else: only these members, and each client's three.
+  assert.deepEqual(Object.keys(both ?? {}), [
+    'resource',
+    'authorization_servers',
+    'bearer_methods_supported',
+    'scopes_supported',
+    'lamaste_native_clients',
+  ]);
+  for (const entry of both?.lamaste_native_clients ?? []) {
+    assert.deepEqual(Object.keys(entry), ['client_id', 'kind', 'redirect_uris']);
+  }
+  // No served client: no document.
+  assert.equal(
+    renderProtectedResourceMetadata({
+      fqdn: 'app.example.com',
+      domain: 'example.com',
+      clients: [],
+    }),
+    null,
+  );
+  // Refused: a host not under its domain (or its apex), not lower case, a
+  // foreign client id, two clients of one kind, a path the rules refuse.
+  for (const [fqdn, domain] of [
+    ['app.other.com', 'example.com'],
+    ['example.com', 'example.com'],
+    ['App.example.com', 'example.com'],
+    ['app.example.com', 'Example.com'],
+    ['app.example.com"', 'example.com'],
+  ]) {
+    assert.throws(
+      () => renderProtectedResourceMetadata({ fqdn, domain, clients: [desktop] }),
+      /application host/,
+      `${fqdn} ${domain}`,
+    );
+  }
+  const refuse = (clients, re) =>
+    assert.throws(
+      () =>
+        renderProtectedResourceMetadata({
+          fqdn: 'app.example.com',
+          domain: 'example.com',
+          clients,
+        }),
+      re,
+    );
+  refuse([{ ...desktop, clientId: 'feria-cli' }], /native client id/);
+  refuse([desktop, { ...desktop, clientId: 'lamaste-native-other' }], /Two desktop clients/);
+  refuse([mobile, kindless], /Two mobile clients/);
+  refuse([{ ...mobile, redirectPaths: ['/api/x'] }], /redirect path/);
+  refuse([{ ...desktop, loopbackPaths: ['/x?y'] }], /loopback path/);
 });
 
 test('the redirect page: no script, the shared style hash, no referrer, both languages', () => {
