@@ -650,7 +650,7 @@ export async function verifyUserSurfaceRelay(request) {
   if (caller.credential === undefined) {
     return { ok: true, username: caller.username, route: target.route };
   }
-  const live = await liveBearer(caller.credential, caller.username, target.route);
+  const live = await liveBearer(caller.credential, caller.username, target.route, request.log);
   if (!live.ok) {
     request.log.info({ reason: live.reason }, 'User-surface bearer token not live');
     return live.unavailable
@@ -675,9 +675,10 @@ export async function verifyUserSurfaceRelay(request) {
  * @param {import('@lamalibre/lamaste').RelayBearerCredential} credential
  * @param {string} username
  * @param {string} route
+ * @param {import('pino').Logger} [logger] where a failed forget is logged
  * @returns {Promise<{ ok: true, grantId: string } | { ok: false, reason: string }>}
  */
-export async function liveBearer(credential, username, route) {
+export async function liveBearer(credential, username, route, logger) {
   const { liveAccessToken } = await import('./native-grants.js');
   const live = await liveAccessToken(credential.tokenSha256, credential.clientId, username);
   if (!live.ok) return { ok: false, reason: `token_${live.reason}` };
@@ -700,7 +701,9 @@ export async function liveBearer(credential, username, route) {
     // above and this forget (the guard installed meanwhile) goes too: that
     // app meets one 401 and refreshes again.
     if (client.reason === 'host_guard_pending') {
-      await (await import('./native-apps.js')).forgetGuardPendingAccessTokens([client.clientId]);
+      await (
+        await import('./native-apps.js')
+      ).forgetGuardPendingAccessTokens([client.clientId], logger);
     }
     return { ok: false, reason: 'token_client_not_served', unavailable: true };
   }

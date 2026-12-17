@@ -145,7 +145,11 @@ person has signed in).
   waits, its grants stay (a refresh answers unavailable) and its access tokens are forgotten — at every rendering
   of Authelia, at every minute tick before its rewrite (one that installs the guard leaves the rendering after it
   nothing to find), and on the bearer path; planning forgets nothing — so a token the backend may have seen is
-  unknown when replayed. A projection that cannot be parsed counts as empty and is written anew. Gatekeeper's
+  unknown when replayed. A projection that cannot be parsed — read as Gatekeeper reads it (core `parseNativeAppsProjection`) — counts as
+  empty and is written anew. So does one another version wrote, after a downgrade: until the full write after
+  Authelia's rendering, the narrowed write admits no client (fail closed), and if that rendering fails no native
+  client signs anyone in until the next one succeeds. The tokens of waiting clients are forgotten before either
+  write, so a failed write skips nothing. Gatekeeper's
   projection is narrowed before Authelia is rendered and completed after it: a client Authelia stops serving
   leaves it even when that rendering fails. After any tunnel's rewrite Authelia is rendered again: one that
   took effect admits its clients at once; one nginx refused corrects a rendering that read the vhost between its

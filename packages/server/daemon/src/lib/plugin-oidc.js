@@ -200,7 +200,7 @@ export async function planOidcClients(overrides = {}) {
  * narrowed before the provider and completed after it, so Gatekeeper never
  * admits a client Authelia does not serve, nor one it stopped serving when
  * the provider fails. The access tokens of the clients left out for their
- * host's guard are forgotten before Authelia is told. Under the domain
+ * host's guard are forgotten first, before anything is written. Under the domain
  * rendering lock.
  *
  * @param {ReadonlyArray<{ name: string }>} domains
@@ -210,8 +210,9 @@ export async function planOidcClients(overrides = {}) {
  */
 async function renderProvider(domains, served, { secretDigests, scopes }, logger) {
   const { clients: nativeClients, guardPending } = await planNativeClients(domains, logger);
-  await writeNativeAppsProjection(nativeClients, { narrowOnly: true, logger });
+  // First the forget (it never throws): a failed write must not skip it.
   await forgetGuardPendingAccessTokens(guardPending, logger);
+  await writeNativeAppsProjection(nativeClients, { narrowOnly: true, logger });
 
   const outcome = await updateOidcProvider(keyed(domains), served, {
     secretDigests,

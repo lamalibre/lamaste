@@ -52,6 +52,7 @@ let gatekeeper;
 let provider = null;
 /** Authelia's OIDC rendering fails while set. */
 let failProvider = false;
+const providerFails = () => (typeof failProvider === 'function' ? failProvider() : failProvider);
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {}, child: () => quiet };
 const person = (displayname, email, groups = []) => ({
@@ -304,7 +305,7 @@ before(async () => {
     writeTotp: async () => {},
     userStorage: createFakeAutheliaStorage().storage,
     oidcProvider: async (_domains, clients, options) => {
-      if (failProvider) throw new Error('Authelia’s configuration cannot be written');
+      if (providerFails()) throw new Error('Authelia’s configuration cannot be written');
       provider = { clients, options };
       return { changed: true, clients: clients.length + (options.nativeClients ?? []).length };
     },
@@ -1298,6 +1299,27 @@ test('a client projected at another hostname is not kept by the narrowed write w
 });
 
 test('resolving one client reads only its own tunnel’s vhost, and a site’s none', async () => {
+  // A second tunnel with a native client of its own (its row copied).
+  const SECOND = { id: 'tunnel-second', fqdn: `second.${D}` };
+  const tunnels = await lib.readTunnels();
+  const first = tunnels.find((t) => t.id === TUNNEL.id);
+  await lib.writeTunnels([
+    ...tunnels,
+    {
+      ...first,
+      id: SECOND.id,
+      subdomain: 'second',
+      fqdn: SECOND.fqdn,
+      userSurface: { routes: [] },
+    },
+  ]);
+  const db = await lib.getStateDb();
+  const row = db.prepare('SELECT * FROM native_clients WHERE client_id = ?').get(TUNNEL_CLIENT);
+  const second = { ...row, client_id: 'lamaste-native-second', host_id: SECOND.id };
+  const columns = Object.keys(second);
+  db.prepare(
+    `INSERT INTO native_clients (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+  ).run(...columns.map((c) => second[c]));
   const reads = [];
   lib.setNativeVhostDepsForTests({
     readInstalledVhost: async (n) => {
@@ -1311,8 +1333,140 @@ test('resolving one client reads only its own tunnel’s vhost, and a site’s n
     reads.length = 0;
     await lib.findResolvedNativeClient(CLIENT);
     assert.deepEqual(reads, []);
+    // Both tunnels when every host is resolved.
+    reads.length = 0;
+    await lib.readHostState();
+    assert.equal(reads.length, 2);
+    // A scope it does not know is refused, never read as none.
+    await assert.rejects(lib.readHostState({ vhosts: 'some' }), TypeError);
+    await assert.rejects(lib.readHostState({ vhosts: { tunnel: 7 } }), TypeError);
   } finally {
     lib.setNativeVhostDepsForTests(null);
+    db.prepare('DELETE FROM native_clients WHERE client_id = ?').run('lamaste-native-second');
+    await lib.writeTunnels(tunnels);
+  }
+});
+
+test('a forget that fails is logged and holds up no rendering', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  const vhosts = new Map([
+    [
+      name,
+      nginx.renderTunnelVhost(
+        'public',
+        TUNNEL.fqdn,
+        D,
+        8080,
+        `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+      ).config,
+    ],
+  ]);
+  lib.setNativeVhostDepsForTests({ readInstalledVhost: async (n) => vhosts.get(n) ?? null });
+  lib.setNativeTokenForgetForTests(async () => {
+    throw new Error('database is locked');
+  });
+  const errors = [];
+  const logger = { ...quiet, error: (...args) => errors.push(args) };
+  const file = path.join(stateDir, 'native-apps.json');
+  try {
+    // Something to complete: the projection narrowed to nothing.
+    await writeFile(file, JSON.stringify({ v: 1, clients: [] }));
+    provider = null;
+    await lib.syncOidcClients(logger);
+    assert.ok(errors.some((e) => /could not be forgotten/.test(String(e.at(-1)))));
+    assert.ok(provider, 'Authelia rendered');
+    const projected = JSON.parse(await readFile(file, 'utf-8')).clients.map((c) => c.clientId);
+    assert.ok(projected.includes(CLIENT), 'the full projection written');
+    assert.ok(!projected.includes(TUNNEL_CLIENT));
+  } finally {
+    lib.setNativeTokenForgetForTests(null);
+    lib.setNativeVhostDepsForTests(null);
+    await lib.syncOidcClients(quiet);
+  }
+});
+
+test('rotating a plugin client’s secret forgets a waiting client’s tokens and narrows the projection, Authelia failing or not', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  const vhosts = new Map();
+  lib.setNativeVhostDepsForTests({ readInstalledVhost: async (n) => vhosts.get(n) ?? null });
+  const pkg = path.join(stateDir, 'node_modules', '@lamalibre', 'rx-server');
+  await mkdir(pkg, { recursive: true });
+  await writeFile(
+    path.join(pkg, 'package.json'),
+    JSON.stringify({ name: '@lamalibre/rx-server', version: '0.1.0' }),
+  );
+  await writeFile(
+    path.join(pkg, 'lamaste-plugin.json'),
+    JSON.stringify({
+      name: 'rx',
+      version: '0.1.0',
+      capabilities: [],
+      oidcClients: [
+        {
+          id: 'rx-service',
+          confidential: true,
+          grantTypes: ['client_credentials'],
+          scopes: ['rx_read'],
+          audience: ['https://rx.{domain}'],
+        },
+      ],
+    }),
+  );
+  const plugins = await lib.readPlugins();
+  await lib.writePlugins({
+    plugins: [
+      ...plugins.plugins,
+      {
+        name: 'rx',
+        route: 'rx',
+        packageName: '@lamalibre/rx-server',
+        version: '0.1.0',
+        capabilities: [],
+        status: 'enabled',
+        installedAt: '2026-11-10T00:00:00.000Z',
+      },
+    ],
+  });
+  const file = path.join(stateDir, 'native-apps.json');
+  try {
+    const issued = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+    // The rotation's own sync renders as things are; then the tunnel's
+    // vhost loses the guard, and the rotation's rendering fails.
+    let calls = 0;
+    failProvider = () => {
+      calls += 1;
+      if (calls === 1) {
+        vhosts.set(
+          name,
+          nginx.renderTunnelVhost(
+            'public',
+            TUNNEL.fqdn,
+            D,
+            8080,
+            `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+          ).config,
+        );
+        return false;
+      }
+      return true;
+    };
+    await assert.rejects(lib.rotatePluginOidcClientSecret('rx', 'rx-service', quiet));
+    assert.equal(calls, 2, 'the rotation rendered');
+    assert.deepEqual(await lib.liveAccessToken(sha(issued.access_token), TUNNEL_CLIENT, 'ayse'), {
+      ok: false,
+      reason: 'unknown',
+    });
+    const projected = JSON.parse(await readFile(file, 'utf-8')).clients.map((c) => c.clientId);
+    assert.ok(!projected.includes(TUNNEL_CLIENT), 'narrowed though Authelia failed');
+    assert.ok(projected.includes(CLIENT));
+  } finally {
+    failProvider = false;
+    lib.setNativeVhostDepsForTests(null);
+    await lib.writePlugins(plugins);
+    await rm(pkg, { recursive: true, force: true });
+    await lib.syncOidcClients(quiet);
   }
 });
 

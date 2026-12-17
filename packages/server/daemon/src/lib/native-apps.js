@@ -44,6 +44,7 @@ import {
   nativeClientLifetimesValid,
   nativeClientUpdateKindError,
   nativeClientRedirectUris,
+  parseNativeAppsProjection,
   siteUserSurfaceRoute,
   userSurfaceHosts,
 } from '@lamalibre/lamaste';
@@ -124,6 +125,13 @@ export async function readHostState({ logger, vhosts = 'all' } = {}) {
 
 /** @typedef {'all' | 'none' | { tunnel: string }} VhostScope */
 
+/** A scope this module does not know reads nothing it should: refused, never read as "none". */
+function assertVhostScope(scope) {
+  if (scope === 'all' || scope === 'none') return;
+  if (scope && typeof scope === 'object' && typeof scope.tunnel === 'string') return;
+  throw new TypeError('Unknown vhost scope');
+}
+
 /**
  * @typedef {{ tunnels: object[], sites: object[], domains: string[], unguarded: Set<string> }} HostState
  *   `unguarded`: the tunnel hostnames whose installed vhost lacks the native
@@ -148,6 +156,7 @@ export async function readHostState({ logger, vhosts = 'all' } = {}) {
  * @returns {Promise<Set<string>>}
  */
 async function unguardedTunnelHosts(tunnels, logger, scope = 'all') {
+  assertVhostScope(scope);
   if (scope === 'none') return new Set();
   const db = await getStateDb();
   const ids = new Set(
@@ -402,14 +411,17 @@ export async function writeNativeAppsProjection(served, { narrowOnly = false, lo
       } catch {
         // Not JSON: no entry is kept.
       }
-      if (parsed?.v === 1 && Array.isArray(parsed.clients)) {
-        before = parsed.clients.filter((c) => c && typeof c === 'object');
+      // Read as Gatekeeper reads it (core), so the two never differ on
+      // what an entry is.
+      const clients = parseNativeAppsProjection(parsed);
+      if (clients !== null) {
+        before = clients;
       } else {
         logger?.warn('Gatekeeper’s native-app projection could not be read; it is written anew');
       }
     }
     const key = (c) => JSON.stringify([c.clientId, c.kind, c.fqdn, c.domain]);
-    const kept = new Set(before.filter((c) => c?.enabled === true).map(key));
+    const kept = new Set(before.map(key));
     served = served.filter((c) => kept.has(key(c)));
   }
   await atomicWriteJSONIfChanged(
@@ -644,6 +656,14 @@ export async function holdUnguardedNativeHosts(logger) {
   }
 }
 
+/** Tests: replaces the delete of {@link forgetGuardPendingAccessTokens}. */
+let tokenForgetForTests = null;
+
+/** @param {((clientIds: readonly string[]) => Promise<number>) | null} fn */
+export function setNativeTokenForgetForTests(fn) {
+  tokenForgetForTests = fn;
+}
+
 /**
  * Forget the access tokens of `clientIds` — clients whose host's vhost
  * lacks the guard (`host_guard_pending`): a token already issued (≤ 15
@@ -661,7 +681,7 @@ export async function forgetGuardPendingAccessTokens(clientIds, logger) {
   if (clientIds.length === 0) return;
   try {
     const { forgetAccessTokensOfClients } = await import('./native-grants.js');
-    const forgotten = await forgetAccessTokensOfClients(clientIds);
+    const forgotten = await (tokenForgetForTests ?? forgetAccessTokensOfClients)(clientIds);
     if (forgotten > 0) {
       logger?.warn(
         { clients: clientIds, forgotten },
