@@ -951,15 +951,22 @@ What to verify:
   English, and the pages' script and style hashes the same in every language.
 - **Plurals.** The catalogue has `<key>_one` and `<key>_other` only (`pluralKey`
   and the pages' script): the core test refuses a language whose
-  `Intl.PluralRules` has other categories (`few`, `many`, `two`, `zero` — e.g.
-  Arabic, Czech, Polish, Russian). Such a language first needs the plural
+  `Intl.PluralRules` has other categories (`few`, `many`, `two`, `zero`). That
+  is most languages, not only Arabic, Czech, Polish and Russian: on Node 22
+  French, Spanish, Italian and Portuguese report `many`, and Hebrew `two`.
+  Check first with
+  `new Intl.PluralRules(tag).resolvedOptions().pluralCategories` — only
+  `["one", "other"]` (or `["other"]`) is data alone. Such a language first needs the plural
   forms widened: the catalogue's key type (a language's own categories per
   plural) and the server's `pluralKey`, which picks only `_one`/`_other`.
   The pages' script already takes any category its data block carries
   (`plural`, falling back to `_other`), so its text and CSP hash stay.
-- **Right-to-left** languages (Arabic, Hebrew, Persian) need `dir="rtl"` and
-  mirrored styles on Lamaste's and Gatekeeper's pages and mails first: code,
-  not data.
+- **Right-to-left** languages (Arabic, Hebrew, Persian, Urdu, …) need
+  `dir="rtl"` and mirrored styles on Lamaste's and Gatekeeper's pages and
+  mails first: code, not data. The core test refuses one — by
+  `Intl.Locale`'s text info where Node has it, and a list of right-to-left
+  languages and scripts in every case — so Persian, whose plurals would pass,
+  cannot ship laid out left to right.
 - **The CSP hashes do not change** by adding a language: the pages' scripts
   and styles are one text for every language and brand. `authPagesDigest`
   does change (it covers every language's pages), so every domain's rendering

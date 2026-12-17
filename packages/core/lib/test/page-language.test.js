@@ -161,6 +161,39 @@ test('every translation carries exactly the English placeholders, except the one
   }
 });
 
+/** Languages and scripts written right to left, for a Node without `Intl.Locale` text info. */
+const RIGHT_TO_LEFT_LANGUAGES = new Set([
+  'ar',
+  'ckb',
+  'dv',
+  'fa',
+  'he',
+  'ks',
+  'ps',
+  'sd',
+  'ug',
+  'ur',
+  'yi',
+]);
+const RIGHT_TO_LEFT_SCRIPTS = new Set(['Adlm', 'Arab', 'Hebr', 'Nkoo', 'Rohg', 'Syrc', 'Thaa']);
+
+/** `'rtl'` or `'ltr'`: `Intl.Locale`'s text info where Node has it, and the lists above in every case. */
+function textDirection(tag) {
+  const locale = new Intl.Locale(tag).maximize();
+  const info = typeof locale.getTextInfo === 'function' ? locale.getTextInfo() : locale.textInfo;
+  if (info?.direction === 'rtl') return 'rtl';
+  if (RIGHT_TO_LEFT_LANGUAGES.has(locale.language)) return 'rtl';
+  if (locale.script && RIGHT_TO_LEFT_SCRIPTS.has(locale.script)) return 'rtl';
+  return 'ltr';
+}
+
+test('a right-to-left language is recognised', () => {
+  for (const tag of ['ar', 'fa', 'he', 'ur', 'ps', 'yi', 'az-Arab']) {
+    assert.equal(textDirection(tag), 'rtl', tag);
+  }
+  for (const tag of ['en', 'tr', 'az', 'de']) assert.equal(textDirection(tag), 'ltr', tag);
+});
+
 test('every page language is data: a tag, a name, a date locale, two plural forms, Authelia’s tables', () => {
   assert.deepEqual(Object.keys(PAGE_LANGUAGE_INFO), [...PAGE_LANGUAGES]);
   for (const language of PAGE_LANGUAGES) {
@@ -182,6 +215,10 @@ test('every page language is data: a tag, a name, a date locale, two plural form
     for (const category of categories) {
       assert.ok(['one', 'other'].includes(category), `${language}: plural category ${category}`);
     }
+    // The pages, Gatekeeper's and the mails are laid out left to right only: a
+    // right-to-left language needs dir="rtl" and mirrored styles first
+    // (page-language-design.md, "Adding a page language").
+    assert.equal(textDirection(language), 'ltr', `${language}: written right to left`);
     assert.equal(typeof AUTHELIA_NOSCRIPT_TRANSLATIONS[language], 'string', language);
     assert.ok(Object.prototype.hasOwnProperty.call(AUTHELIA_LOCALE_OF_LANGUAGE, language));
     assert.ok(Object.prototype.hasOwnProperty.call(AUTHELIA_SUPPLEMENT, language));

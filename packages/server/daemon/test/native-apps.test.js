@@ -1254,12 +1254,20 @@ test('a refusal of the person carries lamaste_error; a bad code, a spent or unkn
     setStatus('ayse', 'disabled');
   };
   const revokedBefore = issuer.revoked.length;
+  const stateDb = await lib.getStateDb();
+  const ayseId = await idOf('ayse');
+  const grantsOfAyse = () =>
+    stateDb
+      .prepare('SELECT COUNT(*) AS n FROM native_grants WHERE client_id = ? AND user_id = ?')
+      .get(TUNNEL_CLIENT, ayseId).n;
+  const grantsBefore = grantsOfAyse();
   try {
     const raced = await signIn('ayse', { clientId: TUNNEL_CLIENT });
     assert.equal(gatekeeper.state.beforeRequest, null, 'the race was played');
     assert.equal(raced.statusCode, 400, raced.body);
     assert.deepEqual(raced.json(), NOT_PERMITTED_BODY);
     assert.equal(issuer.revoked.length, revokedBefore + 1, 'the refresh token revoked');
+    assert.equal(grantsOfAyse(), grantsBefore, 'no grant was created');
   } finally {
     gatekeeper.state.beforeRequest = null;
     setStatus('ayse', 'active');

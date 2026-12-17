@@ -155,9 +155,14 @@ per device sign-in, not per refresh.
 7. Refresh **one at a time**, always with the latest refresh token. Within 30 seconds of a rotation a
    second refresh with the spent token gets the first's answer again (the broker's grace window);
    after that it is reuse, and ends the grant.
-8. On `invalid_grant` at refresh, sign in again: its idle or absolute lifetime ended. With
-   `"lamaste_error": "not_permitted"` the person lost their standing: say so, and do not start a
-   sign-in again automatically (reference, "The person refused").
+8. On `invalid_grant` at the code exchange or a refresh, read `lamaste_error`. With
+   `"not_permitted"` the person may not use this app: say so, and do not start a sign-in again
+   automatically (reference, "The person refused"). Without it, sign in again: the code was bad or
+   spent, the grant's idle or absolute lifetime ended, it was reused, ended by an administrator or
+   by Authelia's refusal (`issuer_refused`), or the client was disabled. A grant already ended for
+   the person's standing (by the minute tick, an offboarding or an administrator) answers the next
+   refresh with a plain `invalid_grant`; the sign-in that follows gets `not_permitted` at its code
+   exchange and the app stops there — no loop forms.
 9. Sign out by calling the revocation endpoint with the refresh token.
 10. Call `https://<host>/api/<route>/app/*` with `Authorization: Bearer <access token>`.
 

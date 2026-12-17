@@ -20,7 +20,9 @@
 #    revoked): the grant ends standing:no_role.
 #
 # After each, the person's access token is refused (401 or 403, as the
-# relay decides first) and their refresh token is refused (invalid_grant):
+# relay decides first) and their refresh token is refused (invalid_grant, no
+# lamaste_error: the grant had ended); a new sign-in by the person who lost
+# their role is refused at the code exchange with lamaste_error not_permitted:
 # the relay's broker never refreshes a person without standing, although
 # Authelia would (its refresh does not apply the client's policy).
 # ============================================================================
@@ -108,7 +110,9 @@ assert_cut_off() {
     log_fail "${1}'s access token: $(bearer_status "$2" - "$(echo_url)")"
   fi
   native_refresh "${CLIENT}" "$3"
-  assert_eq "$(native_status) $(native_field '.error')" "400 invalid_grant" "…${1}'s refresh token: 400 invalid_grant" || true
+  # The grant had already ended: a plain invalid_grant, no lamaste_error —
+  # only a sign-in that follows meets the refusal of the person
+  assert_eq "$(native_status) $(native_field '.error') $(native_field '.lamaste_error // "none"')" "400 invalid_grant none" "…${1}'s refresh token: 400 invalid_grant (the grant had ended: no lamaste_error)" || true
 }
 
 begin_test "65 — Native app: sign-ins end with the person's standing (Three-VM)"
@@ -292,6 +296,11 @@ else
   log_fail "${U_O}'s grant: $(grant_reason_of "${ID_O}")"
 fi
 assert_cut_off "${U_O}" "${AT_O}" "${RT_O}"
+# Still a member and still signed in to Authelia, but without a role: a new
+# sign-in passes Authelia's policy and is refused by the broker at the code
+# exchange — invalid_grant, with the member that tells the app it is the person
+native_sign_in "$(jar_of o)" "${CLIENT}" "${FQDN}" "E2E O again"
+assert_eq "${NATIVE_SIGN_IN} $(native_field '.lamaste_error // "none"')" "exchange 400 invalid_grant not_permitted" "${U_O} signs in again without a role: 400 invalid_grant, lamaste_error not_permitted" || true
 
 assert_eq "$(native_grants "${CLIENT}" live | jq length)" "0" "No live grant is left" || true
 REASONS=$(host_api_get "audit?action=native-app.grant.revoked&limit=200" | jq -r --arg c "${CLIENT}" "[.entries[]? | select(.id > ${AUDIT_BASE}) | .details | select(any(.grants[]?; .clientId == \$c)) | .reason] | unique | join(\",\")" 2>/dev/null || echo "?")
