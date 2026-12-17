@@ -21,6 +21,7 @@ import type {
   OutgoingHttpHeaders,
   ServerResponse,
 } from 'node:http';
+import { constants as http2Constants } from 'node:http2';
 import type { Http2ServerResponse } from 'node:http2';
 import { PassThrough, Readable, Transform } from 'node:stream';
 import type { Writable } from 'node:stream';
@@ -46,6 +47,8 @@ import { PEER_RELAY_HEADER } from '../peers.js';
 import type { PeerRelayCode } from '../peers.js';
 import { isHookEditableHeader, METHOD_URL_OVERRIDE_HEADERS } from './hook-decisions.js';
 import type { ValidatedDecision } from './hook-decisions.js';
+import { watchUploadProgress } from './upload-progress.js';
+import type { UploadProgressWatch } from './upload-progress.js';
 
 /** The request a forward reads: its method, headers and body stream. */
 export interface ForwardRequest {
@@ -64,9 +67,12 @@ export const AGENT_HALF_ADMIN_PREFIX = '/admin';
 export const AGENT_FORWARD_DEFAULTS = Object.freeze({
   /**
    * Waiting for the agent half's response headers, from the moment the
-   * whole request body was written to it — an upload as slow as its client
-   * never counts against it — or, while the agent half does not read the
-   * body it is sent, from the moment it stopped reading.
+   * whole request body was sent to it — handed to the connection to it
+   * (the socket's `bytesWritten` less what it still buffers), not
+   * necessarily read by it — so an upload as slow as its client never
+   * counts against it. While the body waits on the agent half (the
+   * connection full), the same time in which the connection takes none of
+   * it is `504`; a half that reads slowly is not cut off.
    */
   headersTimeoutMs: 30_000,
   /** Silence on a response body (not server-sent events). */
@@ -492,9 +498,9 @@ export function hasRequestBody(method: string): boolean {
  * - the client's body: `requestBodyIdleTimeoutMs` of silence from the
  *   client → `408` (not counted while the agent half is not reading);
  * - the agent half reading it: `headersTimeoutMs` with the body waiting on
- *   it (the upstream socket full) → `504`;
+ *   it (the upstream socket full) and no byte of it handed over → `504`;
  * - the agent half answering: `headersTimeoutMs` from the moment the whole
- *   body was written → `504`. A body as slow as its client — an upload
+ *   body was handed to the connection → `504`. A body as slow as its client — an upload
  *   through nginx's streamed user surface — never counts against it.
  */
 function openUpstream(params: {
@@ -518,12 +524,12 @@ function openUpstream(params: {
     let response: IncomingMessage | null = null;
     let headersTimer: NodeJS.Timeout | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
-    let drainTimer: NodeJS.Timeout | undefined;
+    let progress: UploadProgressWatch | undefined;
     const stopTimers = (): void => {
       clearTimeout(headersTimer);
       clearTimeout(idleTimer);
-      clearTimeout(drainTimer);
-      headersTimer = idleTimer = drainTimer = undefined;
+      progress?.stop();
+      headersTimer = idleTimer = undefined;
     };
     const settle = (result: UpstreamResult): void => {
       if (settled) return;
@@ -551,8 +557,8 @@ function openUpstream(params: {
     const awaitHeaders = (): void => {
       if (settled) return;
       clearTimeout(idleTimer);
-      clearTimeout(drainTimer);
-      idleTimer = drainTimer = undefined;
+      progress?.stop();
+      idleTimer = undefined;
       headersTimer = setTimeout(() => {
         fail(504, 'The hosting agent did not answer in time', { timeoutMs: headersTimeoutMs });
       }, headersTimeoutMs);
@@ -611,8 +617,24 @@ function openUpstream(params: {
       client.unpipe(feed);
       if (client.readableEnded) return;
       if ('stream' in clientRes) {
-        // HTTP/2: the stream's readable side is ended once the answer is.
-        clientRes.once('finish', () => client.destroy());
+        // HTTP/2: the answer ends the relay's side of the stream, but the
+        // stream stays open while the client's side is, and a client still
+        // uploading would wait on it. Once the answer is handed to the
+        // session, the stream is closed with NO_ERROR (RFC 9113 §8.1: a
+        // server that answers before the request is complete may reset it
+        // so): the client stops sending, the session keeps no half-open
+        // stream. Node destroys the stream only once its readable side has
+        // ended, so what the client sent and the relay never read is
+        // discarded (resume) — else the stream stays open with it.
+        // (Http2ServerResponse's own 'finish' waits for the stream to close,
+        // so the stream's is watched.)
+        const stream = clientRes.stream;
+        const close = (): void => {
+          if (!stream.closed && !stream.destroyed) stream.close(http2Constants.NGHTTP2_NO_ERROR);
+          client.resume();
+        };
+        if (stream.writableFinished) close();
+        else stream.once('finish', close);
       } else if (!clientRes.headersSent) {
         // HTTP/1: the rest of the body is never read, so the connection
         // cannot carry another request — closed once the answer is sent.
@@ -622,25 +644,21 @@ function openUpstream(params: {
     const source = feed;
     onFailure = releaseClient;
     // The agent half not reading what it is sent: the wait is its own, never
-    // the client's silence, and bounded like its answer.
-    const watchDrain = (): void => {
-      if (settled || drainTimer !== undefined || !upstream.writableNeedDrain) return;
-      drainTimer = setTimeout(() => {
-        fail(504, 'The hosting agent did not read the request in time', {
-          timeoutMs: headersTimeoutMs,
-        });
-      }, headersTimeoutMs);
-    };
-    upstream.on('drain', () => {
-      clearTimeout(drainTimer);
-      drainTimer = undefined;
+    // the client's silence, and bounded like its answer — by progress, not
+    // by 'drain' (upload-progress.ts): only `headersTimeoutMs` in which the
+    // connection took nothing is 504.
+    progress = watchUploadProgress(upstream, headersTimeoutMs, () => {
+      fail(504, 'The hosting agent did not read the request in time', {
+        timeoutMs: headersTimeoutMs,
+      });
     });
+    const watchProgress = progress;
     const armIdle = (): void => {
       if (settled) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         if (upstream.writableNeedDrain) {
-          // Waiting on the agent half, not the client (watchDrain bounds it).
+          // Waiting on the agent half, not the client (the progress watch bounds it).
           armIdle();
           return;
         }
@@ -651,7 +669,7 @@ function openUpstream(params: {
     armIdle();
     const limit = new BodyLimit(target.maxBodyBytes, () => {
       armIdle();
-      setImmediate(watchDrain);
+      setImmediate(() => watchProgress.check());
     });
     pipeline(source, limit, upstream).then(awaitHeaders, (err: Error) => {
       if (limit.exceeded) {
