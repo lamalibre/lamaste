@@ -224,8 +224,10 @@ async function writeIfChanged(file, content) {
  * Bring every host's files in line with the served clients: each host's
  * files written (only those that changed), files it no longer has
  * removed, the directories of hosts without a served client removed.
- * Returns the hosts whose files changed. Throws on a write failure (the
- * callers log it; the next sync tries again).
+ * A host whose files cannot be rendered is logged and left without files
+ * (its directory removed); the others are not held up. Returns the hosts
+ * whose files changed. Throws on a write failure (the callers log it; the
+ * next sync tries again).
  *
  * @param {{ logger?: import('pino').Logger }} [opts]
  * @returns {Promise<string[]>}
@@ -236,11 +238,27 @@ export async function syncNativeAppFiles({ logger } = {}) {
   await mkdir(base, { recursive: true, mode: DIR_MODE });
   const changed = [];
   const keep = new Set();
+  const failed = [];
   for (const host of hosts.values()) {
-    const dir = nativeFilesDir(host.fqdn);
+    // One host whose files cannot be rendered (a client the core renderers
+    // refuse) is left without files — its directory goes below, so nothing
+    // stale is served — and every other host is still brought in line, as
+    // Authelia's rendering skips an invalid client.
+    let dir;
+    let files;
+    try {
+      dir = nativeFilesDir(host.fqdn);
+      files = await filesOf(host);
+    } catch (err) {
+      failed.push(host.fqdn);
+      logger?.error(
+        { host: host.fqdn, err: err.message },
+        'Native app files could not be rendered for a host; it serves none',
+      );
+      continue;
+    }
     keep.add(path.basename(dir));
     await mkdir(dir, { recursive: true, mode: DIR_MODE });
-    const files = await filesOf(host);
     let touched = false;
     for (const [name, content] of files) {
       if (await writeIfChanged(path.join(dir, name), content)) touched = true;
@@ -259,5 +277,6 @@ export async function syncNativeAppFiles({ logger } = {}) {
     changed.push(entry);
   }
   if (changed.length > 0) logger?.info({ hosts: changed.length }, 'Native app files written');
+  if (failed.length > 0) logger?.error({ hosts: failed.length }, 'Native app files not rendered');
   return changed;
 }

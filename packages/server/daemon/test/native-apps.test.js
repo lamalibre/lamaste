@@ -617,6 +617,36 @@ test('a desktop client beside the mobile one: loopback redirects, its kind proje
     'http://127.0.0.1/done',
     'http://127.0.0.1/oauth/done',
   ]);
+  // The host's discovery document follows at once.
+  const documentFile = path.join(dir, 'native', SITE.fqdn, 'oauth-protected-resource.json');
+  const listed = async () =>
+    JSON.parse(await readFile(documentFile, 'utf-8')).lamaste_native_clients;
+  assert.deepEqual((await listed()).find((c) => c.client_id === DESK)?.redirect_uris, [
+    'http://127.0.0.1/done',
+    'http://127.0.0.1/oauth/done',
+  ]);
+  // Through the API: a client disabled leaves the document, the host's last
+  // one takes the document with it, and enabling brings both back.
+  const enable = async (clientId, enabled) => {
+    const res = await call('PATCH', `/api/native-apps/${clientId}`, { enabled });
+    assert.equal(res.statusCode, 200, res.body);
+  };
+  await enable(DESK, false);
+  assert.deepEqual(
+    (await listed()).map((c) => c.client_id),
+    [CLIENT],
+  );
+  await enable(CLIENT, false);
+  await assert.rejects(readFile(documentFile, 'utf-8'), { code: 'ENOENT' });
+  await enable(CLIENT, true);
+  await enable(DESK, true);
+  assert.deepEqual(
+    (await listed()).map((c) => [c.client_id, c.kind]),
+    [
+      [CLIENT, 'mobile'],
+      [DESK, 'desktop'],
+    ],
+  );
   const [updated] = (await audits('native-app.updated')).filter((a) => a.details.clientId === DESK);
   assert.equal(updated.details.kind, 'desktop');
 });
@@ -727,6 +757,47 @@ test('a host whose only client is a desktop client serves its discovery document
       assert.deepEqual(await readdir(root), [], why);
       assert.equal(await lib.nativeHostOf(fqdn), null, why);
     }
+  } finally {
+    lib.setNativeFilesDepsForTests(null);
+  }
+});
+
+test('a host whose files cannot be rendered serves none, and holds up no other host', async () => {
+  const root = path.join(dir, 'native-render-failure');
+  const good = `pos.${D}`;
+  const bad = `till.${D}`;
+  const desktopOf = (fqdn, clientId) => ({
+    clientId,
+    kind: 'desktop',
+    fqdn,
+    domain: D,
+    served: true,
+    redirectPaths: [],
+    loopbackPaths: ['/callback'],
+    associations: {},
+  });
+  let clients = [desktopOf(good, DESK), desktopOf(bad, 'lamaste-native-till')];
+  const errors = [];
+  const logger = { ...quiet, error: (obj, msg) => errors.push([obj, msg]) };
+  lib.setNativeFilesDepsForTests({
+    root,
+    listNativeClients: async () => clients,
+    pageInputsOf: async () => ({ brand: null, language: 'en' }),
+  });
+  try {
+    assert.deepEqual((await lib.syncNativeAppFiles({ logger })).sort(), [good, bad].sort());
+    assert.deepEqual((await readdir(root)).sort(), [good, bad].sort());
+    // The second host's client turns into one the renderer refuses: that host
+    // is left without files (nothing stale served), the first is unaffected.
+    clients = [desktopOf(good, DESK), desktopOf(bad, 'not-a-native-client')];
+    assert.deepEqual(await lib.syncNativeAppFiles({ logger }), [bad]);
+    assert.deepEqual(await readdir(root), [good]);
+    assert.deepEqual(await readdir(path.join(root, good)), ['oauth-protected-resource.json']);
+    assert.ok(
+      errors.some(([obj]) => obj.host === bad),
+      'the host that failed is logged by name',
+    );
+    assert.ok(!JSON.stringify(errors).includes(good), 'nothing is logged about the other host');
   } finally {
     lib.setNativeFilesDepsForTests(null);
   }
