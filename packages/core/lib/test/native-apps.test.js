@@ -759,11 +759,14 @@ test('grace window: the answer opens only with the spent token and its grant', (
   assert.equal(openGraceAnswer({ spentRefreshToken: 'rt-1', grantId: 'g1', sealed }), '{"a":1}');
   assert.equal(openGraceAnswer({ spentRefreshToken: 'rt-2', grantId: 'g1', sealed }), null);
   assert.equal(openGraceAnswer({ spentRefreshToken: 'rt-1', grantId: 'g2', sealed }), null);
+  // One bit of the tag flipped: always a change, whatever the bytes were
+  const tampered = Buffer.from(sealed.ct, 'base64url');
+  tampered[tampered.length - 1] ^= 0x01;
   assert.equal(
     openGraceAnswer({
       spentRefreshToken: 'rt-1',
       grantId: 'g1',
-      sealed: { ...sealed, ct: sealed.ct.slice(0, -2) + 'AA' },
+      sealed: { ...sealed, ct: tampered.toString('base64url') },
     }),
     null,
   );
