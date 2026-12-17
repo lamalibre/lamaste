@@ -128,16 +128,24 @@ person has signed in).
   that exist. A directory written before the record names the files on disk while the host has a client and
   takes its redirect paths from the clients, still only while `redirect.html` exists.
 - **The guard never waits.** The backend guard (`Authorization` cleared, `WWW-Authenticate` hidden) follows the
-  clients alone (`nativeGuardOf`). Authelia signs no one in with a tunnel host's client while the tunnel's
-  installed, enabled vhost lacks the guard (`planNativeClients` reads the vhost on disk, `hasNativeBackendGuard`):
-  it holds across a restart, a crash between the client's row and its first rewrite, and a rewrite or start-up
-  reconcile nginx refused. A plugin-owned site needs no guard (it proxies only to the panel, `Authorization`
-  cleared). A client change rewrites its host's vhost first, then renders Authelia, syncs the files and rewrites
-  every host whose files changed. A rewrite counts only when it took effect — one nginx refused, or a tunnel's the
-  reconcile left as it was, throws — and one not done is kept pending (by host; the hosts of changed files by
-  name, resolved at the next flush) and retried on every minute tick, whatever its sync's outcome
-  (`flushPendingNativeVhosts`), which renders Authelia again after a tunnel's rewrite took effect; each hold has
-  a generation, and a rewrite releases only the hold it started with. A web surface's move holds the tunnel and
-  sites locks every rewrite takes: it renders the site's vhost with the host's native files itself, rewrites
-  nothing else, and leaves the site and any host whose files changed to the tick. `lamaste-priv`
+  clients alone (`nativeGuardOf`). A tunnel host's client is not served — `reason: host_guard_pending`, so neither
+  Authelia nor Gatekeeper's projection nor the broker admits it, and the panel and CLI say why — while the tunnel's
+  installed vhost lacks the guard, linked or not (a link can come back without a rewrite); a tunnel without a
+  vhost passes nothing (`readHostState` → `unguardedTunnelHosts`, read from disk, `hasNativeBackendGuard`; a vhost
+  that cannot be read counts as unguarded, logged). It holds across a restart, a crash between the client's row
+  and its first rewrite, and a rewrite or start-up reconcile nginx refused; Authelia is rendered again right after
+  the start-up tunnel reconcile. A plugin-owned site needs no guard (it proxies only to the panel,
+  `Authorization` cleared). A client change rewrites its host's vhost first, then renders Authelia, syncs the files
+  and rewrites every host whose files changed. A rewrite counts only when it took effect — one nginx refused, or a
+  tunnel's the reconcile left as it was, throws; a site's goes through `reconcileWebSurfaceVhost` — and one not
+  done is kept pending (by host; the hosts of changed files by name, resolved at the next flush) and retried on
+  every minute tick, whatever its sync's outcome (`flushPendingNativeVhosts`); the tick also holds every tunnel
+  host whose clients wait for its guard, so the retry outlives a restart. When a retry fails too, the
+  administrators are told (once a day per host). After any tunnel's rewrite Authelia is rendered again: one that
+  took effect admits its clients at once; one nginx refused corrects a rendering that read the vhost between its
+  write and its restore. Two windows of milliseconds remain: that one, and the moment between a guarded write and
+  nginx's reload. Each hold has a generation, and a rewrite releases only the hold it started with. A web surface's
+  move holds the tunnel and sites locks every rewrite takes: it renders the site's vhost with the host's native
+  files itself, rewrites nothing else, and leaves the site and any host whose files changed to the tick.
+  `lamaste-priv`
   needed no change; its tests cover the location and the header.

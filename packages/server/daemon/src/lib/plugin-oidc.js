@@ -214,7 +214,7 @@ export async function syncOidcClients(logger) {
       // The native clients (lib/native-apps.js) of the active domains, and
       // Gatekeeper's projection of them — written with the provider, so
       // Gatekeeper never admits a client Authelia does not serve.
-      const nativeClients = await planNativeClients(domains);
+      const nativeClients = await planNativeClients(domains, logger);
       const outcome = await updateOidcProvider(keyed(domains), plan.served, {
         secretDigests: secrets.digests,
         scopes: plan.scopes,
@@ -328,7 +328,7 @@ export async function rotatePluginOidcClientSecret(pluginName, clientId, logger)
         await updateOidcProvider(keyed(domains), served, {
           secretDigests: await readOidcClientSecretDigests(STATE_DIR),
           scopes,
-          nativeClients: await planNativeClients(domains),
+          nativeClients: await planNativeClients(domains, logger),
         });
       }
       return secret;

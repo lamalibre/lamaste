@@ -1001,8 +1001,12 @@ test('a tunnel host’s client is signed in only once its installed vhost keeps 
     );
     assert.ok(!(await planned()).includes(clientId));
     assert.ok(!rendered().includes(clientId));
-    // A tick whose rewrite nginx refuses too: still held, still left out.
+    // A tick whose rewrite nginx refuses too: still held, still left out —
+    // and Authelia rendered again all the same, correcting a rendering that
+    // read the vhost before nginx restored it.
+    const renderedBefore = provider;
     await lib.nativeTick(quiet);
+    assert.notEqual(provider, renderedBefore, 'Authelia rendered after the refused rewrite');
     assert.ok(!(await planned()).includes(clientId));
     assert.equal(nginx.hasNativeBackendGuard(vhosts.get(name)), false);
 
@@ -1033,10 +1037,45 @@ test('a tunnel host’s client is signed in only once its installed vhost keeps 
     failInstall = false;
     await reconcileUserSurfaceVhosts(quiet, null, { ids: [TUNNEL.id] }, reconcileDeps);
     assert.ok((await planned()).includes(clientId));
-    // A vhost not enabled passes nothing to the backend: admitted.
+    // Unguarded but unlinked: still left out — a link can come back
+    // without a rewrite. Shown so, with the reason.
     vhosts.set(name, unguarded);
     enabled.clear();
+    assert.ok(!(await planned()).includes(clientId));
+    const view = (await call('GET', `/api/native-apps/${clientId}`)).json().client;
+    assert.equal(view.served, false);
+    assert.equal(view.reason, 'host_guard_pending');
+    // No vhost at all passes nothing to a backend: admitted.
+    vhosts.delete(name);
     assert.ok((await planned()).includes(clientId));
+
+    // M2: an installed vhost the reconcile leaves as it is (it disagrees
+    // on whether it authenticates): the rewrite does not count, the host
+    // stays held, its clients wait, and the administrators are told when
+    // a retry fails too. After a restart the tick holds it again, from the
+    // vhost on disk.
+    const publicVhost = nginx.renderTunnelVhost(
+      'public',
+      TUNNEL.fqdn,
+      D,
+      8080,
+      `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+    ).config;
+    vhosts.set(name, publicVhost);
+    enabled.add(name);
+    lib.forgetRecentNotifications();
+    const before = (await lib.listNotifications({ limit: 500 })).notifications.length;
+    lib.setNativeHostVhostRefreshForTests(null); // a restart: nothing held
+    await lib.nativeTick(quiet);
+    await lib.nativeTick(quiet);
+    assert.equal(vhosts.get(name), publicVhost, 'left as it was');
+    assert.ok(!(await planned()).includes(clientId));
+    assert.ok(!rendered().includes(clientId));
+    const notices = (await lib.listNotifications({ limit: 500 })).notifications;
+    assert.equal(notices.length, before + 1, 'told once');
+    assert.match(notices[0].message, /Reconfigure the tunnel/);
+    await lib.nativeTick(quiet);
+    assert.equal((await lib.listNotifications({ limit: 500 })).notifications.length, before + 1);
   } finally {
     failInstall = false;
     lib.setNativeHostVhostRefreshForTests(async () => {});

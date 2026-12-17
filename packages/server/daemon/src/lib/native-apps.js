@@ -50,8 +50,9 @@ import {
 import { httpError } from './app-error.js';
 import { recordAuditBestEffort } from './audit.js';
 import { activeDomainNames } from './domains.js';
-import { appVhostName, hasNativeBackendGuard, isSiteEnabled, readInstalledVhost } from './nginx.js';
+import { appVhostName, hasNativeBackendGuard, readInstalledVhost } from './nginx.js';
 import { deleteNativeGrantsOfClient, revokeNativeGrants } from './native-grants.js';
+import { notifyAdminsOnce } from './notifications.js';
 import { getStateDb } from './state-db.js';
 import { readSites, readTunnels } from './state.js';
 
@@ -94,17 +95,63 @@ async function clientRows() {
 }
 
 /**
- * The state files a host is resolved against, read once.
+ * The state files a host is resolved against, read once — with the tunnel
+ * hosts of native clients whose installed vhost would pass `Authorization`
+ * to their backend ({@link unguardedTunnelHosts}).
  *
- * @returns {Promise<{ tunnels: object[], sites: object[], domains: string[] }>}
+ * @param {{ logger?: import('pino').Logger }} [opts]
+ * @returns {Promise<{ tunnels: object[], sites: object[], domains: string[], unguarded: Set<string> }>}
  */
-export async function readHostState() {
+export async function readHostState({ logger } = {}) {
   const [tunnels, sites, domains] = await Promise.all([
     readTunnels(),
     readSites(),
     activeDomainNames(),
   ]);
-  return { tunnels, sites, domains };
+  return { tunnels, sites, domains, unguarded: await unguardedTunnelHosts(tunnels, logger) };
+}
+
+/**
+ * The hostnames of the tunnels that host a native client and whose
+ * installed vhost lacks the native guard (`nginx.js`
+ * `hasNativeBackendGuard`): a bearer token sent there would reach the
+ * backend. Read from the vhost on disk — so it holds across restarts, a
+ * crash after a client's row was written, and rewrites nginx refused —
+ * whether the vhost is linked or not (a link may come back without a
+ * rewrite). A tunnel without a vhost passes nothing. A vhost that cannot
+ * be read counts as unguarded (logged): its clients are left out, the
+ * others are not held up.
+ *
+ * @param {object[]} tunnels
+ * @param {import('pino').Logger} [logger]
+ * @returns {Promise<Set<string>>}
+ */
+async function unguardedTunnelHosts(tunnels, logger) {
+  const db = await getStateDb();
+  const ids = new Set(
+    db
+      .prepare("SELECT DISTINCT host_id FROM native_clients WHERE host_kind = 'tunnel'")
+      .all()
+      .map((row) => row.host_id),
+  );
+  const out = new Set();
+  for (const tunnel of tunnels) {
+    if (!tunnel || !ids.has(tunnel.id) || typeof tunnel.fqdn !== 'string') continue;
+    const fqdn = tunnel.fqdn.toLowerCase();
+    try {
+      const installed = await (vhostDeps?.readInstalledVhost ?? readInstalledVhost)(
+        appVhostName(fqdn),
+      );
+      if (installed !== null && !hasNativeBackendGuard(installed)) out.add(fqdn);
+    } catch (err) {
+      out.add(fqdn);
+      logger?.warn(
+        { host: fqdn, err: err instanceof Error ? err.message : String(err) },
+        'The vhost of a native client’s tunnel host could not be read; its clients sign no one in',
+      );
+    }
+  }
+  return out;
 }
 
 /** The entry of a client's host in `sites.json` / `tunnels.json`, or null. */
@@ -121,7 +168,9 @@ function hostEntryOf(client, state) {
  * not public, under an active domain. Why not (`reason`): `disabled`,
  * `host_missing`, `host_public` (a public host has no session to stand for
  * and its backend answers every path — security review M1), `host_disabled`
- * (a disabled tunnel), `domain_inactive`.
+ * (a disabled tunnel), `domain_inactive`, `host_guard_pending` (a tunnel
+ * whose installed vhost would pass the bearer token to its backend — its
+ * rewrite has not taken effect: {@link unguardedTunnelHosts}).
  */
 export function resolveNativeClient(client, state) {
   const entry = hostEntryOf(client, state);
@@ -144,7 +193,9 @@ export function resolveNativeClient(client, state) {
           ? 'host_disabled'
           : !domain || domain === fqdn
             ? 'domain_inactive'
-            : null;
+            : client.hostKind === 'tunnel' && state.unguarded?.has(fqdn)
+              ? 'host_guard_pending'
+              : null;
   return {
     ...client,
     fqdn,
@@ -234,28 +285,27 @@ async function clientRowOr404(clientId) {
  * under the domain rendering lock (`lib/plugin-oidc.js`).
  *
  * A tunnel host's client is left out while the tunnel's installed vhost
- * passes `Authorization` to its backend — an enabled vhost without the
- * native guard (`nginx.js` `hasNativeBackendGuard`): no one signs in with a
- * client whose bearer token would reach the backend. Read from the vhost
- * on disk, so it holds across restarts and failed rewrites. A plugin-owned
- * site needs no guard: it proxies only to the panel, `Authorization`
- * cleared.
+ * lacks the native guard (`host_guard_pending`, {@link unguardedTunnelHosts}):
+ * no one signs in with a client whose bearer token would reach the
+ * backend. A plugin-owned site needs no guard: it proxies only to the
+ * panel, `Authorization` cleared.
  *
  * @param {ReadonlyArray<{ name: string }>} domains
  * @returns {Promise<import('@lamalibre/lamaste/server').AutheliaNativeClient[]>}
  */
-export async function planNativeClients(domains) {
+export async function planNativeClients(domains, logger) {
   const names = domains.map((d) => d.name);
   const [tunnels, sites] = await Promise.all([readTunnels(), readSites()]);
-  const state = { tunnels, sites, domains: names };
+  const state = {
+    tunnels,
+    sites,
+    domains: names,
+    unguarded: await unguardedTunnelHosts(tunnels, logger),
+  };
   const served = (await clientRows())
     .map((c) => resolveNativeClient(c, state))
     .filter((c) => c.served);
-  const admitted = [];
-  for (const c of served) {
-    if (c.hostKind !== 'tunnel' || (await tunnelGuardLive(c.fqdn))) admitted.push(c);
-  }
-  return admitted.map((c) => ({
+  return served.map((c) => ({
     clientId: c.clientId,
     name: c.name,
     fqdn: c.fqdn,
@@ -266,20 +316,6 @@ export async function planNativeClients(domains) {
     accessTokenMinutes: c.accessTokenMinutes,
     idleDays: c.idleDays,
   }));
-}
-
-/**
- * Whether tunnel host `fqdn`'s vhost keeps a native app's bearer token
- * from its backend: the guard installed, or no enabled vhost to pass it.
- *
- * @param {string} fqdn
- */
-async function tunnelGuardLive(fqdn) {
-  const name = appVhostName(fqdn);
-  const installed = await (vhostDeps?.readInstalledVhost ?? readInstalledVhost)(name);
-  if (installed === null) return true;
-  if (!(await (vhostDeps?.isSiteEnabled ?? isSiteEnabled)(name))) return true;
-  return hasNativeBackendGuard(installed);
 }
 
 /**
@@ -403,12 +439,18 @@ export function noteNativeFilesChanged(fqdns) {
  * are resolved first (a name no host has any more is dropped — its vhost
  * went with it; a failed lookup keeps them for the next flush), then each
  * held host is rewritten; one that fails — nginx refused it, or the
- * reconcile left it as it was — stays held. Never call it while holding
- * the tunnel or sites lock: a rewrite takes one. After a tunnel's rewrite
- * succeeded Authelia is rendered again (unless `renderReleased` is false:
- * the caller renders next), so a client {@link planNativeClients} left out
- * until its host's guard was installed is signed in with at once. Returns
- * how many rewrites failed.
+ * reconcile left it as it was — stays held, and the administrators are
+ * told once a day when its retry fails too. Never call it while holding
+ * the tunnel or sites lock: a rewrite takes one.
+ *
+ * After any tunnel's rewrite Authelia is rendered again (unless
+ * `renderReleased` is false: the caller renders next): one that took
+ * effect signs people in with a client left out until its host's guard
+ * was installed; one nginx refused corrects a rendering that read the
+ * vhost between its write and its restore (`nginx -t` failing restores
+ * the previous text within milliseconds — that, and the moment between a
+ * guarded write and nginx's reload, are the windows left). Returns how
+ * many rewrites failed.
  *
  * @param {import('pino').Logger | undefined} logger
  * @param {{ renderReleased?: boolean }} [opts]
@@ -428,22 +470,24 @@ export async function flushPendingNativeVhosts(logger, { renderReleased = true }
     }
   }
   let failed = 0;
-  let released = false;
+  let render = false;
   for (const [key, held] of [...heldVhosts]) {
     const host = { kind: held.kind, id: held.id };
+    if (host.kind === 'tunnel') render = true;
     try {
       await refreshHostVhost(host, logger);
       if (heldVhosts.get(key)?.generation === held.generation) heldVhosts.delete(key);
-      if (host.kind === 'tunnel') released = true;
+      failedRewrites.delete(key);
     } catch (err) {
       failed += 1;
       logger?.warn(
         { err: err.message, host },
         'The vhost of a native client’s host was not rewritten',
       );
+      await noteFailedRewrite(key, host, err, logger);
     }
   }
-  if (released && renderReleased) {
+  if (render && renderReleased) {
     try {
       const { syncOidcClients } = await import('./plugin-oidc.js');
       await syncOidcClients(logger);
@@ -455,6 +499,58 @@ export async function flushPendingNativeVhosts(logger, { renderReleased = true }
     }
   }
   return failed;
+}
+
+/** How many rewrites of a host failed in a row, by host key. */
+const failedRewrites = new Map();
+/** A host whose rewrite keeps failing is raised to the administrators once in this long. */
+const REWRITE_FAILURE_NOTICE_MS = 24 * 3_600_000;
+
+/**
+ * Count a failed rewrite of `host`; from the second in a row (a retry that
+ * failed too), tell the administrators — once a day per host.
+ */
+async function noteFailedRewrite(key, host, err, logger) {
+  const count = (failedRewrites.get(key) ?? 0) + 1;
+  failedRewrites.set(key, count);
+  if (count < 2) return;
+  let name = `${host.kind} ${host.id}`;
+  try {
+    const list = host.kind === 'site' ? await readSites() : await readTunnels();
+    const entry = list.find((e) => e && e.id === host.id);
+    if (entry?.fqdn) name = entry.fqdn;
+  } catch {
+    // The id names it well enough.
+  }
+  await notifyAdminsOnce(
+    `native-host-vhost:${key}`,
+    REWRITE_FAILURE_NOTICE_MS,
+    {
+      source: 'lamaste',
+      level: 'warning',
+      message:
+        host.kind === 'tunnel'
+          ? `The vhost of ${name} could not be rewritten for its native clients (${err.message}); they sign no one in until it is. Reconfigure the tunnel (its access mode or body limit) to rewrite it.`
+          : `The vhost of ${name} could not be rewritten for its native clients (${err.message}); the panel keeps trying every minute.`,
+    },
+    logger,
+  );
+}
+
+/**
+ * Hold every tunnel host whose clients are left out because its installed
+ * vhost lacks the guard (`host_guard_pending`): read from disk, so the
+ * retry outlives a restart. The native tick calls it before its flush.
+ *
+ * @param {import('pino').Logger} [logger]
+ */
+export async function holdUnguardedNativeHosts(logger) {
+  const state = await readHostState({ logger });
+  for (const row of await clientRows()) {
+    if (resolveNativeClient(row, state).reason === 'host_guard_pending') {
+      holdHostVhost({ kind: row.hostKind, id: row.hostId });
+    }
+  }
 }
 
 /**
@@ -514,7 +610,7 @@ async function refreshHostVhost(host, logger) {
 }
 
 /**
- * @type {{ readInstalledVhost?: (name: string) => Promise<string | null>, isSiteEnabled?: (name: string) => Promise<boolean>, tunnelReconcileDeps?: object } | null}
+ * @type {{ readInstalledVhost?: (name: string) => Promise<string | null>, tunnelReconcileDeps?: object } | null}
  */
 let vhostDeps = null;
 
@@ -532,6 +628,7 @@ export function setNativeHostVhostRefreshForTests(fn) {
   if (!fn) {
     heldVhosts.clear();
     pendingFqdns.clear();
+    failedRewrites.clear();
   }
 }
 
@@ -560,9 +657,10 @@ export async function createNativeClient(input, { actor, logger }) {
   const clientId = nativeClientId(spec.slug);
   const state = await readHostState();
   const mobile = spec.kind === 'mobile';
+  // Whether the host is one at all; its vhost gets the guard below.
   const candidate = resolveNativeClient(
     { clientId, kind: spec.kind, hostKind: spec.hostKind, hostId: spec.hostId, enabled: true },
-    state,
+    { ...state, unguarded: new Set() },
   );
   if (!candidate.served || !candidate.host) {
     throw httpError(

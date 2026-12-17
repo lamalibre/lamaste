@@ -693,14 +693,17 @@ export interface NativeClientView {
   readonly served: boolean;
   /**
    * Why it is not served: `disabled`, `host_missing`, `host_public`,
-   * `host_disabled` or `domain_inactive`.
+   * `host_disabled`, `domain_inactive` or `host_guard_pending` (its tunnel
+   * host's installed vhost would pass the app's bearer token to the
+   * backend: its rewrite has not taken effect).
    */
   readonly reason?:
     | 'disabled'
     | 'host_missing'
     | 'host_public'
     | 'host_disabled'
-    | 'domain_inactive';
+    | 'domain_inactive'
+    | 'host_guard_pending';
   /** `https://<fqdn>` — the audience of every access token it gets. */
   readonly audience: string | null;
   readonly redirectUris: readonly string[];

@@ -75,6 +75,8 @@ const NOT_SERVED = {
   host_public: 'Its host is public — no sign-ins until it is authenticated or restricted again',
   host_disabled: 'Its host is disabled — no sign-ins until it is enabled again',
   domain_inactive: 'Its host lies under no active domain',
+  host_guard_pending:
+    'Its host’s vhost could not be rewritten to keep the app’s token from the backend — no sign-ins until it is; reconfigure the tunnel (its access mode or body limit) to rewrite it',
 };
 
 /** One line on whether Authelia signs people in with the client. */

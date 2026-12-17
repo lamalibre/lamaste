@@ -743,7 +743,10 @@ export async function nativeTick(logger) {
     logger?.warn({ err: err.message }, 'Native app files were not written');
   }
   try {
-    const { flushPendingNativeVhosts } = await import('./native-apps.js');
+    const { flushPendingNativeVhosts, holdUnguardedNativeHosts } = await import('./native-apps.js');
+    // A tunnel host whose clients wait for its guard is retried after a
+    // restart too: read from its vhost, not from memory.
+    await holdUnguardedNativeHosts(logger);
     await flushPendingNativeVhosts(logger);
   } catch (err) {
     logger?.warn({ err: err.message }, 'Native hosts’ vhosts were not rewritten');

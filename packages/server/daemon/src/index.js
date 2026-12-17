@@ -350,6 +350,18 @@ async function start() {
       .catch((err) => {
         server.log.error({ err: err.message }, 'Startup tunnel vhost reconcile failed');
       })
+      // A native client of a tunnel host signs people in only once its
+      // vhost has the native guard (lib/native-apps.js): rendered into
+      // Authelia now the reconcile may have installed it, not a minute
+      // later.
+      .then(() =>
+        syncOidcClients(server.log).catch((err) => {
+          server.log.warn(
+            { err: err.message },
+            'OIDC client sync after the tunnel reconcile failed',
+          );
+        }),
+      )
       // Plugins' web surfaces: each approved tree served (a redeploy may
       // have reset the web root), each site's vhost in line.
       .then(() => reconcileWebSurfaces(server.log))
