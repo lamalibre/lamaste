@@ -498,7 +498,7 @@ test('registration refusals: no application host, a taken id, a host with a clie
 
 const DESK = 'lamaste-native-desk';
 
-test('a desktop client beside the mobile one: loopback redirects, its kind projected, no files on the host', async () => {
+test('a desktop client beside the mobile one: loopback redirects, its kind projected, listed in the host’s discovery document', async () => {
   const res = await call('POST', '/api/native-apps', {
     kind: 'desktop',
     slug: 'desk',
@@ -540,9 +540,29 @@ test('a desktop client beside the mobile one: loopback redirects, its kind proje
   );
   const [created] = (await audits('native-app.created')).filter((a) => a.details.clientId === DESK);
   assert.equal(created.details.kind, 'desktop');
-  // The host's files are the mobile client's alone.
+  // The host's redirect paths and association files are the mobile client's
+  // alone; its discovery document (RFC 9728) lists both, mobile first.
   const host = await lib.nativeHostOf(SITE.fqdn);
   assert.deepEqual(host?.redirectPaths, ['/oauth/callback']);
+  assert.deepEqual(
+    JSON.parse(
+      await readFile(path.join(dir, 'native', SITE.fqdn, 'oauth-protected-resource.json'), 'utf-8'),
+    ),
+    {
+      resource: `https://${SITE.fqdn}`,
+      authorization_servers: [`https://auth.${D}`],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['openid', 'offline_access', 'profile'],
+      lamaste_native_clients: [
+        {
+          client_id: CLIENT,
+          kind: 'mobile',
+          redirect_uris: [`https://${SITE.fqdn}/oauth/callback`],
+        },
+        { client_id: DESK, kind: 'desktop', redirect_uris: ['http://127.0.0.1/callback'] },
+      ],
+    },
+  );
 
   // One of each kind: a second desktop client is refused, naming the kind.
   const second = await call('POST', '/api/native-apps', {
@@ -590,28 +610,112 @@ test('a desktop client beside the mobile one: loopback redirects, its kind proje
   assert.equal(updated.details.kind, 'desktop');
 });
 
-test('a host whose only client is a desktop client serves no files and no redirect paths, and keeps the guard', async () => {
+test('a host whose only client is a desktop client serves its discovery document alone, until the client is no longer served', async () => {
   const root = path.join(dir, 'native-desktop-only');
+  const fqdn = `pos.${D}`;
   const desktopOnly = {
     clientId: DESK,
     kind: 'desktop',
-    fqdn: 'pos.relay.test',
+    fqdn,
     domain: D,
     served: true,
     redirectPaths: [],
-    loopbackPaths: ['/callback'],
+    loopbackPaths: ['/callback', '/oauth/done'],
     associations: {},
   };
+  let clients = [desktopOnly];
   lib.setNativeFilesDepsForTests({
     root,
-    listNativeClients: async () => [desktopOnly],
-    pageInputsOf: async () => ({ brand: null, language: null }),
+    listNativeClients: async () => clients,
+    pageInputsOf: async () => ({ brand: null, language: 'en' }),
   });
   try {
-    assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), []);
-    assert.deepEqual(await readdir(root), [], 'no directory, no file for the host');
-    assert.equal(await lib.nativeHostOf('pos.relay.test'), null, 'no locations in its vhost');
-    assert.equal(await lib.nativeGuardOf('pos.relay.test'), true, 'Authorization never passed on');
+    assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), [fqdn]);
+    const hostDir = path.join(root, fqdn);
+    assert.deepEqual(await readdir(root), [fqdn]);
+    // The document alone: no association file, no redirect page.
+    assert.deepEqual(await readdir(hostDir), ['oauth-protected-resource.json']);
+    const file = path.join(hostDir, 'oauth-protected-resource.json');
+    const text = await readFile(file, 'utf-8');
+    assert.equal(
+      text,
+      `${JSON.stringify({
+        resource: `https://${fqdn}`,
+        authorization_servers: [`https://auth.${D}`],
+        bearer_methods_supported: ['header'],
+        scopes_supported: ['openid', 'offline_access', 'profile'],
+        lamaste_native_clients: [
+          {
+            client_id: DESK,
+            kind: 'desktop',
+            redirect_uris: ['http://127.0.0.1/callback', 'http://127.0.0.1/oauth/done'],
+          },
+        ],
+      })}\n`,
+    );
+    const { stat } = await import('node:fs/promises');
+    assert.equal((await stat(file)).mode & 0o777, 0o640);
+    assert.equal((await stat(hostDir)).mode & 0o777, 0o750);
+    // Its vhost: the document's location alone.
+    assert.deepEqual(await lib.nativeHostOf(fqdn), {
+      dir: hostDir,
+      redirectPaths: [],
+      appleAppSiteAssociation: false,
+      assetLinks: false,
+    });
+    assert.equal(await lib.nativeGuardOf(fqdn), true, 'Authorization never passed on');
+    assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), [], 'nothing rewritten');
+
+    // A mobile client beside it: one document, both kinds, mobile first.
+    const mobile = {
+      clientId: CLIENT,
+      kind: 'mobile',
+      fqdn,
+      domain: D,
+      served: true,
+      redirectPaths: ['/oauth/callback'],
+      loopbackPaths: [],
+      associations: {},
+    };
+    clients = [desktopOnly, mobile];
+    assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), [fqdn]);
+    assert.deepEqual((await readdir(hostDir)).sort(), [
+      'oauth-protected-resource.json',
+      'redirect.html',
+    ]);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf-8')).lamaste_native_clients, [
+      { client_id: CLIENT, kind: 'mobile', redirect_uris: [`https://${fqdn}/oauth/callback`] },
+      {
+        client_id: DESK,
+        kind: 'desktop',
+        redirect_uris: ['http://127.0.0.1/callback', 'http://127.0.0.1/oauth/done'],
+      },
+    ]);
+
+    // A mobile client alone: the document lists it alone.
+    clients = [mobile];
+    await lib.syncNativeAppFiles({ logger: quiet });
+    assert.deepEqual(
+      JSON.parse(await readFile(file, 'utf-8')).lamaste_native_clients.map((c) => c.kind),
+      ['mobile'],
+    );
+
+    // The last served client going — disabled, its host made public, or
+    // deleted — takes the document and the directory with it; the vhost
+    // carries no location.
+    for (const [why, next] of [
+      ['disabled', [{ ...desktopOnly, served: false, reason: 'disabled' }]],
+      ['host made public', [{ ...desktopOnly, served: false, reason: 'host_public' }]],
+      ['deleted', []],
+    ]) {
+      clients = [desktopOnly];
+      await lib.syncNativeAppFiles({ logger: quiet });
+      assert.deepEqual(await readdir(hostDir), ['oauth-protected-resource.json'], why);
+      clients = next;
+      assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), [fqdn], why);
+      assert.deepEqual(await readdir(root), [], why);
+      assert.equal(await lib.nativeHostOf(fqdn), null, why);
+    }
   } finally {
     lib.setNativeFilesDepsForTests(null);
   }
@@ -648,6 +752,14 @@ test('a desktop client’s sign-in, refresh and reuse go through the broker as a
   const projection = JSON.parse(await readFile(path.join(stateDir, 'native-apps.json'), 'utf-8'));
   assert.ok(!projection.clients.some((c) => c.clientId === DESK));
   assert.ok(projection.clients.some((c) => c.clientId === CLIENT));
+  // The host's discovery document no longer lists it.
+  const metadata = JSON.parse(
+    await readFile(path.join(dir, 'native', SITE.fqdn, 'oauth-protected-resource.json'), 'utf-8'),
+  );
+  assert.deepEqual(
+    metadata.lamaste_native_clients.map((c) => c.client_id),
+    [CLIENT],
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1151,7 +1263,20 @@ test('a served client’s host gets its association files and redirect page — 
   assert.deepEqual((await readdir(dirOf)).sort(), [
     'apple-app-site-association',
     'assetlinks.json',
+    'oauth-protected-resource.json',
     'redirect.html',
+  ]);
+  const metadata = JSON.parse(
+    await readFile(path.join(dirOf, 'oauth-protected-resource.json'), 'utf-8'),
+  );
+  assert.equal(metadata.resource, `https://${SITE.fqdn}`);
+  assert.deepEqual(metadata.authorization_servers, [`https://auth.${D}`]);
+  assert.deepEqual(metadata.lamaste_native_clients, [
+    {
+      client_id: CLIENT,
+      kind: 'mobile',
+      redirect_uris: [`https://${SITE.fqdn}/oauth/callback`, `https://${SITE.fqdn}/auth/done`],
+    },
   ]);
   const aasa = JSON.parse(await readFile(path.join(dirOf, 'apple-app-site-association'), 'utf-8'));
   assert.deepEqual(aasa.applinks.details, [
@@ -1178,7 +1303,11 @@ test('a served client’s host gets its association files and redirect page — 
   await call('PATCH', `/api/native-apps/${CLIENT}`, {
     associations: { ios: { teamId: 'ABCDE12345', bundleIds: ['com.example.app'] } },
   });
-  assert.deepEqual((await readdir(dirOf)).sort(), ['apple-app-site-association', 'redirect.html']);
+  assert.deepEqual((await readdir(dirOf)).sort(), [
+    'apple-app-site-association',
+    'oauth-protected-resource.json',
+    'redirect.html',
+  ]);
   assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), [], 'nothing changed');
 
   // Disabled: the host serves none of it.

@@ -29,7 +29,9 @@ import {
   isPageLanguage,
   APPLE_APP_SITE_ASSOCIATION_PATH,
   ASSET_LINKS_PATH,
+  PROTECTED_RESOURCE_METADATA_PATH,
   isNativeRedirectPath,
+  protectedResourceMetadataUrl,
 } from '@lamalibre/lamaste';
 import {
   nativeRedirectPageHeaders,
@@ -1524,11 +1526,19 @@ function gatekeeperSubrequest(check, fqdn) {
  * its user loses access), long enough for server-sent events, which the
  * panel streams unbuffered.
  *
+ * A refused bearer token is answered `401` with `WWW-Authenticate: Bearer
+ * error="invalid_token"`; on a host with a served native client (`native`)
+ * the header also names the host's Protected Resource Metadata
+ * (`resource_metadata`, RFC 9728 §5.1), so an app holding only a stale
+ * token finds its way back to the host's client and sign-in. A host
+ * without one renders exactly as before.
+ *
  * @param {string} fqdn
  * @param {ReadonlyArray<{ route: string, maxBodySizeMb: number }>} userSurface
+ * @param {object | null} [native] the host's served native clients ({@link nativeAppLocations})
  * @returns {string}
  */
-function userSurfaceLocations(fqdn, userSurface) {
+function userSurfaceLocations(fqdn, userSurface, native = null) {
   if (userSurface.length === 0) return '';
   for (const { route } of userSurface) {
     if (!isUserSurfaceRoute(route)) {
@@ -1608,7 +1618,7 @@ ${USER_SURFACE_PROXY_HEADERS}
         default_type application/json;
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header WWW-Authenticate 'Bearer error="invalid_token"' always;
+        add_header WWW-Authenticate '${bearerChallenge(fqdn, native)}' always;
         return 401 '{"error":"invalid_token"}';
     }
 
@@ -1635,8 +1645,32 @@ ${routes.join('')}${withheld.join('')}`;
 }
 
 /**
+ * The `WWW-Authenticate` value of a refused bearer token on host `fqdn`:
+ * `Bearer error="invalid_token"`, and on a host with a served native client
+ * `resource_metadata="https://<fqdn>/.well-known/oauth-protected-resource"`
+ * (RFC 9728 §5.1). Written inside single quotes in the vhost: the hostname
+ * is checked here as a literal hostname (letters, digits, `-` and `.`
+ * only), so the value holds no quote, backslash, `$`, `;`, brace or
+ * whitespace nginx would read.
+ *
+ * @param {string} fqdn
+ * @param {object | null | undefined} native
+ * @returns {string}
+ */
+function bearerChallenge(fqdn, native) {
+  const challenge = 'Bearer error="invalid_token"';
+  if (!native) return challenge;
+  assertLiteralHostname(fqdn);
+  return `${challenge}, resource_metadata="${protectedResourceMetadataUrl(fqdn)}"`;
+}
+
+/**
  * The locations a host with a served native client carries
- * (native-apps-design.md D6), before any authorization: the app
+ * (native-apps-design.md D6), before any authorization: the host's
+ * Protected Resource Metadata (RFC 9728) — `/.well-known/oauth-protected-resource`,
+ * the host's resource, its domain's sign-in and its served clients of
+ * either kind, so an app finds its client from the host's address alone —
+ * and, for a served mobile client, the app
  * association files — `/.well-known/apple-app-site-association`,
  * `/.well-known/assetlinks.json`, each only when the client declares that
  * platform — and the client's redirect paths, which the operating system
@@ -1668,6 +1702,11 @@ export function nativeAppLocations(native, domain) {
 `;
   let out = `
     # A native app's sign-in on this host (native-apps-design.md D6)`;
+  out += file(
+    PROTECTED_RESOURCE_METADATA_PATH,
+    NATIVE_FILES.protectedResourceMetadata,
+    'application/json',
+  );
   if (native.appleAppSiteAssociation) {
     out += file(
       APPLE_APP_SITE_ASSOCIATION_PATH,
@@ -1701,6 +1740,7 @@ export function nativeAppLocations(native, domain) {
 
 /** The files of a native client's host, in its directory (`lib/native-files.js`). */
 export const NATIVE_FILES = Object.freeze({
+  protectedResourceMetadata: 'oauth-protected-resource.json',
   appleAppSiteAssociation: 'apple-app-site-association',
   assetLinks: 'assetlinks.json',
   redirectPage: 'redirect.html',
@@ -1941,7 +1981,7 @@ ${bodySizeDirective(maxBodySizeMb)}
         proxy_buffers 4 32k;
         proxy_next_upstream error timeout invalid_header http_500 http_502 http_503;
     }
-${userSurfaceLocations(fqdn, userSurface)}${nativeAppLocations(native, domain)}${signInLocation(fqdn, domain)}
+${userSurfaceLocations(fqdn, userSurface, native)}${nativeAppLocations(native, domain)}${signInLocation(fqdn, domain)}
     location / {
         auth_request /internal/lamaste/authz;
         auth_request_set $user $upstream_http_remote_user;
@@ -2331,8 +2371,8 @@ function unavailablePageLocations(domain, clear) {
  * The routes joined to the site (`opts.joined`, native-apps-design.md D1)
  * get their user-surface locations beside the owner's — a joined route not
  * served now is answered 503 by nginx, never by anything else — and a
- * served native client of the host (`opts.native`) its association files
- * and redirect paths ({@link nativeAppLocations}).
+ * served native client of the host (`opts.native`) its discovery document,
+ * association files and redirect paths ({@link nativeAppLocations}).
  *
  * @param {{ id: string, fqdn: string }} site
  * @param {string} certDir
@@ -2409,7 +2449,7 @@ ${nativeAppLocations(native, domain)}${unavailablePageLocations(domain, clear)}
     location = /internal/lamaste/shell-authz {
         ${gatekeeperSubrequest('user-surface-shell', site.fqdn)}
     }
-${signInLocation(site.fqdn, domain)}${userSurfaceLocations(site.fqdn, [{ route, maxBodySizeMb }, ...joined])}${nativeAppLocations(native, domain)}
+${signInLocation(site.fqdn, domain)}${userSurfaceLocations(site.fqdn, [{ route, maxBodySizeMb }, ...joined], native)}${nativeAppLocations(native, domain)}
     # A script, style, font or image the current tree lacks: the previous
     # tree's (a page still running the old shell), else 404
     location ~* ${WEB_SURFACE_SUBRESOURCE_RE} {

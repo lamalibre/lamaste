@@ -1,32 +1,43 @@
 /**
  * What an application host with a native client serves to anyone
- * (native-apps-design.md D6): the app association files and the static page
- * at the client's redirect paths, written by the panel under
+ * (native-apps-design.md D6), written by the panel under
  * {@link NATIVE_FILES_ROOT}`/<fqdn>/` and named by the host's vhost
- * (`nginx.js` `nativeAppLocations`).
+ * (`nginx.js` `nativeAppLocations`):
  *
- * - `apple-app-site-association` — only when the client names an iOS app:
- *   its bundles, and only the redirect paths as universal-link components
- *   (core `renderAppleAppSiteAssociation`);
- * - `assetlinks.json` — only when it names an Android app (core
- *   `renderAssetLinks`);
- * - `redirect.html` — the page a browser that reaches a redirect path gets
- *   (core `renderNativeRedirectPage`), in the domain's language and brand.
+ * - `oauth-protected-resource.json` — the host's OAuth 2.0 Protected
+ *   Resource Metadata (RFC 9728; core `renderProtectedResourceMetadata`):
+ *   its resource, its domain's sign-in, and its served native clients of
+ *   either kind — how an app finds the client of its kind from the host's
+ *   address alone;
+ * - `apple-app-site-association` — only when its mobile client names an
+ *   iOS app: its bundles, and only the redirect paths as universal-link
+ *   components (core `renderAppleAppSiteAssociation`);
+ * - `assetlinks.json` — only when its mobile client names an Android app
+ *   (core `renderAssetLinks`);
+ * - `redirect.html` — the page a browser that reaches a mobile client's
+ *   redirect path gets (core `renderNativeRedirectPage`), in the domain's
+ *   language and brand.
  *
- * Only served **mobile** clients get files (enabled, their host present,
- * under an active domain); a desktop client redirects to the device's
- * loopback and has nothing on its host (desktop-native-clients-design.md
- * D3). A host's directory goes when it no longer has a served mobile
- * client. Files are 0640 and directories 0750 under the web root, whose
- * setgid group (`www-data`) nginx reads with; each file is replaced by a
- * rename, only when its content changed.
+ * Only served clients count (enabled, their host present, enabled, not
+ * public, under an active domain). A host whose only served client is a
+ * desktop client gets the discovery document alone: its client redirects
+ * to the device's loopback, so no association file or redirect page
+ * (desktop-native-clients-design.md D3, as revised). A host's directory
+ * goes when it no longer has a served client. Files are 0640 and
+ * directories 0750 under the web root, whose setgid group (`www-data`)
+ * nginx reads with; each file is replaced by a rename, only when its
+ * content changed.
  */
 
 import crypto from 'node:crypto';
 import { lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
-import { renderAppleAppSiteAssociation, renderAssetLinks } from '@lamalibre/lamaste';
+import {
+  renderAppleAppSiteAssociation,
+  renderAssetLinks,
+  renderProtectedResourceMetadata,
+} from '@lamalibre/lamaste';
 import { renderNativeRedirectPage } from '@lamalibre/lamaste/server';
 
 import { NATIVE_FILES } from './nginx.js';
@@ -57,11 +68,37 @@ async function allClients() {
   return listNativeClients();
 }
 
-/** The served mobile clients: the ones whose hosts serve files and redirect paths. */
-async function servedMobileClients() {
-  return (await allClients()).filter(
-    (c) => c.served && c.fqdn && c.domain && (c.kind ?? 'mobile') === 'mobile',
-  );
+/**
+ * The hosts with a served native client, by hostname: the host's domain and
+ * its served client of each kind. A kind two served clients claim for one
+ * hostname (two hosts of one name — never, hostnames are unique) is no
+ * one's, as in Gatekeeper's projection.
+ *
+ * @returns {Promise<Map<string, { fqdn: string, domain: string, mobile: object | null, desktop: object | null }>>}
+ */
+async function servedHosts() {
+  const hosts = new Map();
+  const conflicted = new Set();
+  for (const c of await allClients()) {
+    if (!c.served || !c.fqdn || !c.domain) continue;
+    const kind = c.kind === 'desktop' ? 'desktop' : 'mobile';
+    let host = hosts.get(c.fqdn);
+    if (!host) {
+      host = { fqdn: c.fqdn, domain: c.domain, mobile: null, desktop: null };
+      hosts.set(c.fqdn, host);
+    }
+    const key = `${c.fqdn} ${kind}`;
+    if (host[kind] || conflicted.has(key)) {
+      conflicted.add(key);
+      host[kind] = null;
+    } else {
+      host[kind] = c;
+    }
+  }
+  for (const [fqdn, host] of hosts) {
+    if (!host.mobile && !host.desktop) hosts.delete(fqdn);
+  }
+  return hosts;
 }
 
 /**
@@ -98,30 +135,48 @@ export function nativeFilesDir(fqdn) {
 }
 
 /**
- * What the vhost of host `fqdn` serves for its mobile client — the files'
- * directory, the redirect paths, and which association files exist — or
- * null when the host has no served mobile client (a desktop client serves
- * nothing on its host).
+ * What the vhost of host `fqdn` serves for its native clients — the files'
+ * directory (which always holds the discovery document), the mobile
+ * client's redirect paths, and which association files exist — or null
+ * when the host has no served client. A host whose only served client is a
+ * desktop client has no redirect paths and no association files.
  *
  * @param {string} fqdn
  * @returns {Promise<{ dir: string, redirectPaths: string[], appleAppSiteAssociation: boolean, assetLinks: boolean } | null>}
  */
 export async function nativeHostOf(fqdn) {
   const name = String(fqdn).toLowerCase();
-  const client = (await servedMobileClients()).find((c) => c.fqdn === name);
-  if (!client) return null;
+  const host = (await servedHosts()).get(name);
+  if (!host) return null;
+  const mobile = host.mobile;
   return {
     dir: nativeFilesDir(name),
-    redirectPaths: [...client.redirectPaths],
-    appleAppSiteAssociation: Boolean(client.associations?.ios),
+    redirectPaths: mobile ? [...mobile.redirectPaths] : [],
+    appleAppSiteAssociation: Boolean(mobile?.associations?.ios),
     assetLinks:
-      Array.isArray(client.associations?.android) && client.associations.android.length > 0,
+      Array.isArray(mobile?.associations?.android) && mobile.associations.android.length > 0,
   };
 }
 
-/** The files of one served client: name → content. */
-async function filesOf(client) {
+/** The files of one host with a served client: name → content. */
+async function filesOf(host) {
   const files = new Map();
+  const metadata = renderProtectedResourceMetadata({
+    fqdn: host.fqdn,
+    domain: host.domain,
+    clients: [host.mobile, host.desktop]
+      .filter(Boolean)
+      .map((c) =>
+        c.kind === 'desktop'
+          ? { clientId: c.clientId, kind: 'desktop', loopbackPaths: c.loopbackPaths }
+          : { clientId: c.clientId, kind: 'mobile', redirectPaths: c.redirectPaths },
+      ),
+  });
+  if (metadata) {
+    files.set(NATIVE_FILES.protectedResourceMetadata, `${JSON.stringify(metadata)}\n`);
+  }
+  const client = host.mobile;
+  if (!client) return files;
   const aasa = renderAppleAppSiteAssociation(client.associations, client.redirectPaths);
   if (aasa) files.set(NATIVE_FILES.appleAppSiteAssociation, `${JSON.stringify(aasa)}\n`);
   const links = renderAssetLinks(client.associations);
@@ -166,9 +221,9 @@ async function writeIfChanged(file, content) {
 }
 
 /**
- * Bring every host's files in line with the served mobile clients: each
- * served client's files written (only those that changed), files it no
- * longer has removed, the directories of hosts without one removed.
+ * Bring every host's files in line with the served clients: each host's
+ * files written (only those that changed), files it no longer has
+ * removed, the directories of hosts without a served client removed.
  * Returns the hosts whose files changed. Throws on a write failure (the
  * callers log it; the next sync tries again).
  *
@@ -176,16 +231,16 @@ async function writeIfChanged(file, content) {
  * @returns {Promise<string[]>}
  */
 export async function syncNativeAppFiles({ logger } = {}) {
-  const clients = await servedMobileClients();
+  const hosts = await servedHosts();
   const base = root();
   await mkdir(base, { recursive: true, mode: DIR_MODE });
   const changed = [];
   const keep = new Set();
-  for (const client of clients) {
-    const dir = nativeFilesDir(client.fqdn);
+  for (const host of hosts.values()) {
+    const dir = nativeFilesDir(host.fqdn);
     keep.add(path.basename(dir));
     await mkdir(dir, { recursive: true, mode: DIR_MODE });
-    const files = await filesOf(client);
+    const files = await filesOf(host);
     let touched = false;
     for (const [name, content] of files) {
       if (await writeIfChanged(path.join(dir, name), content)) touched = true;
@@ -196,7 +251,7 @@ export async function syncNativeAppFiles({ logger } = {}) {
         touched = true;
       }
     }
-    if (touched) changed.push(client.fqdn);
+    if (touched) changed.push(host.fqdn);
   }
   for (const entry of await readdir(base)) {
     if (keep.has(entry) || !HOST_DIR_RE.test(entry)) continue;
