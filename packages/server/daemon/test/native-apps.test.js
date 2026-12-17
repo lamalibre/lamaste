@@ -638,8 +638,13 @@ test('a desktop client beside the mobile one: loopback redirects, its kind proje
   );
   await enable(CLIENT, false);
   await assert.rejects(readFile(documentFile, 'utf-8'), { code: 'ENOENT' });
-  await enable(CLIENT, true);
+  // Desktop first: the document still lists mobile first.
   await enable(DESK, true);
+  assert.deepEqual(
+    (await listed()).map((c) => c.client_id),
+    [DESK],
+  );
+  await enable(CLIENT, true);
   assert.deepEqual(
     (await listed()).map((c) => [c.client_id, c.kind]),
     [
@@ -798,6 +803,60 @@ test('a host whose files cannot be rendered serves none, and holds up no other h
       'the host that failed is logged by name',
     );
     assert.ok(!JSON.stringify(errors).includes(good), 'nothing is logged about the other host');
+    // The vhost goes with the files: no locations (nor resource_metadata) for
+    // the host that serves none, the other's unchanged.
+    assert.equal(await lib.nativeHostOf(bad), null);
+    assert.equal((await lib.nativeHostOf(good))?.dir, path.join(root, good));
+    assert.equal(await lib.nativeGuardOf(bad), true, 'Authorization still never passed on');
+  } finally {
+    lib.setNativeFilesDepsForTests(null);
+  }
+});
+
+test('a state database that fails while files are synced removes nothing: every host keeps its last files', async () => {
+  const root = path.join(dir, 'native-db-failure');
+  const mobileOf = (fqdn, clientId) => ({
+    clientId,
+    kind: 'mobile',
+    fqdn,
+    domain: D,
+    served: true,
+    redirectPaths: ['/oauth/callback'],
+    loopbackPaths: [],
+    associations: {
+      android: [
+        {
+          packageName: 'com.example.app',
+          sha256CertFingerprints: [Array.from({ length: 32 }, () => 'AB').join(':')],
+        },
+      ],
+    },
+  });
+  const hosts = [`pos.${D}`, `till.${D}`];
+  const clients = [mobileOf(hosts[0], CLIENT), mobileOf(hosts[1], 'lamaste-native-till')];
+  let busy = false;
+  lib.setNativeFilesDepsForTests({
+    root,
+    listNativeClients: async () => clients,
+    pageInputsOf: async () => {
+      if (busy) throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+      return { brand: null, language: 'en' };
+    },
+  });
+  try {
+    await lib.syncNativeAppFiles({ logger: quiet });
+    const before = {};
+    for (const host of hosts) before[host] = (await readdir(path.join(root, host))).sort();
+    assert.ok(before[hosts[0]].includes('assetlinks.json'), JSON.stringify(before));
+    assert.ok(before[hosts[0]].includes('redirect.html'));
+    busy = true;
+    await assert.rejects(lib.syncNativeAppFiles({ logger: quiet }), { code: 'SQLITE_BUSY' });
+    assert.deepEqual((await readdir(root)).sort(), [...hosts].sort());
+    for (const host of hosts) {
+      assert.deepEqual((await readdir(path.join(root, host))).sort(), before[host], host);
+    }
+    // Both hosts still render: their vhosts keep their locations.
+    for (const host of hosts) assert.notEqual(await lib.nativeHostOf(host), null, host);
   } finally {
     lib.setNativeFilesDepsForTests(null);
   }

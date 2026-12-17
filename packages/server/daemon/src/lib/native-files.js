@@ -135,31 +135,20 @@ export function nativeFilesDir(fqdn) {
 }
 
 /**
- * What the vhost of host `fqdn` serves for its native clients — the files'
- * directory (which always holds the discovery document), the mobile
- * client's redirect paths, and which association files exist — or null
- * when the host has no served client. A host whose only served client is a
- * desktop client has no redirect paths and no association files.
+ * The files a host's served clients make — its discovery document and, for
+ * a mobile client, its association files — rendered by the core's pure
+ * renderers, with the host's directory name checked. Throws when a client
+ * is one the renderers refuse: such a host serves nothing, neither files
+ * nor vhost locations ({@link nativeHostOf}), so the vhost never names a
+ * file that is not there. The redirect page is not here: it follows the
+ * domain's brand and language, read from the state database — a failure
+ * there concerns every host of the domain and is thrown by the sync.
  *
- * @param {string} fqdn
- * @returns {Promise<{ dir: string, redirectPaths: string[], appleAppSiteAssociation: boolean, assetLinks: boolean } | null>}
+ * @param {{ fqdn: string, domain: string, mobile: object | null, desktop: object | null }} host
+ * @returns {Map<string, string>}
  */
-export async function nativeHostOf(fqdn) {
-  const name = String(fqdn).toLowerCase();
-  const host = (await servedHosts()).get(name);
-  if (!host) return null;
-  const mobile = host.mobile;
-  return {
-    dir: nativeFilesDir(name),
-    redirectPaths: mobile ? [...mobile.redirectPaths] : [],
-    appleAppSiteAssociation: Boolean(mobile?.associations?.ios),
-    assetLinks:
-      Array.isArray(mobile?.associations?.android) && mobile.associations.android.length > 0,
-  };
-}
-
-/** The files of one host with a served client: name → content. */
-async function filesOf(host) {
+function clientFilesOf(host) {
+  nativeFilesDir(host.fqdn);
   const files = new Map();
   const metadata = renderProtectedResourceMetadata({
     fqdn: host.fqdn,
@@ -181,12 +170,44 @@ async function filesOf(host) {
   if (aasa) files.set(NATIVE_FILES.appleAppSiteAssociation, `${JSON.stringify(aasa)}\n`);
   const links = renderAssetLinks(client.associations);
   if (links) files.set(NATIVE_FILES.assetLinks, `${JSON.stringify(links)}\n`);
-  const { brand, language } = await pageInputs(client.domain);
-  files.set(
-    NATIVE_FILES.redirectPage,
-    renderNativeRedirectPage({ brand, language, domain: client.domain }),
-  );
   return files;
+}
+
+/** Whether a host's client files render ({@link clientFilesOf}): the one validity check of the sync and the vhost. */
+function rendersCleanly(host) {
+  try {
+    clientFilesOf(host);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What the vhost of host `fqdn` serves for its native clients — the files'
+ * directory (which always holds the discovery document), the mobile
+ * client's redirect paths, and which association files exist — or null
+ * when the host has no served client, or its clients' files cannot be
+ * rendered (the sync leaves it without files; its vhost then names none,
+ * and its bearer 401 advertises no document). A host whose only served
+ * client is a desktop client has no redirect paths and no association
+ * files.
+ *
+ * @param {string} fqdn
+ * @returns {Promise<{ dir: string, redirectPaths: string[], appleAppSiteAssociation: boolean, assetLinks: boolean } | null>}
+ */
+export async function nativeHostOf(fqdn) {
+  const name = String(fqdn).toLowerCase();
+  const host = (await servedHosts()).get(name);
+  if (!host || !rendersCleanly(host)) return null;
+  const mobile = host.mobile;
+  return {
+    dir: nativeFilesDir(name),
+    redirectPaths: mobile ? [...mobile.redirectPaths] : [],
+    appleAppSiteAssociation: Boolean(mobile?.associations?.ios),
+    assetLinks:
+      Array.isArray(mobile?.associations?.android) && mobile.associations.android.length > 0,
+  };
 }
 
 async function readIfFile(file) {
@@ -224,31 +245,39 @@ async function writeIfChanged(file, content) {
  * Bring every host's files in line with the served clients: each host's
  * files written (only those that changed), files it no longer has
  * removed, the directories of hosts without a served client removed.
- * A host whose files cannot be rendered is logged and left without files
- * (its directory removed); the others are not held up. Returns the hosts
- * whose files changed. Throws on a write failure (the callers log it; the
- * next sync tries again).
+ * A host whose clients' files cannot be rendered ({@link clientFilesOf}) is
+ * logged and left without files (its directory removed, its vhost without
+ * locations); the others are not held up. The state database is read
+ * first, outside that check: a failed read throws before anything is
+ * written or removed, so every host keeps its last good files. Returns the
+ * hosts whose files changed. Throws on a read or write failure (the callers
+ * log it; the next sync tries again).
  *
  * @param {{ logger?: import('pino').Logger }} [opts]
  * @returns {Promise<string[]>}
  */
 export async function syncNativeAppFiles({ logger } = {}) {
   const hosts = await servedHosts();
+  // The redirect pages' brand and language, once per domain, before any
+  // file is touched: a database that fails or is busy throws here.
+  const inputsOf = new Map();
+  for (const host of hosts.values()) {
+    const domain = host.mobile?.domain;
+    if (domain && !inputsOf.has(domain)) inputsOf.set(domain, await pageInputs(domain));
+  }
   const base = root();
   await mkdir(base, { recursive: true, mode: DIR_MODE });
   const changed = [];
   const keep = new Set();
   const failed = [];
   for (const host of hosts.values()) {
-    // One host whose files cannot be rendered (a client the core renderers
-    // refuse) is left without files — its directory goes below, so nothing
-    // stale is served — and every other host is still brought in line, as
-    // Authelia's rendering skips an invalid client.
-    let dir;
+    // A host whose clients the core renderers refuse is left without files —
+    // its directory goes below, so nothing stale is served — and every
+    // other host is still brought in line, as Authelia's rendering skips an
+    // invalid client. Only the pure renderers are inside this check.
     let files;
     try {
-      dir = nativeFilesDir(host.fqdn);
-      files = await filesOf(host);
+      files = clientFilesOf(host);
     } catch (err) {
       failed.push(host.fqdn);
       logger?.error(
@@ -257,6 +286,14 @@ export async function syncNativeAppFiles({ logger } = {}) {
       );
       continue;
     }
+    if (host.mobile) {
+      const { brand, language } = inputsOf.get(host.mobile.domain);
+      files.set(
+        NATIVE_FILES.redirectPage,
+        renderNativeRedirectPage({ brand, language, domain: host.mobile.domain }),
+      );
+    }
+    const dir = nativeFilesDir(host.fqdn);
     keep.add(path.basename(dir));
     await mkdir(dir, { recursive: true, mode: DIR_MODE });
     let touched = false;
