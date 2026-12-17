@@ -680,7 +680,10 @@ test('a host whose only client is a desktop client serves its discovery document
     const hostDir = path.join(root, fqdn);
     assert.deepEqual(await readdir(root), [fqdn]);
     // The document alone: no association file, no redirect page.
-    assert.deepEqual(await readdir(hostDir), ['oauth-protected-resource.json']);
+    assert.deepEqual((await readdir(hostDir)).sort(), [
+      'native-host.json',
+      'oauth-protected-resource.json',
+    ]);
     const file = path.join(hostDir, 'oauth-protected-resource.json');
     const text = await readFile(file, 'utf-8');
     assert.equal(
@@ -726,6 +729,7 @@ test('a host whose only client is a desktop client serves its discovery document
     clients = [desktopOnly, mobile];
     assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), [fqdn]);
     assert.deepEqual((await readdir(hostDir)).sort(), [
+      'native-host.json',
       'oauth-protected-resource.json',
       'redirect.html',
     ]);
@@ -756,7 +760,11 @@ test('a host whose only client is a desktop client serves its discovery document
     ]) {
       clients = [desktopOnly];
       await lib.syncNativeAppFiles({ logger: quiet });
-      assert.deepEqual(await readdir(hostDir), ['oauth-protected-resource.json'], why);
+      assert.deepEqual(
+        (await readdir(hostDir)).sort(),
+        ['native-host.json', 'oauth-protected-resource.json'],
+        why,
+      );
       clients = next;
       assert.deepEqual(await lib.syncNativeAppFiles({ logger: quiet }), [fqdn], why);
       assert.deepEqual(await readdir(root), [], why);
@@ -797,7 +805,10 @@ test('a host whose files cannot be rendered serves none, and holds up no other h
     clients = [desktopOf(good, DESK), desktopOf(bad, 'not-a-native-client')];
     assert.deepEqual(await lib.syncNativeAppFiles({ logger }), [bad]);
     assert.deepEqual(await readdir(root), [good]);
-    assert.deepEqual(await readdir(path.join(root, good)), ['oauth-protected-resource.json']);
+    assert.deepEqual((await readdir(path.join(root, good))).sort(), [
+      'native-host.json',
+      'oauth-protected-resource.json',
+    ]);
     assert.ok(
       errors.some(([obj]) => obj.host === bad),
       'the host that failed is logged by name',
@@ -862,7 +873,7 @@ test('a state database that fails while files are synced removes nothing: every 
   }
 });
 
-test('a client change whose files sync fails leaves its host’s vhost as it was until a sync succeeds', async () => {
+test('a client change whose files sync fails rewrites its host’s vhost at once, and again after a good sync', async () => {
   const rewrites = [];
   let failRewrite = false;
   lib.setNativeHostVhostRefreshForTests(async (host) => {
@@ -882,7 +893,7 @@ test('a client change whose files sync fails leaves its host’s vhost as it was
     assert.equal(enabled.statusCode, 200, enabled.body);
     const { hostKind, hostId } = enabled.json().client;
     const host = `${hostKind}:${hostId}`;
-    assert.deepEqual(rewrites, [host], 'a successful sync rewrites the vhost at once');
+    await lib.nativeTick(quiet);
 
     rewrites.length = 0;
     busy = true;
@@ -890,11 +901,12 @@ test('a client change whose files sync fails leaves its host’s vhost as it was
     assert.equal(changed.statusCode, 200, changed.body);
     const warning = changed.json().warnings?.find((w) => w.step === 'files');
     assert.ok(warning, changed.body);
-    assert.match(warning.message, /vhost is left as it was/);
-    assert.ok(!changed.json().warnings.some((w) => w.step === 'vhost'));
-    assert.deepEqual(rewrites, [], 'no vhost rewritten after a failed sync');
+    assert.match(warning.message, /keeps serving its last files/);
+    // Rewritten at once all the same: the backend guard never waits for files.
+    assert.deepEqual(rewrites, [host]);
 
-    // The tick's sync fails too: still nothing rewritten.
+    // The tick's sync fails too: nothing rewritten.
+    rewrites.length = 0;
     await lib.nativeTick(quiet);
     assert.deepEqual(rewrites, []);
 
@@ -913,6 +925,117 @@ test('a client change whose files sync fails leaves its host’s vhost as it was
   } finally {
     lib.setNativeFilesDepsForTests(null);
     lib.setNativeHostVhostRefreshForTests(null);
+  }
+});
+
+test('a vhost names only the files a sync wrote: the guard at once, the locations from disk', async () => {
+  const { renderTunnelVhost } = await import('../src/lib/nginx.js');
+  const { existsSync, unlinkSync } = await import('node:fs');
+  const root = path.join(dir, 'native-snapshot');
+  const SERVED_ROOT = '/var/www/lamaste/native';
+  const pos = `pos.${D}`;
+  const till = `till.${D}`;
+  const mobileOf = (fqdn, clientId) => ({
+    clientId,
+    kind: 'mobile',
+    fqdn,
+    domain: D,
+    served: true,
+    redirectPaths: ['/oauth/callback'],
+    loopbackPaths: [],
+    associations: {
+      ios: { teamId: 'ABCDE12345', bundleIds: ['com.example.app'] },
+      android: [
+        {
+          packageName: 'com.example.app',
+          sha256CertFingerprints: [Array.from({ length: 32 }, () => 'AB').join(':')],
+        },
+      ],
+    },
+  });
+  // What the panel renders for a tunnel host, as tunnel-deps.js does — the
+  // files' directory shown under the web root nginx is given.
+  const render = async (fqdn) => {
+    const native = await lib.nativeHostOf(fqdn);
+    return renderTunnelVhost('authenticated', fqdn, D, 8080, undefined, {
+      userSurface: [{ route: 'shop', maxBodySizeMb: 10 }],
+      native: native && { ...native, dir: `${SERVED_ROOT}/${fqdn}` },
+      nativeGuard: await lib.nativeGuardOf(fqdn),
+    }).config;
+  };
+  // Every file the vhost names exists in the panel's directory.
+  const assertNamesOnlyFiles = (config, why) => {
+    const named = [...config.matchAll(/alias (\S+);/g)]
+      .map((m) => m[1])
+      .filter((p) => p.startsWith(`${SERVED_ROOT}/`));
+    for (const file of named) {
+      assert.ok(existsSync(path.join(root, file.slice(SERVED_ROOT.length + 1))), `${why}: ${file}`);
+    }
+    return named.length;
+  };
+  const GUARD = 'proxy_set_header Authorization "";';
+  let clients = [mobileOf(till, 'lamaste-native-till')];
+  let busy = false;
+  lib.setNativeFilesDepsForTests({
+    root,
+    listNativeClients: async () => clients,
+    pageInputsOf: async () => {
+      if (busy) throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+      return { brand: null, language: 'en' };
+    },
+  });
+  try {
+    await lib.syncNativeAppFiles({ logger: quiet });
+
+    // Created while the sync fails: the guard at once, no native location,
+    // no resource_metadata — nothing of it is on disk yet.
+    clients = [mobileOf(till, 'lamaste-native-till'), mobileOf(pos, CLIENT)];
+    busy = true;
+    await assert.rejects(lib.syncNativeAppFiles({ logger: quiet }), { code: 'SQLITE_BUSY' });
+    let config = await render(pos);
+    assert.ok(config.includes(GUARD), 'the guard does not wait for the files');
+    assert.equal(assertNamesOnlyFiles(config, 'created, sync failed'), 0);
+    assert.ok(!config.includes('oauth-protected-resource'), 'no document, none advertised');
+    // A good sync: every location, each naming a file on disk.
+    busy = false;
+    assert.ok((await lib.syncNativeAppFiles({ logger: quiet })).includes(pos));
+    config = await render(pos);
+    assert.equal(assertNamesOnlyFiles(config, 'synced'), 4, config);
+    assert.ok(config.includes('location = /oauth/callback'));
+    assert.ok(config.includes('resource_metadata='));
+    assert.ok(config.includes(GUARD));
+
+    // Deleted while the sync fails: the host keeps its last files and its
+    // locations — the redirect paths from its record, not from the clients.
+    clients = [mobileOf(till, 'lamaste-native-till')];
+    busy = true;
+    await assert.rejects(lib.syncNativeAppFiles({ logger: quiet }), { code: 'SQLITE_BUSY' });
+    config = await render(pos);
+    assert.equal(assertNamesOnlyFiles(config, 'deleted, sync failed'), 4);
+    assert.ok(config.includes('location = /oauth/callback'));
+    // A good sync removes them; the vhost then names none.
+    busy = false;
+    assert.ok((await lib.syncNativeAppFiles({ logger: quiet })).includes(pos));
+    assert.equal(await lib.nativeHostOf(pos), null);
+    config = await render(pos);
+    assert.equal(assertNamesOnlyFiles(config, 'deleted, synced'), 0);
+    assert.ok(!config.includes('resource_metadata='));
+
+    // Whatever renders it (the start-up reconcile included), a file gone
+    // from disk is named by no location.
+    unlinkSync(path.join(root, till, 'assetlinks.json'));
+    config = await render(till);
+    assert.equal(assertNamesOnlyFiles(config, 'a file gone'), 3);
+    assert.ok(!config.includes('assetlinks.json'));
+    // A directory a panel before the record wrote: the redirect paths come
+    // from the clients, only while its redirect page is there.
+    unlinkSync(path.join(root, till, 'native-host.json'));
+    assert.deepEqual((await lib.nativeHostOf(till)).redirectPaths, ['/oauth/callback']);
+    unlinkSync(path.join(root, till, 'redirect.html'));
+    assert.deepEqual((await lib.nativeHostOf(till)).redirectPaths, []);
+    assertNamesOnlyFiles(await render(till), 'no redirect page');
+  } finally {
+    lib.setNativeFilesDepsForTests(null);
   }
 });
 
@@ -1570,6 +1693,7 @@ test('a served client’s host gets its association files and redirect page — 
   assert.deepEqual((await readdir(dirOf)).sort(), [
     'apple-app-site-association',
     'assetlinks.json',
+    'native-host.json',
     'oauth-protected-resource.json',
     'redirect.html',
   ]);
@@ -1612,6 +1736,7 @@ test('a served client’s host gets its association files and redirect page — 
   });
   assert.deepEqual((await readdir(dirOf)).sort(), [
     'apple-app-site-association',
+    'native-host.json',
     'oauth-protected-resource.json',
     'redirect.html',
   ]);

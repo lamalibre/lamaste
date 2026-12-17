@@ -111,10 +111,19 @@ person has signed in).
   shape; the bearer `401`'s `WWW-Authenticate` gains `resource_metadata` only on hosts with a served client
   (`bearerChallenge`, the hostname checked literal before it is written inside single quotes). Hosts without one
   render byte for byte as before — `nginx-vhosts.test.js` pins five such renderings by SHA-256.
-- A host whose clients the pure renderers refuse (`clientFilesOf`) is logged and left without files, and
-  `nativeHostOf` applies the same check, so its vhost has no locations and its `401` no `resource_metadata`; the
-  redirect page is rendered first, once per domain from the state database (its brand and language), outside that
-  check, so a failing read throws and every host keeps its last good files. A client change rewrites its host's
-  vhost only after the sync succeeded; when it fails, the vhost is left as it was (it matches the files the host
-  kept) and the minute tick rewrites it after its own sync succeeds (`refreshHeldNativeHostVhosts`). `lamaste-priv`
+- A host whose clients the pure renderers refuse (`clientFilesOf`) is logged and left without files, so its vhost
+  has no locations and its `401` no `resource_metadata`. The redirect page is rendered first, once per domain from
+  the state database (its brand and language), outside that check, so a failing read throws and every host keeps
+  its last good files.
+- **A vhost names only files on disk.** Each host's directory also holds `native-host.json` (never served): what
+  the last successful sync wrote — its redirect paths and files — written after the files and before stale ones
+  are removed; one sync runs at a time. `nativeHostOf` renders the native locations and `resource_metadata` from
+  that record and the files present at render time, never from the live clients, so every render — a client
+  change, the minute tick, the start-up reconcile (which runs before the first sync), an unrelated site or tunnel
+  edit — names only files that exist. A directory written before the record takes its redirect paths from the
+  clients, still only while `redirect.html` exists. The backend guard (`Authorization` cleared, `WWW-Authenticate`
+  hidden) follows the clients alone (`nativeGuardOf`), so a client change rewrites its host's vhost at once even
+  when the sync failed: the guard takes effect, the locations stay those of the files kept. Such a host, and any
+  whose rewrite failed, is rewritten after the next sync that succeeds, and the minute tick rewrites every host
+  whose files its sync changed (`refreshNativeHostVhostsAfterSync`). `lamaste-priv`
   needed no change; its tests cover the location and the header.

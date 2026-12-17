@@ -285,14 +285,17 @@ export async function writeNativeAppsProjection(served) {
  * Render Authelia and Gatekeeper's projection again, then what the hosts
  * serve: the discovery documents, app association files and redirect pages
  * (`native-files.js`), and then the vhosts of `hosts` — the hosts whose
- * client changed (best effort; warnings).
+ * client changed — and of every host whose files the sync changed (best
+ * effort; warnings).
  *
- * A host's vhost names the files the sync writes, so it is rewritten only
- * after the sync has written them. When the sync fails, the vhosts of
- * `hosts` are left as they were — they still match the files the host
- * kept — and are held until a later sync succeeds (the native tick's,
- * within a minute, {@link refreshHeldNativeHostVhosts}); so is a vhost
- * whose rewrite failed.
+ * A vhost names only the files a sync wrote and that are on disk
+ * (`native-files.js` `nativeHostOf`), and keeps `Authorization` from the
+ * backend whenever the host has a native client (`nativeGuardOf`, from the
+ * clients alone). So the vhosts of `hosts` are rewritten even when the
+ * sync failed: the guard takes effect at once, and the native locations
+ * stay those of the files the host kept. Those hosts are then held, with
+ * any whose rewrite failed, and rewritten after the next sync that
+ * succeeds ({@link refreshNativeHostVhostsAfterSync}, the native tick's).
  *
  * @param {import('pino').Logger | undefined} logger
  * @param {ReadonlyArray<{ kind: 'site' | 'tunnel', id: string }>} [hosts]
@@ -309,41 +312,37 @@ async function syncProviders(logger, hosts = []) {
       message: `Authelia's OIDC clients were not rendered (${err.message}); the panel renders them again within a minute`,
     });
   }
+  let changed = [];
+  let synced = true;
   try {
     const { syncNativeAppFiles } = await import('./native-files.js');
-    await syncNativeAppFiles({ logger });
+    changed = await syncNativeAppFiles({ logger });
   } catch (err) {
-    for (const host of hosts) holdHostVhost(host);
+    synced = false;
     logger?.warn({ err: err.message }, 'Native app files were not written');
     warnings.push({
       step: 'files',
-      message: `The hosts' native app files (discovery document, association files) were not written (${err.message}); the host's vhost is left as it was, and the panel writes both again within a minute`,
+      message: `The hosts' native app files (discovery document, association files) were not written (${err.message}); the host keeps serving its last files, and the panel writes them again within a minute`,
     });
-    return warnings;
   }
-  for (const host of hosts) {
-    try {
-      await refreshHostVhost(host, logger);
-      heldVhosts.delete(heldKey(host));
-    } catch (err) {
-      holdHostVhost(host);
-      logger?.warn(
-        { err: err.message, host },
-        'The vhost of a native client’s host was not rewritten',
-      );
-      warnings.push({
-        step: 'vhost',
-        message: `The host's vhost was not rewritten (${err.message}); the panel rewrites it within a minute`,
-      });
-    }
+  const failed = await refreshHostVhosts([...hosts, ...(await hostsOfFqdns(changed))], logger);
+  // Rewritten from the files the hosts kept: rewritten again once a sync
+  // has written theirs.
+  if (!synced) for (const host of hosts) holdHostVhost(host);
+  if (failed > 0) {
+    warnings.push({
+      step: 'vhost',
+      message: `${failed === 1 ? "A host's vhost was" : `${failed} hosts' vhosts were`} not rewritten; the panel rewrites ${failed === 1 ? 'it' : 'them'} within a minute`,
+    });
   }
   return warnings;
 }
 
 /**
- * The hosts whose vhost waits for a successful files sync (in memory: the
- * panel's start rewrites every vhost — `vhost-reconcile.js` — after its
- * first sync).
+ * The hosts whose vhost is rewritten after the next sync that succeeds: a
+ * change's hosts when its sync failed, and any whose rewrite failed (in
+ * memory: the panel's start rewrites every vhost — `vhost-reconcile.js` —
+ * from the files on disk).
  *
  * @type {Map<string, { kind: 'site' | 'tunnel', id: string }>}
  */
@@ -356,29 +355,65 @@ function holdHostVhost(host) {
 }
 
 /**
- * Rewrite the vhosts held back by {@link syncProviders}. Called by the
- * native tick right after a files sync succeeded, so each vhost names the
- * files just written. A vhost whose rewrite fails stays held for the next
- * tick.
+ * Rewrite each of `hosts`' vhosts once; one that fails is held. Returns how
+ * many failed.
  *
+ * @param {ReadonlyArray<{ kind: 'site' | 'tunnel', id: string }>} hosts
  * @param {import('pino').Logger | undefined} logger
- * @returns {Promise<number>} how many were rewritten
  */
-export async function refreshHeldNativeHostVhosts(logger) {
-  let rewritten = 0;
-  for (const [key, host] of [...heldVhosts]) {
+async function refreshHostVhosts(hosts, logger) {
+  const unique = new Map(hosts.map((h) => [heldKey(h), h]));
+  let failed = 0;
+  for (const [key, host] of unique) {
     try {
       await refreshHostVhost(host, logger);
       heldVhosts.delete(key);
-      rewritten += 1;
     } catch (err) {
+      holdHostVhost(host);
+      failed += 1;
       logger?.warn(
         { err: err.message, host },
         'The vhost of a native client’s host was not rewritten',
       );
     }
   }
-  return rewritten;
+  return failed;
+}
+
+/**
+ * The application hosts named `fqdns` (a plugin-owned site or a tunnel);
+ * a name no host has any more is skipped — its vhost went with it.
+ *
+ * @param {readonly string[]} fqdns
+ * @returns {Promise<Array<{ kind: 'site' | 'tunnel', id: string }>>}
+ */
+async function hostsOfFqdns(fqdns) {
+  if (fqdns.length === 0) return [];
+  const names = new Set(fqdns.map((f) => String(f).toLowerCase()));
+  const out = [];
+  for (const site of await readSites()) {
+    if (names.has(String(site.fqdn).toLowerCase())) out.push({ kind: 'site', id: site.id });
+  }
+  for (const tunnel of await readTunnels()) {
+    if (tunnel.fqdn && names.has(String(tunnel.fqdn).toLowerCase())) {
+      out.push({ kind: 'tunnel', id: tunnel.id });
+    }
+  }
+  return out;
+}
+
+/**
+ * After a files sync that succeeded (the native tick's): rewrite the vhosts
+ * of the hosts whose files it changed — a host change the tick noticed, a
+ * client whose files a failed sync had left behind — and of the held ones.
+ * A rewrite that fails stays held for the next tick.
+ *
+ * @param {readonly string[]} changed the hosts whose files the sync changed
+ * @param {import('pino').Logger | undefined} logger
+ * @returns {Promise<number>} how many rewrites failed
+ */
+export async function refreshNativeHostVhostsAfterSync(changed, logger) {
+  return refreshHostVhosts([...heldVhosts.values(), ...(await hostsOfFqdns(changed))], logger);
 }
 
 /**
