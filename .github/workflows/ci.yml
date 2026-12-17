@@ -66,6 +66,10 @@ jobs:
 
       - name: Run every workspace's tests
         run: npm test
+        env:
+          # The agent panel unit's sandbox test (systemd-run, sudo) must run
+          # here, not skip.
+          LAMASTE_REQUIRE_UNIT_SANDBOX_TEST: '1'
 
   # Lamaste's clients verify the panel inside the TLS handshake, before they
   # present a client certificate. Which curl and OpenSSL a runner has decides

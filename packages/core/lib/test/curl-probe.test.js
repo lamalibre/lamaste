@@ -13,12 +13,16 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lutimesSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -269,10 +273,16 @@ const dir = mkdtempSync(path.join(tmpdir(), 'curl-probe-'));
  *   and behaves as strict over TLS 1.2 (a first TLS 1.3-only connection
  *   fails there);
  * - `never`: exits 60 without connecting.
+ * - `blind`: as `never` in the probe's runs (exits 60 without a handshake),
+ *   but connects to Linux's shared-object read like any curl.
  * - `hold`: connects to the listener through a process that holds the
  *   connection open, sending nothing, for 15 s, and exits 0 itself.
  * - `forged`: offers protocol names with line breaks in them, writing
  *   lines of its own into the listener's trace, and presents no certificate.
+ * - `lock<N>`: as strict, and once only (a `<file>.locked` marker), as its
+ *   Nth probe run ends, makes the probe's working directory read-only
+ *   (0500): the next run's own files cannot be written. `<mode>+lock<N>`:
+ *   `<mode>`'s behaviour, and the same lock.
  */
 function standInCurl(mode, first = 'curl 8.18.0 (x) libcurl/8.18.0 OpenSSL/3.5.5') {
   const file = path.join(dir, `curl-${mode}-${Math.random().toString(16).slice(2)}`);
@@ -284,8 +294,20 @@ const tls = require('node:tls');
 const args = process.argv.slice(2);
 if (args[0] === '-V') { console.log(${JSON.stringify(first)}); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(`${file}.calls`)}, JSON.stringify(args) + '\\n');
-const mode = ${JSON.stringify(mode)};
+const lockAt = /(?:^|\\+)lock(\\d+)$/.exec(${JSON.stringify(mode)})?.[1];
+const base = ${JSON.stringify(mode)}.split('+')[0];
+const mode = base.startsWith('lock') ? 'strict' : base;
+if (lockAt !== undefined && args.includes('--cacert')) {
+  const runs = fs.readFileSync(${JSON.stringify(`${file}.calls`)}, 'utf8').split('\\n')
+    .filter((line) => line.includes('--cacert')).length;
+  const marker = ${JSON.stringify(`${file}.locked`)};
+  if (runs === Number(lockAt) && !fs.existsSync(marker)) {
+    const dir = require('node:path').dirname(args[args.indexOf('--cert') + 1]);
+    process.on('exit', () => { fs.writeFileSync(marker, dir); fs.chmodSync(dir, 0o500); });
+  }
+}
 if (mode === 'never') process.exit(60);
+if (mode === 'blind' && args.includes('--cacert')) process.exit(60);
 if (mode === 'hold' && args.includes('--cacert')) {
   // Hands a connection to the listener over to a process of its own that
   // holds it open and sends nothing: it outlives the probe's budget, exits
@@ -487,7 +509,7 @@ test('a client that writes lines into the trace through its protocol names fails
   }
 });
 
-test('a listener on a Node before 20.4 refuses to run: the probe fails, never degrades', async () => {
+test('a listener on a Node before 20.4 refuses to run: an environment problem, refused, never degraded', async () => {
   const older = listenerFor(
     () => true,
     (source) => source.replace("process.versions.node.split('.')", "'20.3.1'.split('.')"),
@@ -496,9 +518,11 @@ test('a listener on a Node before 20.4 refuses to run: the probe fails, never de
     timeoutMs: NO_HANG_MS,
     listenerFor: older,
   });
-  assert.equal(result.problem, 'probe_failed');
+  assert.equal(result.problem, 'probe_environment');
+  assert.match(result.refusal, /not a finding about curl/);
   for (const outcome of result.outcomes) {
     assert.match(outcome.failure, /NODE_BEFORE_20_4/);
+    assert.equal(outcome.environment, true);
   }
 });
 
@@ -797,3 +821,250 @@ test("this machine's curl: the verdict CI expects of this runner", async (t) => 
   else if (expected === 'refuse') assert.equal(result.problem, 'certificate_presented');
   else assert.ok(expected === undefined, 'LAMASTE_EXPECT_CURL_PROBE is pass or refuse');
 });
+
+// ---------------------------------------------------------------------------
+// Where the probe works: the caller's state directory, not the system's tmp
+// ---------------------------------------------------------------------------
+
+const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+/** Run `fn` with the system's temporary directory (TMPDIR) read-only. */
+async function withReadOnlyTmp(fn) {
+  const ro = mkdtempSync(path.join(tmpdir(), 'read-only-tmp-'));
+  chmodSync(ro, 0o500);
+  const saved = process.env['TMPDIR'];
+  process.env['TMPDIR'] = ro;
+  try {
+    return await fn(ro);
+  } finally {
+    if (saved === undefined) delete process.env['TMPDIR'];
+    else process.env['TMPDIR'] = saved;
+    chmodSync(ro, 0o700);
+  }
+}
+
+test(
+  'with a state directory the probe needs no writable temporary directory, and leaves only its verdict',
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    const strict = standInCurl('strict');
+    const state = path.join(mkdtempSync(path.join(tmpdir(), 'curl-state-')), 'state');
+    resetCurlTlsVerdicts();
+    await withReadOnlyTmp(async (ro) => {
+      assert.equal(tmpdir(), ro);
+      // Made 0700 when missing; the probe's working directory inside it, removed after.
+      await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
+      assert.equal(statSync(state).mode & 0o777, 0o700);
+      assert.deepEqual(readdirSync(state), ['curl-verdicts.json']);
+      assert.equal(callsOf(strict), PER_PROBE);
+      // probeCurl (curl-check) with the same directory.
+      const checked = await probeCurl(strict, { timeoutMs: NO_HANG_MS, workDir: state });
+      assert.equal(checked.problem, null, checked.refusal ?? '');
+      assert.deepEqual(readdirSync(state), ['curl-verdicts.json']);
+      // Without one, the probe needs the temporary directory: refused, as an
+      // environment problem.
+      const without = await probeCurl(strict, { timeoutMs: NO_HANG_MS });
+      assert.equal(without.problem, 'probe_environment');
+    });
+  },
+);
+
+test(
+  'a probe its environment keeps from running is refused saying so, never as an unsafe curl, and not kept',
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    const strict = standInCurl('strict');
+    const parent = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+    const state = path.join(parent, 'state');
+    chmodSync(parent, 0o500);
+    resetCurlTlsVerdicts();
+    try {
+      const result = await probeCurl(strict, { timeoutMs: NO_HANG_MS, workDir: state });
+      assert.equal(result.problem, 'probe_environment');
+      assert.match(
+        result.refusal ?? '',
+        /^Could not run the check of .* its working directory could not be made in /,
+      );
+      assert.match(result.refusal ?? '', /EACCES/);
+      assert.match(result.refusal ?? '', /not a finding about curl/);
+      assert.doesNotMatch(
+        result.refusal ?? '',
+        /presented a client certificate|Put a curl that verifies/,
+      );
+      // No probe run reached a listener (on Linux the binary's identity is
+      // read first, by a run without --cacert).
+      assert.deepEqual(
+        argsOf(strict).filter((args) => args.includes('--cacert')),
+        [],
+        'curl was never run against a listener',
+      );
+
+      await assert.rejects(
+        assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS }),
+        (err) =>
+          err instanceof CurlTlsRefusedError &&
+          /not a finding about curl/.test(err.message) &&
+          !/presented a client certificate/.test(err.message),
+      );
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+    // Not kept, in memory or on disk: once the directory can be made, checked again.
+    await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
+    // Two verify runs and two control runs, each with --cacert.
+    assert.equal(argsOf(strict).filter((args) => args.includes('--cacert')).length, 4);
+  },
+);
+
+test('probe directories a crash left are swept: only old ones, only real directories', async () => {
+  const strict = standInCurl('strict');
+  const state = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+  const old = path.join(state, '.curl-probe-old');
+  const young = path.join(state, '.curl-probe-young');
+  const elsewhere = mkdtempSync(path.join(tmpdir(), 'not-a-probe-'));
+  const link = path.join(state, '.curl-probe-link');
+  mkdirSync(old);
+  writeFileSync(path.join(old, 'client.key'), 'left behind');
+  mkdirSync(young);
+  symlinkSync(elsewhere, link);
+  const longAgo = new Date(Date.now() - 20 * 60 * 1000);
+  utimesSync(old, longAgo, longAgo);
+  utimesSync(elsewhere, longAgo, longAgo);
+  lutimesSync(link, longAgo, longAgo);
+  resetCurlTlsVerdicts();
+  await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
+  assert.deepEqual(readdirSync(state).sort(), [
+    '.curl-probe-link',
+    '.curl-probe-young',
+    'curl-verdicts.json',
+  ]);
+  assert.ok(existsSync(elsewhere), 'a link is never followed');
+});
+
+// ---------------------------------------------------------------------------
+// A run that cannot take place: an environment problem, refused, not kept
+// ---------------------------------------------------------------------------
+
+/** The arguments of each probe run (with --cacert) a stand-in recorded. */
+const probeRunsOf = (file) => argsOf(file).filter((args) => args.includes('--cacert'));
+
+test('a listener that ends before it listens: probe_environment, curl never run against it', async () => {
+  const strict = standInCurl('strict');
+  const ends = listenerFor(isVerify13, (source) => `process.exit(9);\n${source}`);
+  const result = await probeCurlWithListener(strict, { timeoutMs: NO_HANG_MS, listenerFor: ends });
+  assert.equal(result.problem, 'probe_environment', JSON.stringify(result.outcomes));
+  assert.match(result.refusal, /the listener ended before listening/);
+  const run = result.outcomes.find((o) => isVerify13(o.kind, o.protocol));
+  assert.equal(run.environment, true);
+  assert.equal(run.curlExit, null);
+  assert.equal(probeRunsOf(strict).length, 3, 'the other three runs only');
+});
+
+test('a listener that does not listen in time: probe_environment', async () => {
+  const strict = standInCurl('strict');
+  const silent = listenerFor(isVerify13, (source) =>
+    source.replace("server.listen(0, '127.0.0.1',", "if (false) server.listen(0, '127.0.0.1',"),
+  );
+  const result = await probeCurlWithListener(strict, { timeoutMs: 1500, listenerFor: silent });
+  assert.equal(result.problem, 'probe_environment', JSON.stringify(result.outcomes));
+  assert.match(result.refusal, /the listener did not start/);
+});
+
+test(
+  "a run's own files that cannot be written — the listener's trace, the control run's CA — are probe_environment, never cached",
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    // lock1: the directory turns read-only as the TLS 1.2 verify run ends,
+    // so the TLS 1.3 verify run's trace file cannot be made. lock2: as the
+    // TLS 1.3 verify run ends, so the first control run's CA cannot be written.
+    for (const [mode, where] of [
+      ['lock1', /making the listener's trace file in .*: EACCES/],
+      ['lock2', /writing the control run's CA in .*: EACCES/],
+    ]) {
+      const curl = standInCurl(mode);
+      const state = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+      resetCurlTlsVerdicts();
+      try {
+        await assert.rejects(
+          assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS }),
+          (err) =>
+            err instanceof CurlTlsRefusedError &&
+            where.test(err.message) &&
+            /not a finding about curl/.test(err.message),
+          mode,
+        );
+      } finally {
+        const locked = `${curl}.locked`;
+        if (existsSync(locked)) chmodSync(readFileSync(locked, 'utf8'), 0o700);
+      }
+      assert.ok(existsSync(`${curl}.locked`), `${mode}: the lock was taken`);
+      const runsBefore = probeRunsOf(curl).length;
+      assert.ok(
+        !existsSync(path.join(state, 'curl-verdicts.json')),
+        `${mode}: nothing kept on disk`,
+      );
+      // Not kept in memory either: the next call probes again, and passes.
+      await assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS });
+      assert.equal(probeRunsOf(curl).length, runsBefore + 4, mode);
+    }
+  },
+);
+
+test(
+  'a definite finding stands when a later run cannot take place, and is kept as such: certificate_presented, no_handshake, unexpected_exit',
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    const said = (problem) =>
+      problem === 'certificate_presented'
+        ? /presented a client certificate to a server it could not verify/
+        : new RegExp(`\\(${problem}`);
+    for (const [mode, problem] of [
+      // Presents its certificate in the first run (TLS 1.2), then the
+      // directory turns read-only.
+      ['leaky+lock1', 'certificate_presented'],
+      // Exits 60 without a handshake in the first run.
+      ['blind+lock1', 'no_handshake'],
+      // Exits 35 where it should exit 60, in both verify runs; the first
+      // control run's files then cannot be written.
+      ['exit35+lock2', 'unexpected_exit'],
+    ]) {
+      const curl = standInCurl(mode);
+      const state = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+      resetCurlTlsVerdicts();
+      try {
+        await assert.rejects(
+          assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS }),
+          (err) =>
+            err instanceof CurlTlsRefusedError &&
+            said(problem).test(err.message) &&
+            !/not a finding about curl/.test(err.message),
+          mode,
+        );
+      } finally {
+        const locked = `${curl}.locked`;
+        if (existsSync(locked)) chmodSync(readFileSync(locked, 'utf8'), 0o700);
+      }
+      assert.ok(existsSync(`${curl}.locked`), `${mode}: the lock was taken`);
+      // Kept as the gate keeps that finding when every run took place: a
+      // certificate presented on disk too, the others in memory only.
+      const file = path.join(state, 'curl-verdicts.json');
+      if (problem === 'certificate_presented') {
+        const refusals = Object.values(JSON.parse(readFileSync(file, 'utf8')).entries).map(
+          (e) => e.refusal,
+        );
+        assert.equal(refusals.length, 1, mode);
+        assert.match(refusals[0], said(problem), mode);
+      } else {
+        assert.equal(existsSync(file), false, mode);
+      }
+      // And in memory: the next call refuses without probing again.
+      const runsBefore = probeRunsOf(curl).length;
+      await assert.rejects(
+        assertCurlVerifiesInHandshake(curl, { stateDir: state, timeoutMs: NO_HANG_MS }),
+        (err) => err instanceof CurlTlsRefusedError && said(problem).test(err.message),
+        mode,
+      );
+      assert.equal(probeRunsOf(curl).length, runsBefore, `${mode}: no probe again`);
+    }
+  },
+);

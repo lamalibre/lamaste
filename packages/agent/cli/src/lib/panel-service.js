@@ -8,7 +8,8 @@
  * needed by the CLI panel command.
  */
 
-import { writeFile, rename, mkdir, unlink, access, readFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { writeFile, rename, mkdir, unlink, access, readFile, rm, lstat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { execa } from 'execa';
@@ -24,6 +25,7 @@ import {
   agentLogsDir,
   agentDataDir,
   runUserSystemctl,
+  restartPanelService,
 } from '@lamalibre/lamaste/agent';
 
 /**
@@ -107,6 +109,8 @@ export async function removePanelServiceConfig(label) {
     if (err.code !== 'ENOENT') throw err;
   }
   if (!isDarwin()) {
+    // A refresh's steps still owed are owed to a unit that is gone.
+    await rm(panelUnitPendingPath(label), { force: true });
     try {
       await runUserSystemctl(['daemon-reload']);
     } catch {
@@ -192,16 +196,101 @@ async function writePanelPlist(content, label) {
  * even with lingering. default.target is what a user manager reaches.
  */
 const PANEL_UNIT_INSTALL_TARGET = 'default.target';
-const LEGACY_INSTALL_LINE = 'WantedBy=multi-user.target';
+
+/**
+ * The panel unit's sandbox. `ProtectSystem=strict` makes every path
+ * read-only except those named in `ReadWritePaths`: the agent's logs
+ * directory (stdout/stderr) and its data directory
+ * (`~/.lamalibre/lamaste/agents/<label>`: config, plugins, curl configs,
+ * the curl verdicts and the curl probe's working directory — core
+ * `assertCurlVerifiesInHandshake` with that directory as `stateDir`).
+ * `PrivateTmp=yes` gives the daemon a /tmp of its own, empty and not shared
+ * with other processes; nothing the daemon needs lives there.
+ *
+ * @param {string} label
+ * @returns {string[]}
+ */
+export function panelUnitSandbox(label) {
+  return [
+    'NoNewPrivileges=true',
+    'ProtectSystem=strict',
+    'PrivateTmp=yes',
+    `ReadWritePaths=${agentLogsDir(label)} ${agentDataDir(label)}`,
+  ];
+}
+
+/** @param {string} s */
+const systemdQuote = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+
+/**
+ * The arguments of an `ExecStart=` line written by {@link generatePanelSystemdUnit}
+ * (each one double-quoted), or null when the line is not of that shape.
+ *
+ * @param {string} line
+ * @returns {string[] | null}
+ */
+function parseQuotedExecStart(line) {
+  const rest = line.slice('ExecStart='.length);
+  const args = [];
+  const re = /\s*"((?:[^"\\]|\\.)*)"/y;
+  let at = 0;
+  while (at < rest.length) {
+    re.lastIndex = at;
+    const m = re.exec(rest);
+    if (!m) return rest.slice(at).trim() === '' ? args : null;
+    args.push(m[1].replace(/\\(.)/g, '$1'));
+    at = re.lastIndex;
+  }
+  return args;
+}
+
+/**
+ * The agentd path and port a panel unit runs, read from its `ExecStart=`.
+ *
+ * @param {string} content
+ * @param {string} label
+ * @returns {{ agentdPath: string, port: number } | null}
+ */
+export function panelUnitInvocation(content, label) {
+  const line = content.split('\n').find((l) => l.startsWith('ExecStart='));
+  if (!line) return null;
+  const args = parseQuotedExecStart(line);
+  if (!args || args.length !== 5) return null;
+  const [agentdPath, labelFlag, unitLabel, portFlag, portText] = args;
+  if (labelFlag !== '--label' || unitLabel !== label || portFlag !== '--port') return null;
+  if (!agentdPath || !path.isAbsolute(agentdPath)) return null;
+  if (!/^\d{1,5}$/.test(portText ?? '')) return null;
+  const port = Number(portText);
+  if (port < 1 || port > 65535) return null;
+  return { agentdPath, port };
+}
+
+/**
+ * The units earlier versions wrote for an agentd and port, byte for byte:
+ * 4.0–4.2 (`WantedBy=multi-user.target`) and 4.3–4.16 (`default.target`),
+ * both without `PrivateTmp=yes`. A unit that is none of these, nor this
+ * version's, was edited by hand.
+ */
+function earlierPanelSystemdUnits(label, port, agentdPath) {
+  const sandbox = panelUnitSandbox(label).filter((l) => l !== 'PrivateTmp=yes');
+  return ['multi-user.target', PANEL_UNIT_INSTALL_TARGET].map((target) =>
+    renderPanelSystemdUnit(label, port, agentdPath, sandbox, target),
+  );
+}
 
 function generatePanelSystemdUnit(label, port, agentdPath) {
-  const systemdQuote = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return renderPanelSystemdUnit(
+    label,
+    port,
+    agentdPath,
+    panelUnitSandbox(label),
+    PANEL_UNIT_INSTALL_TARGET,
+  );
+}
 
+function renderPanelSystemdUnit(label, port, agentdPath, sandbox, installTarget) {
   const logFile = panelLogFile(label);
   const errorLogFile = panelErrorLogFile(label);
-  const logsDir = agentLogsDir(label);
-  const dataDir = agentDataDir(label);
-
   const execStart = [agentdPath, '--label', label, '--port', String(port)]
     .map(systemdQuote)
     .join(' ');
@@ -219,57 +308,307 @@ RestartSec=5
 StandardOutput=append:${logFile}
 StandardError=append:${errorLogFile}
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-NoNewPrivileges=true
-ProtectSystem=strict
-ReadWritePaths=${logsDir} ${dataDir}
+${sandbox.join('\n')}
 
 [Install]
-WantedBy=${PANEL_UNIT_INSTALL_TARGET}
+WantedBy=${installTarget}
 `;
 }
 
 /**
- * Repair a panel unit written before 4.3 with `WantedBy=multi-user.target`:
- * rewrite that line to default.target and, when the unit was enabled,
- * re-enable it so the boot-time link moves to default.target.wants/. A unit
- * that is missing or already correct is left alone. Linux only.
+ * Where a refresh records the steps a rewritten unit is still owed until
+ * they are done: the unit file is current from the moment it is renamed in,
+ * so without this record a step that failed would never be retried. In the
+ * agent's data directory, 0600. Version 2:
+ *
+ * - `enable` — `{ expect }`: the unit is to be enabled anew (its boot
+ *   link follows the new `[Install]`, a stray link of an older one is
+ *   removed). `expect` is the unit's `is-enabled` answer when the record was
+ *   written (`enabled`). The steps never pass through another state — enable
+ *   first, then the stray links go — so a retry finds another answer only
+ *   when someone changed the unit's enablement since, a user's
+ *   `systemctl --user disable`, and then owes no enable.
+ * - `restart` — `{ invocation }`: the running panel is to be restarted, so
+ *   it takes the new sandbox; `invocation` is its systemd `InvocationID`
+ *   then. A panel running under another invocation was started after the
+ *   rewrite: the restart is done, however it came about. One inactive owes
+ *   none. The record is kept after a restart is launched (detached — it may
+ *   fail after this process has gone) until a refresh sees the new
+ *   invocation.
+ *
+ * @param {string} label
+ */
+function panelUnitPendingPath(label) {
+  return path.join(agentDataDir(label), 'panel-unit-pending.json');
+}
+
+/**
+ * The steps a rewritten unit is still owed, or null for none. Only a regular
+ * file of this user that nobody else may write, of the shape
+ * {@link panelUnitPendingPath} describes, is read; anything else — a link,
+ * another owner, a file that does not parse, an older shape — owes nothing
+ * beyond what the unit's state shows now, and is never thrown.
+ *
+ * @returns {Promise<{ enable: { expect: string } | null, restart: { invocation: string } | null } | null>}
+ */
+async function readPanelUnitPending(label) {
+  const file = panelUnitPendingPath(label);
+  try {
+    const info = await lstat(file);
+    if (!info.isFile() || (info.mode & 0o022) !== 0) return null;
+    if (typeof process.getuid === 'function' && info.uid !== process.getuid()) return null;
+    const parsed = JSON.parse(await readFile(file, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || parsed.v !== 2) return null;
+    const { enable, restart } = parsed;
+    const enableOk =
+      enable === null ||
+      (typeof enable === 'object' && typeof enable.expect === 'string' && enable.expect !== '');
+    const restartOk =
+      restart === null ||
+      (typeof restart === 'object' &&
+        typeof restart.invocation === 'string' &&
+        restart.invocation !== '');
+    if (!enableOk || !restartOk) return null;
+    return {
+      enable: enable && { expect: enable.expect },
+      restart: restart && { invocation: restart.invocation },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Write `content` to `file` by rename, from a fresh temporary file only this call created. */
+async function writeFileAtomic(file, content, mode) {
+  const tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, content, { encoding: 'utf8', mode, flag: 'wx' });
+    await rename(tmp, file);
+  } catch (err) {
+    await rm(tmp, { force: true });
+    throw err;
+  }
+}
+
+/** Record what is still owed; with nothing owed, remove the record. */
+async function writePanelUnitPending(label, pending) {
+  const file = panelUnitPendingPath(label);
+  if (pending.enable === null && pending.restart === null) {
+    await rm(file, { force: true });
+    return;
+  }
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  await writeFileAtomic(
+    file,
+    `${JSON.stringify({ v: 2, ...pending, at: new Date().toISOString() })}\n`,
+    0o600,
+  );
+}
+
+/** @param {string[]} args */
+async function systemctlAnswer(args) {
+  try {
+    const { stdout } = await runUserSystemctl(args);
+    return String(stdout).trim();
+  } catch (err) {
+    // `is-enabled` / `is-active` exit non-zero for a disabled / inactive
+    // unit and still print the state.
+    const out = err && typeof err === 'object' && 'stdout' in err ? err.stdout : '';
+    return String(out ?? '').trim();
+  }
+}
+
+/**
+ * Bring an installed panel unit up to the one this version writes, keeping
+ * the agentd path and port it runs. Units from older versions differ in
+ * their sandbox (before 5.0: no `PrivateTmp=yes`) or their install target
+ * (before 4.3: `WantedBy=multi-user.target`, which a user manager does not
+ * have, so the panel never started at boot). An enabled unit is re-enabled
+ * (its boot-time link follows the new `[Install]`), and a running panel is
+ * restarted through the service manager in a detached child (core
+ * `restartPanelService`, safe from inside the panel daemon), so the
+ * running daemon gets the new sandbox.
+ *
+ * Those steps are recorded before the new unit is renamed in
+ * ({@link panelUnitPendingPath}), so a step that failed is retried by the
+ * next refresh although the file is current — a re-enable only while the
+ * unit's enablement is as it was (one a user disabled stays disabled), a
+ * restart only while the panel still runs under its invocation from before
+ * the rewrite (a restart launched but failed is launched again; one that
+ * took place is confirmed, and the record removed). A
+ * unit that differs from what an earlier version wrote in more than those
+ * fields was edited by hand: it is kept beside the new one as
+ * `<unit>.bak`, and `backup` names it — customisation belongs in a drop-in
+ * (`<unit>.d/*.conf`), which a refresh never touches. A unit that is
+ * missing or current, with nothing owed, is left alone; one whose
+ * `ExecStart=` lamaste-agent did not write is refused. Linux only.
  *
  * @param {string} label - Agent label
- * @returns {Promise<{ repaired: boolean, reenabled: boolean }>}
+ * @param {{ restart?: (label: string) => Promise<unknown> }} [deps]
+ * @returns {Promise<{ rewritten: boolean, reenabled: boolean, restarted: boolean, pruned: string[], backup: string | null }>}
  */
-export async function repairPanelServiceInstallTarget(label) {
-  if (isDarwin()) return { repaired: false, reenabled: false };
+export async function refreshPanelServiceUnit(label, { restart = restartPanelService } = {}) {
+  const unchanged = {
+    rewritten: false,
+    reenabled: false,
+    restarted: false,
+    pruned: [],
+    backup: null,
+  };
+  if (isDarwin()) return unchanged;
   const filePath = panelSystemdUnitPath(label);
   let content;
   try {
     content = await readFile(filePath, 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT') return { repaired: false, reenabled: false };
+    if (err.code === 'ENOENT') {
+      await rm(panelUnitPendingPath(label), { force: true });
+      return unchanged;
+    }
     throw err;
   }
-  const lines = content.split('\n');
-  const index = lines.indexOf(LEGACY_INSTALL_LINE);
-  if (index === -1) return { repaired: false, reenabled: false };
-
-  // Was it enabled? `is-enabled` exits non-zero for a disabled unit.
+  const invocation = panelUnitInvocation(content, label);
+  if (!invocation) {
+    throw new Error(
+      `${filePath} was not written by lamaste-agent (its ExecStart= names no agentd and port). ` +
+        'Write it again with `lamaste-agent panel --disable` then `lamaste-agent panel --enable`.',
+    );
+  }
+  const { port, agentdPath } = invocation;
+  const desired = generatePanelSystemdUnit(label, port, agentdPath);
   const unit = panelSystemdUnitName(label);
-  let enabled = false;
-  try {
-    const { stdout } = await runUserSystemctl(['is-enabled', unit]);
-    enabled = String(stdout).trim() === 'enabled';
-  } catch {
-    enabled = false;
+
+  if (content === desired) {
+    const owed = await readPanelUnitPending(label);
+    if (owed === null) return unchanged;
+    const done = await completePanelUnitSteps(label, unit, owed, {
+      retry: true,
+      restartPanel: restart,
+    });
+    return { rewritten: false, ...done, backup: null };
   }
 
-  lines[index] = `WantedBy=${PANEL_UNIT_INSTALL_TARGET}`;
-  const tmp = filePath + '.tmp';
-  await writeFile(tmp, lines.join('\n'), { encoding: 'utf8', mode: 0o644 });
-  await rename(tmp, filePath);
+  const enabledState = await systemctlAnswer(['is-enabled', unit]);
+  const active = (await systemctlAnswer(['is-active', unit])) === 'active';
+  const runningAs = active ? await panelInvocation(unit) : '';
+
+  let backup = null;
+  if (!earlierPanelSystemdUnits(label, port, agentdPath).includes(content)) {
+    backup = `${filePath}.bak`;
+    await writeFileAtomic(backup, content, 0o600);
+  }
+
+  const owed = {
+    enable: enabledState === 'enabled' ? { expect: enabledState } : null,
+    // A running panel whose invocation cannot be read is restarted now and
+    // owes no confirmation: nothing would tell a later refresh it happened.
+    restart: active && runningAs !== '' ? { invocation: runningAs } : null,
+  };
+  await writePanelUnitPending(label, owed);
+  await writeFileAtomic(filePath, desired, 0o644);
+  const done = await completePanelUnitSteps(label, unit, owed, {
+    retry: false,
+    restartNow: active,
+    restartPanel: restart,
+  });
+  return { rewritten: true, ...done, backup };
+}
+
+/**
+ * The one link an earlier version made that the current unit's `[Install]`
+ * no longer names: `multi-user.target.wants/<unit>` in the user unit
+ * directory, which units written before 4.3 were enabled into (a target a
+ * user manager does not have). Removed when it is a symbolic link; any other
+ * link to the unit — one a user added (`systemctl --user add-wants …`) — is
+ * left alone.
+ *
+ * @returns {Promise<string[]>} the links removed
+ */
+async function removeEarlierPanelLinks(label, unit) {
+  const link = path.join(
+    path.dirname(panelSystemdUnitPath(label)),
+    'multi-user.target.wants',
+    unit,
+  );
+  let info;
+  try {
+    info = await lstat(link);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+  if (!info.isSymbolicLink()) return [];
+  await unlink(link);
+  return [link];
+}
+
+/** The panel's systemd `InvocationID` (a new one at each start), or '' when it has none. */
+async function panelInvocation(unit) {
+  return systemctlAnswer(['show', '--property=InvocationID', '--value', unit]);
+}
+
+/**
+ * The steps a rewritten unit is owed, the record kept current after each
+ * one, so a step that throws leaves exactly what is still owed for the
+ * next refresh. On a retry (`retry`), an enable is owed only while the
+ * unit's enablement is what the record expected, and a restart only while
+ * the panel runs under the invocation it ran under before the rewrite.
+ *
+ * @returns {Promise<{ reenabled: boolean, restarted: boolean }>}
+ */
+async function completePanelUnitSteps(
+  label,
+  unit,
+  owed,
+  { retry, restartNow = false, restartPanel },
+) {
+  const record = { enable: owed.enable, restart: owed.restart };
   await runUserSystemctl(['daemon-reload']);
-  // reenable = disable (removes every link to the unit, the stray
-  // multi-user.target.wants/ one included) + enable (per the new [Install]).
-  if (enabled) await runUserSystemctl(['reenable', unit]);
-  return { repaired: true, reenabled: enabled };
+
+  let reenabled = false;
+  /** @type {string[]} */
+  let pruned = [];
+  if (record.enable) {
+    if (retry && (await systemctlAnswer(['is-enabled', unit])) !== record.enable.expect) {
+      // Someone changed the unit's enablement since: theirs stands.
+      record.enable = null;
+    } else {
+      // enable links the unit per the new [Install]; then the link a pre-4.3
+      // [Install] made (multi-user.target.wants/, a target a user manager
+      // does not have) goes. The unit stays enabled throughout.
+      await runUserSystemctl(['enable', unit]);
+      pruned = await removeEarlierPanelLinks(label, unit);
+      if (pruned.length > 0) await runUserSystemctl(['daemon-reload']);
+      reenabled = true;
+      record.enable = null;
+    }
+    await writePanelUnitPending(label, record);
+  }
+
+  let restarted = false;
+  if (record.restart) {
+    const active = (await systemctlAnswer(['is-active', unit])) === 'active';
+    const now = active ? await panelInvocation(unit) : '';
+    if (!active) {
+      // Stopped: it starts with the current unit, no restart owed.
+      record.restart = null;
+    } else if (now === '') {
+      // Running, but its invocation could not be read: unknown — neither
+      // done nor owed for certain. Nothing is restarted; the record stays
+      // for the next refresh to decide.
+    } else if (now !== record.restart.invocation) {
+      // Started after the rewrite: the restart is done.
+      record.restart = null;
+    } else {
+      await restartPanel(label);
+      restarted = true;
+    }
+    await writePanelUnitPending(label, record);
+  } else if (restartNow) {
+    await restartPanel(label);
+    restarted = true;
+  }
+  return { reenabled, restarted, pruned };
 }
 
 async function writePanelSystemdUnit(content, label) {

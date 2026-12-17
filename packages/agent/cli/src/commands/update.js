@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { Listr } from 'listr2';
 import chalk from 'chalk';
 import {
@@ -11,7 +12,7 @@ import {
 } from '@lamalibre/lamaste/agent';
 import { curlAuthenticatedJson } from '../lib/panel-api.js';
 import { convergeWithPanel, describeConverge } from '../lib/converge.js';
-import { repairPanelServiceInstallTarget } from '../lib/panel-service.js';
+import { refreshPanelServiceUnit } from '../lib/panel-service.js';
 
 /**
  * Converge with the panel now and restart the tunnel client, and make sure
@@ -49,13 +50,14 @@ export async function runUpdate({ label }) {
         rendererOptions: { persistentOutput: true },
       },
       {
-        // Panel units written before 4.3 were enabled into multi-user.target,
-        // which a user manager does not have: the panel never started at boot.
+        // A panel unit an older version wrote is brought up to this one's:
+        // its sandbox (5.0: PrivateTmp=yes, and the curl probe works within
+        // its writable paths) and, before 4.3, its install target.
         title: 'Checking the panel service unit',
         task: async (_ctx, task) => {
           let outcome;
           try {
-            outcome = await repairPanelServiceInstallTarget(label);
+            outcome = await refreshPanelServiceUnit(label);
           } catch (err) {
             // The tunnels are converged already; a unit that cannot be
             // checked is reported, not a failed update.
@@ -64,14 +66,22 @@ export async function runUpdate({ label }) {
             );
             return;
           }
-          const { repaired, reenabled } = outcome;
-          if (!repaired) {
-            task.skip('Nothing to repair');
+          const { rewritten, reenabled, restarted, pruned, backup } = outcome;
+          if (!rewritten && !reenabled && !restarted) {
+            task.skip('Panel unit is current');
             return;
           }
-          task.output = reenabled
-            ? 'Panel service now starts at boot (enabled into default.target)'
-            : 'Panel unit install target set to default.target';
+          task.output = [
+            rewritten ? 'Panel unit rewritten' : 'Panel unit current; finishing its last refresh',
+            reenabled ? 'enabled into default.target' : null,
+            pruned.length > 0 ? `removed the earlier link ${pruned.join(', ')}` : null,
+            restarted ? 'panel restarting' : null,
+            backup
+              ? `your edits are kept in ${backup} (put customisation in a drop-in, ${path.basename(backup, '.bak')}.d/*.conf)`
+              : null,
+          ]
+            .filter(Boolean)
+            .join('; ');
         },
         rendererOptions: { persistentOutput: true },
       },

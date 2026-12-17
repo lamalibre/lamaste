@@ -55,9 +55,11 @@ import { constants as fsConstants } from 'node:fs';
 import {
   access,
   lstat,
+  mkdir,
   mkdtemp,
   open,
   readFile,
+  readdir,
   realpath,
   rm,
   stat,
@@ -100,12 +102,24 @@ export interface CurlProbeOutcome {
   readonly curlExit: number | null;
   /** Why the run itself failed (listener, timeout), or null. */
   readonly failure: string | null;
+  /**
+   * The run could not take place for a reason of its environment, before
+   * curl was run: a file of the run could not be written (a read-only or
+   * full file system), or the listener could not start (spawning it
+   * failed, it ended or reported an error before listening, it did not
+   * listen in time, its Node lacks what it needs). Such a probe is
+   * `probe_environment`: refused, not kept. A listener that ends once curl
+   * is connected is not this: that run's evidence is spoiled
+   * (`probe_failed`).
+   */
+  readonly environment?: boolean | undefined;
 }
 
 /** Why a curl is refused, by its probe outcomes; null when it verifies in the handshake. */
 export type CurlProbeProblem =
   | 'certificate_presented'
   | 'probe_failed'
+  | 'probe_environment'
   | 'no_handshake'
   | 'unexpected_exit'
   | 'protocol_missing';
@@ -207,6 +221,14 @@ export function curlProbeRefusal(
   detail?: string,
 ): string {
   const which = describeCurl(curlPath, versionText);
+  if (problem === 'probe_environment') {
+    return (
+      `Could not run the check of ${which}${detail ? `: ${detail}` : ''}. ` +
+      'This is a problem of this machine or of the service running Lamaste (the check needs a ' +
+      'directory it can write, and a loopback listener), not a finding about curl. Until the check ' +
+      "can run, Lamaste does not give curl this machine's certificate."
+    );
+  }
   if (problem === 'certificate_presented') {
     return (
       `${which} presented a client certificate to a server it could not verify, before checking it, ` +
@@ -668,10 +690,23 @@ async function probeOnce(
   // Marks the listener's own lines in its trace; known to no client.
   const nonce = randomBytes(16).toString('hex');
   // verify: another certificate as curl's only CA; control: the listener's own.
+  const notRun = (failure: string): CurlProbeOutcome => ({
+    kind,
+    protocol,
+    handshakeSeen: false,
+    certificatePresented: false,
+    curlExit: null,
+    failure,
+    environment: true,
+  });
   let ca = files.anchor;
   if (kind === 'control') {
     ca = path.join(dir, `control-${protocol}.pem`);
-    await writeFile(ca, server.certPem, { mode: 0o600, flag: 'wx' });
+    try {
+      await writeFile(ca, server.certPem, { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      return notRun(`writing the control run's CA in ${dir}: ${errorText(err)}`);
+    }
   }
   // OpenSSL writes the trace to the listener's stderr with plain write(2),
   // not through Node's stream. A pipe there is non-blocking by the time the
@@ -681,19 +716,34 @@ async function probeOnce(
   // goes unseen, and the control run refuses a sound curl. A regular file
   // never refuses a write.
   const tracePath = path.join(dir, `trace-${kind}-${protocol}.txt`);
-  const traceFile = await open(tracePath, 'wx', 0o600);
+  let traceFile;
+  try {
+    traceFile = await open(tracePath, 'wx', 0o600);
+  } catch (err) {
+    return notRun(`making the listener's trace file in ${dir}: ${errorText(err)}`);
+  }
   let listener: ReturnType<typeof spawn>;
   try {
     listener = spawn(process.execPath, ['-e', listenerFor(kind, protocol)], {
       stdio: ['pipe', 'pipe', traceFile.fd],
       env: {},
     });
+  } catch (err) {
+    return notRun(`starting the listener: ${errorText(err)}`);
   } finally {
     await traceFile.close();
   }
+  // A failed spawn is reported as an 'error' event (and no 'exit').
+  let spawnError: string | null = null;
+  listener.once('error', (err) => {
+    spawnError = `starting the listener: ${errorText(err)}`;
+  });
   const stdin = listener.stdin;
   const stdout = listener.stdout;
-  if (!stdin || !stdout) throw new Error('the listener has no stdin or stdout');
+  if (!stdin || !stdout) {
+    listener.kill('SIGKILL');
+    return notRun('the listener has no stdin or stdout');
+  }
   let out = '';
   stdout.on('data', (c: Buffer) => (out += c.toString()));
   // Only a listener that exited 0 closed every connection it accepted (see
@@ -743,7 +793,9 @@ async function probeOnce(
     };
   };
   let timer: NodeJS.Timeout | undefined;
+  let listening = false;
   try {
+    stdin.on('error', () => {});
     stdin.write(
       `${JSON.stringify({ cert: server.certPem, key: server.keyPem, protocol, nonce })}\n`,
     );
@@ -756,8 +808,10 @@ async function probeOnce(
       };
       stdout.on('data', check);
       listener.once('exit', () => reject(new Error('the listener ended before listening')));
+      listener.once('error', () => reject(new Error(spawnError ?? 'the listener did not start')));
     });
     clearTimeout(timer);
+    listening = true;
     const { file, args } = curlCommand(curl, probeArgs(port, ca, files, timeoutMs));
     const curlExit = await exitOf(spawn(file, args, { stdio: 'ignore' }), timeoutMs + 2_000);
     // The listener exits once every connection it accepted has closed: only
@@ -777,6 +831,9 @@ async function probeOnce(
     return await result(curlExit, null);
   } catch (err) {
     clearTimeout(timer);
+    // Before the listener listened, curl never ran: the run did not take
+    // place, for a reason of this machine.
+    if (!listening) return notRun(spawnError ?? errorText(err));
     return await result(null, err instanceof Error ? err.message : String(err));
   } finally {
     listener.kill('SIGKILL');
@@ -951,11 +1008,78 @@ function failedProbe(curlPath: string, version: string, detail: string): CurlPro
   };
 }
 
+/**
+ * A probe that could not run for a reason of its environment — its working
+ * directory cannot be made or written (a read-only file system, a full disk,
+ * a sandbox) — rather than anything curl did. Still a refusal: it fails
+ * closed, but says what it is.
+ */
+function environmentProbe(curlPath: string, version: string, detail: string): CurlProbeResult {
+  const failed = failedProbe(curlPath, version, detail);
+  return {
+    ...failed,
+    problem: 'probe_environment',
+    refusal: curlProbeRefusal('probe_environment', curlPath, version, detail),
+  };
+}
+
+/** An error's message, with its code when it has one (`EROFS: …` already carries it). */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** The prefix of a probe's working directory inside a state directory. */
+const PROBE_DIR_PREFIX = '.curl-probe-';
+/** A probe directory older than this was left by a process that died mid-probe. */
+const STALE_PROBE_DIR_MS = 10 * 60 * 1000;
+
+/**
+ * Remove probe directories a crash left in `workDir`: this user's own,
+ * real directories (not links), older than {@link STALE_PROBE_DIR_MS} — a
+ * younger one may be another process's probe in flight. Best effort.
+ */
+async function sweepStaleProbeDirs(workDir: string, now: number): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(workDir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(PROBE_DIR_PREFIX)) continue;
+    const full = path.join(workDir, name);
+    try {
+      const s = await lstat(full);
+      if (!s.isDirectory()) continue;
+      if (typeof process.getuid === 'function' && s.uid !== process.getuid()) continue;
+      if (now - s.mtimeMs < STALE_PROBE_DIR_MS) continue;
+      await rm(full, { recursive: true, force: true });
+    } catch {
+      // gone already, or not ours to remove
+    }
+  }
+}
+
+/**
+ * The probe's working directory: a fresh 0700 directory in `workDir` (the
+ * caller's state directory, made 0700 when missing) or, without one, in the
+ * system's temporary directory. A probe never depends on the temporary
+ * directory when its caller has a state directory: a service whose sandbox
+ * makes /tmp read-only can still run it wherever it keeps its verdicts.
+ */
+async function makeProbeDir(workDir: string | null): Promise<string> {
+  if (workDir === null) return mkdtemp(path.join(tmpdir(), 'lamaste-curl-probe-'));
+  await mkdir(workDir, { recursive: true, mode: 0o700 });
+  await sweepStaleProbeDirs(workDir, Date.now());
+  return mkdtemp(path.join(workDir, PROBE_DIR_PREFIX));
+}
+
 async function probeResolved(
   curlPath: string,
   version: string,
   timeoutMs: number,
   listenerFor: ListenerFor = theListener,
+  workDir: string | null = null,
 ): Promise<CurlProbeResult> {
   let libraries: FileIdentity[];
   try {
@@ -967,7 +1091,16 @@ async function probeResolved(
       `reading its shared objects: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  const dir = await mkdtemp(path.join(tmpdir(), 'lamaste-curl-probe-'));
+  let dir: string;
+  try {
+    dir = await makeProbeDir(workDir);
+  } catch (err) {
+    return environmentProbe(
+      curlPath,
+      version,
+      `its working directory could not be made in ${workDir ?? tmpdir()}: ${errorText(err)}`,
+    );
+  }
   try {
     const anchor = selfSigned('lamaste curl probe: the CA curl is given');
     const client = selfSigned('lamaste curl probe: client');
@@ -976,9 +1109,17 @@ async function probeResolved(
       clientCert: path.join(dir, 'client.pem'),
       clientKey: path.join(dir, 'client.key'),
     };
-    await writeFile(files.anchor, anchor.certPem, { mode: 0o600, flag: 'wx' });
-    await writeFile(files.clientCert, client.certPem, { mode: 0o600, flag: 'wx' });
-    await writeFile(files.clientKey, client.keyPem, { mode: 0o600, flag: 'wx' });
+    try {
+      await writeFile(files.anchor, anchor.certPem, { mode: 0o600, flag: 'wx' });
+      await writeFile(files.clientCert, client.certPem, { mode: 0o600, flag: 'wx' });
+      await writeFile(files.clientKey, client.keyPem, { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      return environmentProbe(
+        curlPath,
+        version,
+        `its working directory ${dir} could not be written: ${errorText(err)}`,
+      );
+    }
     const outcomes: CurlProbeOutcome[] = [];
     for (const kind of ['verify', 'control'] as const) {
       for (const protocol of CURL_PROBE_PROTOCOLS) {
@@ -987,8 +1128,28 @@ async function probeResolved(
         );
       }
     }
-    const problem = curlProbeVerdict(outcomes);
-    const verify = outcomes.filter((o) => o.kind === 'verify');
+    // A definite finding about curl — its certificate seen presented, or a
+    // verify run that took place and showed no handshake or another exit —
+    // stands whatever else happened, and is kept: a curl cannot hide its own
+    // finding behind a later run its environment kept from taking place.
+    // Otherwise such a run makes the whole probe an environment problem —
+    // refused, not kept.
+    const notRunOutcome = outcomes.find((o) => o.environment === true);
+    const verdict =
+      notRunOutcome === undefined ? curlProbeVerdict(outcomes) : definiteFinding(outcomes);
+    if (verdict === null && notRunOutcome !== undefined) {
+      const detail = notRunOutcome.failure ?? 'a run could not take place';
+      return {
+        curlPath,
+        version,
+        outcomes,
+        libraries,
+        problem: 'probe_environment',
+        refusal: curlProbeRefusal('probe_environment', curlPath, version, detail),
+      };
+    }
+    const problem = verdict;
+    const verify = outcomes.filter((o) => o.kind === 'verify' && o.environment !== true);
     const detail =
       problem === 'unexpected_exit'
         ? `exit ${verify.map((o) => `${o.protocol} ${String(o.curlExit)}`).join(', ')}`
@@ -1005,19 +1166,56 @@ async function probeResolved(
       refusal: problem === null ? null : curlProbeRefusal(problem, curlPath, version, detail),
     };
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // Best effort: a directory that cannot be removed now (its file system
+    // gone read-only, its mode changed) is swept by a later probe of the
+    // same state directory once it is old (sweepStaleProbeDirs).
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/**
+ * The finding about curl itself among outcomes some of which did not take
+ * place: a certificate presented in a verify run, else the first verify
+ * run that ran to its end (no failure) without a handshake
+ * (`no_handshake`) or with another exit than curl's verification failure
+ * (`unexpected_exit`); null when there is none.
+ */
+function definiteFinding(outcomes: readonly CurlProbeOutcome[]): CurlProbeProblem | null {
+  const verify = outcomes.filter((o) => o.kind === 'verify');
+  if (verify.some((o) => o.certificatePresented)) return 'certificate_presented';
+  for (const run of verify) {
+    if (run.environment === true || run.failure !== null) continue;
+    if (!run.handshakeSeen) return 'no_handshake';
+    if (run.curlExit !== CURL_PEER_FAILED_VERIFICATION) return 'unexpected_exit';
+  }
+  return null;
 }
 
 /** The budget of each step of a probe unless a caller names one. */
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 
+/** What {@link probeCurl} may be told. */
+export interface ProbeCurlOptions {
+  /** The budget of each step (default 10 000 ms). */
+  readonly timeoutMs?: number;
+  /**
+   * A directory only this user writes (mode 0700), such as the state
+   * directory a caller keeps its verdicts in: the probe's working directory
+   * is made there instead of the system's temporary directory.
+   */
+  readonly workDir?: string;
+}
+
 /** Probe `curl` (a name on the PATH, or a path). Never cached. */
 export async function probeCurl(
   curl = 'curl',
-  { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS }: { timeoutMs?: number } = {},
+  { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, workDir }: ProbeCurlOptions = {},
 ): Promise<CurlProbeResult> {
-  return probeCurlWithListener(curl, { timeoutMs, listenerFor: theListener });
+  return probeCurlWithListener(curl, {
+    timeoutMs,
+    listenerFor: theListener,
+    ...(workDir !== undefined ? { workDir } : {}),
+  });
 }
 
 /**
@@ -1026,7 +1224,11 @@ export async function probeCurl(
  */
 export async function probeCurlWithListener(
   curl: string,
-  { timeoutMs, listenerFor }: { timeoutMs: number; listenerFor: ListenerFor },
+  {
+    timeoutMs,
+    listenerFor,
+    workDir,
+  }: { timeoutMs: number; listenerFor: ListenerFor; workDir?: string },
 ): Promise<CurlProbeResult> {
   let curlPath = curl;
   let version = '';
@@ -1036,7 +1238,7 @@ export async function probeCurlWithListener(
   } catch (err) {
     return failedProbe(curlPath, version, err instanceof Error ? err.message : String(err));
   }
-  return probeResolved(curlPath, version, timeoutMs, listenerFor);
+  return probeResolved(curlPath, version, timeoutMs, listenerFor, workDir ?? null);
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,7 +1342,11 @@ const probing = new Map<string, Promise<KeptVerdict>>();
 
 /** Where to keep verdicts between processes, and how long a probe may take. */
 export interface CurlVerdictOptions {
-  /** A directory only this user writes (mode 0700), e.g. the agent's state directory. */
+  /**
+   * A directory only this user writes (mode 0700), e.g. the agent's state
+   * directory: definite verdicts are kept there, and each probe's working
+   * directory is made there (never in the system's temporary directory).
+   */
   readonly stateDir?: string;
   /**
    * The budget of each step of a probe, as {@link probeCurl}'s (default
@@ -1156,13 +1362,18 @@ async function probeAndKeep(
   key: string,
   file: string | null,
   timeoutMs: number,
+  workDir: string | null,
 ): Promise<KeptVerdict> {
-  const result = await probeResolved(curlPath, version, timeoutMs);
+  const result = await probeResolved(curlPath, version, timeoutMs, theListener, workDir);
   const verdict: KeptVerdict = {
     refusal: result.refusal,
     checkedAt: Date.now(),
     libraries: result.libraries,
   };
+  // A probe its environment kept from running says nothing about curl:
+  // refused now, never kept, so the next call checks again once the
+  // environment is fixed.
+  if (result.problem === 'probe_environment') return verdict;
   // Kept in this process for the TTL either way (a refusal stands); on
   // disk only when definite.
   verdicts.set(key, verdict);
@@ -1206,7 +1417,12 @@ export async function assertCurlVerifiesInHandshake(
     version = await runCapture(curlPath, ['-V'], timeoutMs);
     key = await binaryKey(curlPath, version);
   } catch (err) {
-    const refusal = (await probeCurl(curl, { timeoutMs })).refusal;
+    const refusal = (
+      await probeCurl(curl, {
+        timeoutMs,
+        ...(options.stateDir !== undefined ? { workDir: options.stateDir } : {}),
+      })
+    ).refusal;
     throw new CurlTlsRefusedError(
       refusal ?? `Could not check ${curl}: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -1227,9 +1443,14 @@ export async function assertCurlVerifiesInHandshake(
   if (!verdict) {
     let pending = probing.get(key);
     if (!pending) {
-      pending = probeAndKeep(curlPath, version, key, file, timeoutMs).finally(() =>
-        probing.delete(key),
-      );
+      pending = probeAndKeep(
+        curlPath,
+        version,
+        key,
+        file,
+        timeoutMs,
+        options.stateDir ?? null,
+      ).finally(() => probing.delete(key));
       probing.set(key, pending);
     }
     verdict = await pending;

@@ -1292,6 +1292,7 @@ export type {
   CurlProbeProtocol,
   CurlProbeResult,
   CurlVerdictOptions,
+  ProbeCurlOptions,
   CurlVersionInfo,
   ProbeTrace,
 } from './curl-probe.js';

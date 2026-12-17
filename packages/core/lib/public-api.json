@@ -605,6 +605,7 @@
     "PluginSettingsView",
     "PluginStatus",
     "PluginWebSurfaceView",
+    "ProbeCurlOptions",
     "ProbeTrace",
     "PromiseChainMutex",
     "ProtectedResourceMetadata",

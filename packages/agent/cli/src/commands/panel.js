@@ -21,7 +21,7 @@ import {
   generatePanelServiceConfig,
   writePanelServiceConfig,
   removePanelServiceConfig,
-  repairPanelServiceInstallTarget,
+  refreshPanelServiceUnit,
 } from '../lib/panel-service.js';
 import { exposePanelTunnel, retractPanelTunnel, fetchPanelTunnelStatus } from '../lib/panel-api.js';
 import { fetchPanelServerCertDigests } from '../lib/panel-cert.js';
@@ -128,25 +128,60 @@ async function resetPin(label, config, isJson) {
 }
 
 async function enablePanel(label, config, port, isJson, localOnly = false) {
-  // 1. Check if already enabled — a unit from before 4.3 is repaired so it
-  //    starts at boot (see repairPanelServiceInstallTarget)
+  // 1. Check if already enabled — a unit an older version wrote is brought
+  //    up to this one's (see refreshPanelServiceUnit)
   const loaded = await isPanelServiceLoaded(label);
   if (loaded) {
+    let unit = {
+      rewritten: false,
+      reenabled: false,
+      restarted: false,
+      pruned: [],
+      backup: null,
+    };
+    let unitError = null;
     try {
-      await repairPanelServiceInstallTarget(label);
+      unit = await refreshPanelServiceUnit(label);
     } catch (err) {
-      if (!isJson) {
-        const msg = err instanceof Error ? err.message : 'Unknown error';
-        console.log(chalk.yellow(`Warning: Could not check the panel unit: ${msg}`));
-      }
+      unitError = err instanceof Error ? err.message : 'Unknown error';
     }
     if (isJson) {
       console.log(
-        JSON.stringify({ ok: true, alreadyRunning: true, port: config.panelPort || port }),
+        JSON.stringify({
+          ok: true,
+          alreadyEnabled: true,
+          // The panel kept running unless its unit was rewritten and it was
+          // restarted to take the new one.
+          alreadyRunning: !unit.restarted,
+          port: config.panelPort || port,
+          unit: { ...unit, error: unitError },
+        }),
       );
-    } else {
-      console.log(chalk.yellow('Panel service is already running.'));
+      return;
     }
+    if (unitError !== null) {
+      console.log(chalk.yellow(`Warning: Could not check the panel unit: ${unitError}`));
+    }
+    if (unit.rewritten) {
+      console.log(chalk.green('Panel service unit rewritten to this version’s.'));
+    } else if (unit.reenabled || unit.restarted) {
+      console.log(chalk.green('Panel service unit: finished its last refresh.'));
+    }
+    if (unit.reenabled) console.log('  Enabled into default.target.');
+    for (const link of unit.pruned) console.log(`  Removed the earlier link ${link}.`);
+    if (unit.backup) {
+      console.log(
+        chalk.yellow(
+          `  Your edits to the unit are kept in ${unit.backup}. ` +
+            'Put customisation in a drop-in (<unit>.d/*.conf), which a refresh never touches.',
+        ),
+      );
+    }
+    console.log(
+      unit.restarted
+        ? chalk.green('Panel service is restarting with the new unit.')
+        : chalk.yellow('Panel service is already enabled and running.'),
+    );
     return;
   }
 

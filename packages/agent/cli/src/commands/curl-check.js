@@ -4,11 +4,13 @@
  * presents a client certificate. Probes it as every call that presents the
  * agent's certificate does (core `probeCurl`: a loopback listener whose
  * certificate curl cannot verify, over TLS 1.2 and 1.3), never from a kept
- * verdict. Exits 1 when the agent would refuse that curl.
+ * verdict. Exits 1 when the agent would refuse that curl. Its working
+ * directory is made in the agent's state directory, as the agent's calls do.
  */
 
 import chalk from 'chalk';
 import { probeCurl } from '@lamalibre/lamaste';
+import { LAMASTE_DIR } from '@lamalibre/lamaste/agent';
 
 /**
  * @param {string[]} args
@@ -21,7 +23,8 @@ export async function runCurlCheck(args, { json }) {
     console.error('\n  Error: --curl requires a path.\n');
     process.exit(1);
   }
-  const result = await probeCurl(curl);
+  // In the agent's state directory, as the agent's own calls probe.
+  const result = await probeCurl(curl, { workDir: LAMASTE_DIR });
   const ok = result.problem === null;
   if (json) {
     console.log(
