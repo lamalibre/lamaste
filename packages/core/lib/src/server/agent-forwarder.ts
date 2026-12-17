@@ -530,6 +530,13 @@ export interface UserSurfaceOptions extends AgentForwardTimeouts {
  * forwarded request, the user as `user:<userId>`; never a body, a query
  * string or a username.
  */
+
+/**
+ * The `Retry-After` of a user surface's 503 (not served for now, the relay
+ * unable to check requests): long enough that an app does not hammer the
+ * relay, short enough for a hosting move or a key repair.
+ */
+const USER_SURFACE_RETRY_AFTER_SECONDS = 30;
 export async function userSurfacePlugin(
   fastify: FastifyInstance,
   opts: UserSurfaceOptions,
@@ -571,7 +578,10 @@ export async function userSurfacePlugin(
     }
     const relay = await opts.verifyRelay(request);
     if (!relay.ok && relay.unavailable === true) {
-      return reply.code(503).send({ error: 'The plugin is not available right now' });
+      return reply
+        .code(503)
+        .header('retry-after', String(USER_SURFACE_RETRY_AFTER_SECONDS))
+        .send({ error: 'The plugin is not available right now' });
     }
     if (!relay.ok && relay.invalidToken === true) {
       let challenge: string;

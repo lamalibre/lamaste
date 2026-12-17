@@ -634,9 +634,12 @@ export async function verifyUserSurfaceRelay(request) {
       { err: err instanceof Error ? err.message : String(err) },
       'Relay signing key unusable — user-surface requests are refused',
     );
-    return { ok: false, reason: 'relay_key_unusable' };
+    return { ok: false, reason: 'relay_key_unusable', unavailable: true };
   }
-  if (!keys) return { ok: false, reason: 'relay_key_missing' };
+  if (!keys) {
+    request.log.error('Relay signing key missing — user-surface requests are refused');
+    return { ok: false, reason: 'relay_key_missing', unavailable: true };
+  }
   const header = request.headers[RELAY_ASSERTION_HEADER];
   const result = verifyRelayAssertion(typeof header === 'string' ? header : undefined, {
     keys,
@@ -647,6 +650,21 @@ export async function verifyUserSurfaceRelay(request) {
     nonces: relayNonces,
   });
   if (!result.ok) {
+    // An assertion signed with a key the panel does not hold: Gatekeeper and
+    // the panel read the relay's key out of step (a key file replaced) — the
+    // relay's fault, which lasts until it is fixed, never the caller's.
+    if (result.reason === 'unknown_key') {
+      request.log.warn(
+        { reason: result.reason },
+        'User-surface assertion signed with a key the panel does not hold',
+      );
+      return { ok: false, reason: result.reason, unavailable: true };
+    }
+    // Every other fault (missing, malformed, bad signature, another
+    // request's, expired, replayed): Gatekeeper signs each request nginx
+    // forwards, at once, and nginx never retries one — so the request did
+    // not come through the relay. 401 `unauthenticated`, no challenge: it
+    // presented no credential this listener could challenge.
     request.log.info({ reason: result.reason }, 'User-surface request without a valid assertion');
     return { ok: false, reason: result.reason };
   }

@@ -142,9 +142,15 @@ export type UserSurfaceRelayVerification =
        */
       readonly nativeHost?: string | null | undefined;
       /**
+       * Not the caller's fault, and lasting until the relay changes:
+       * answered 503 with `Retry-After`, so an app keeps its token rather
+       * than refreshing in a loop, and a browser is not sent to sign in.
        * A live bearer token for a route or a client not served for now (a
-       * hosting moving, a host disabled): answered 503, so the app keeps
-       * its token rather than refreshing in a loop.
+       * hosting moving, a host disabled), or the relay unable to check any
+       * request (its signing key missing or unusable, an assertion under a
+       * key the panel does not hold). Any other assertion fault is 401
+       * `unauthenticated`, without a challenge: such a request did not come
+       * through the relay.
        */
       readonly unavailable?: boolean | undefined;
     };
