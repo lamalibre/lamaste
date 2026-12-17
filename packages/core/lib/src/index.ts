@@ -320,6 +320,7 @@ export {
   PROTECTED_RESOURCE_BEARER_METHODS,
   protectedResourceMetadataUrl,
   nativeBearerChallenge,
+  isLiteralHostname,
   NATIVE_BEARER_CHALLENGE,
   renderProtectedResourceMetadata,
   nativeClientUpdateKindError,

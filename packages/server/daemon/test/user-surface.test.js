@@ -1158,14 +1158,16 @@ test('user surface: a bearer request needs no Origin; its token never reaches th
               invalidToken: true,
               nativeHost: 'app.beta.example',
             }
-          : {
-              ok: true,
-              username: 'ayse',
-              route: PLUGIN,
-              ...(request.headers['x-test-bearer'] === 'live'
-                ? { bearer: { grantId: 'g-1' } }
-                : {}),
-            },
+          : request.headers['x-test-bearer'] === 'unnameable'
+            ? { ok: false, reason: 'token_revoked', invalidToken: true, nativeHost: "x'.example" }
+            : {
+                ok: true,
+                username: 'ayse',
+                route: PLUGIN,
+                ...(request.headers['x-test-bearer'] === 'live'
+                  ? { bearer: { grantId: 'g-1' } }
+                  : {}),
+              },
     trackResponse: (response) => {
       tracked.push(response.grantId);
       return () => {};
@@ -1204,6 +1206,12 @@ test('user surface: a bearer request needs no Origin; its token never reaches th
       stale.headers['www-authenticate'],
       'Bearer error="invalid_token", resource_metadata="https://app.beta.example/.well-known/oauth-protected-resource"',
     );
+    // A host the challenge cannot name is still the token's refusal: the
+    // plain challenge, never a 500.
+    const unnameable = await post({ 'x-test-bearer': 'unnameable' });
+    assert.equal(unnameable.statusCode, 401);
+    assert.deepEqual(unnameable.json(), { error: 'invalid_token' });
+    assert.equal(unnameable.headers['www-authenticate'], 'Bearer error="invalid_token"');
   } finally {
     await app.close();
   }

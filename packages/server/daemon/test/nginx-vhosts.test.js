@@ -1859,3 +1859,47 @@ test('the account locations: the reset API public, the change-password page and 
     assert.ok(callback.includes(line), line);
   }
 });
+
+test('the panel’s bearer challenge follows the installed vhost: a host is named only where its vhost names its metadata', async () => {
+  const NATIVE_DESKTOP = {
+    dir: '/var/www/lamaste/native/App.Beta.example',
+    redirectPaths: [],
+    appleAppSiteAssociation: false,
+    assetLinks: false,
+  };
+  const installed = new Map();
+  const read = async (name) => installed.get(name) ?? null;
+  const tunnelHost = { kind: 'tunnel', id: 't1', fqdn: 'App.Beta.example' };
+  const render = (native) =>
+    nginx.renderTunnelVhost('authenticated', 'app.beta.example', 'beta.example', 20010, undefined, {
+      userSurface: [{ route: 'demo', maxBodySizeMb: 10 }],
+      native,
+      nativeGuard: true,
+    });
+  assert.equal(await nginx.installedNativeChallengeHost(tunnelHost, read), null, 'none installed');
+  let vhost = render(null);
+  installed.set(vhost.name, vhost.config);
+  assert.equal(
+    await nginx.installedNativeChallengeHost(tunnelHost, read),
+    null,
+    'no native locations',
+  );
+  vhost = render(NATIVE_DESKTOP);
+  installed.set(vhost.name, vhost.config);
+  assert.equal(await nginx.installedNativeChallengeHost(tunnelHost, read), 'app.beta.example');
+  // A plugin-owned site's vhost, by its site id.
+  const site = { kind: 'site', id: 'site-1', fqdn: 'shop.beta.example' };
+  installed.set(
+    'lamalibre-lamaste-site-site-1',
+    vhost.config.replaceAll('app.beta.example', 'shop.beta.example'),
+  );
+  assert.equal(await nginx.installedNativeChallengeHost(site, read), 'shop.beta.example');
+  // Never a name the challenge could not carry.
+  for (const fqdn of ['localhost', "a'b.example", 'x.example$y']) {
+    assert.equal(
+      await nginx.installedNativeChallengeHost({ ...tunnelHost, fqdn }, read),
+      null,
+      fqdn,
+    );
+  }
+});

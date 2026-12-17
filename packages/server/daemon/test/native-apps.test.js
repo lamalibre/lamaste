@@ -1236,7 +1236,7 @@ test('a tick whose rewrite installs the guard still forgets the tokens the backe
   }
 });
 
-test('a bearer token the panel finds no longer live is answered with the challenge nginx gives: the host’s metadata where it serves a native client', async () => {
+test('a bearer token the panel finds no longer live is answered with the challenge nginx gives: the host’s metadata where its installed vhost names it', async () => {
   const { relaySigner } = await import('../src/lib/relay-signing.js');
   const key = await relaySigner.current();
   const root = path.join(dir, 'native-challenge');
@@ -1257,6 +1257,30 @@ test('a bearer token the panel finds no longer live is answered with the challen
     pageInputsOf: async () => ({ brand: null, language: 'en' }),
   });
   lib.setServedUserSurfaceHostForTests(async (route) => (route === 'nx' ? TUNNEL : null));
+  // The vhosts nginx has installed: what the panel's challenge follows.
+  const nginx = await import('../src/lib/nginx.js');
+  const installed = new Map();
+  lib.setInstalledVhostReaderForTests(async (name) => installed.get(name) ?? null);
+  /** Install the tunnel's vhost as the generator renders it, with or without its native locations. */
+  const installVhost = async (withNative) => {
+    const native = withNative ? await lib.nativeHostOf(TUNNEL.fqdn) : null;
+    assert.equal(Boolean(native), withNative, 'the files the vhost names are on disk');
+    // The test's files live in a temporary root; the vhost names the web root's.
+    if (native) native.dir = `/var/www/lamaste/native/${TUNNEL.fqdn}`;
+    const { name, config } = nginx.renderTunnelVhost(
+      'authenticated',
+      TUNNEL.fqdn,
+      D,
+      20020,
+      undefined,
+      {
+        userSurface: [{ route: 'nx', maxBodySizeMb: 10 }],
+        native,
+        nativeGuard: true,
+      },
+    );
+    installed.set(name, config);
+  };
   const url = '/api/nx/app/echo';
   const relayed = (token) => ({
     method: 'GET',
@@ -1287,6 +1311,18 @@ test('a bearer token the panel finds no longer live is answered with the challen
   try {
     await lib.syncNativeAppFiles({ logger: quiet });
     const issued = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+
+    // The host's first native client: its files are written, but the
+    // rewrite that adds its native locations failed or is held — nginx
+    // still routes /.well-known/oauth-protected-resource to the backend and
+    // answers with the plain challenge. So does the panel.
+    await installVhost(false);
+    const held = await lib.verifyUserSurfaceRelay(relayed('not-a-token-the-broker-issued'));
+    assert.equal(held.invalidToken, true);
+    assert.equal(held.nativeHost, null, 'a held rewrite: no metadata named');
+    assert.equal(nativeBearerChallenge(held.nativeHost), 'Bearer error="invalid_token"');
+
+    await installVhost(true);
     const { grant } = await lib.findRefreshToken(sha(issued.refresh_token));
     // Every way a token stops being live is the one refusal: an unknown
     // token, then its grant revoked.
@@ -1312,23 +1348,29 @@ test('a bearer token the panel finds no longer live is answered with the challen
       );
     }
 
-    // The host serving no native client any more (its discovery document
-    // gone): the plain challenge, as the vhost then renders it.
+    // The host serving no native client any more: until its vhost is
+    // rewritten nginx still names the metadata, and so does the panel; once
+    // the vhost without native locations is installed, neither does.
     clients = [{ ...served, served: false, reason: 'disabled' }];
     await lib.syncNativeAppFiles({ logger: quiet });
+    assert.equal(
+      (await lib.verifyUserSurfaceRelay(relayed(issued.access_token))).nativeHost,
+      TUNNEL.fqdn,
+    );
+    await installVhost(false);
     const plain = await lib.verifyUserSurfaceRelay(relayed(issued.access_token));
     assert.equal(plain.invalidToken, true);
     assert.equal(plain.nativeHost, null);
     assert.equal(nativeBearerChallenge(plain.nativeHost), 'Bearer error="invalid_token"');
 
-    // The route served by no host: no host to name.
-    clients = [served];
-    await lib.syncNativeAppFiles({ logger: quiet });
-    assert.equal(await lib.nativeHostOfRoute('nx', quiet), TUNNEL.fqdn);
+    // No installed vhost, or a route no host serves: no host to name.
+    installed.clear();
+    assert.equal(await lib.nativeHostOfRoute('nx', quiet), null);
     assert.equal(await lib.nativeHostOfRoute('elsewhere', quiet), null);
   } finally {
     lib.setNativeFilesDepsForTests(null);
     lib.setServedUserSurfaceHostForTests(null);
+    lib.setInstalledVhostReaderForTests(null);
   }
 });
 

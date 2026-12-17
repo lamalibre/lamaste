@@ -449,6 +449,14 @@ export function setServedUserSurfaceHostForTests(fn) {
   servedHostForTests = fn;
 }
 
+/** @type {((name: string) => Promise<string | null>) | null} */
+let installedVhostForTests = null;
+
+/** Tests: the installed vhosts a bearer challenge reads (null: sites-available). */
+export function setInstalledVhostReaderForTests(fn) {
+  installedVhostForTests = fn;
+}
+
 /** @param {object | null} deps the deps of `reconcileUserSurfaceVhosts` */
 export function setUserSurfaceReconcileDepsForTests(deps) {
   reconcileDepsOverride = deps;
@@ -672,12 +680,14 @@ export async function verifyUserSurfaceRelay(request) {
 }
 
 /**
- * The host that serves `route` when it serves a native client — what an
- * `invalid_token` challenge names (core `nativeBearerChallenge`), decided
- * as the vhost's own challenge is (`native-files.js` `nativeHostOf`: the
- * host's discovery document is installed): a request reaches the panel
- * only through the host serving its route. Null otherwise, and when it
- * cannot be read (logged): the 401 is still answered, without metadata.
+ * The host that serves `route` when its **installed** vhost names its
+ * Protected Resource Metadata in a bearer's challenge — what the panel's
+ * own `invalid_token` names (core `nativeBearerChallenge`), read from that
+ * vhost (`nginx.js` `installedNativeChallengeHost`), so nginx's answer and
+ * the panel's are the same while a rewrite is failed or held: a request
+ * reaches the panel only through the host serving its route. Null
+ * otherwise, and when it cannot be read (logged): the 401 is still
+ * answered, without metadata.
  *
  * @param {string} route
  * @param {import('pino').Logger} [logger]
@@ -687,8 +697,8 @@ export async function nativeHostOfRoute(route, logger) {
   try {
     const host = await servedUserSurfaceHost(route);
     if (!host) return null;
-    const { nativeHostOf } = await import('./native-files.js');
-    return (await nativeHostOf(host.fqdn)) ? host.fqdn.toLowerCase() : null;
+    const { installedNativeChallengeHost, readInstalledVhost } = await import('./nginx.js');
+    return await installedNativeChallengeHost(host, installedVhostForTests ?? readInstalledVhost);
   } catch (err) {
     logger?.warn?.(
       { route, err: err instanceof Error ? err.message : String(err) },

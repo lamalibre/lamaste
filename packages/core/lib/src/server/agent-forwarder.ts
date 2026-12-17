@@ -574,10 +574,19 @@ export async function userSurfacePlugin(
       return reply.code(503).send({ error: 'The plugin is not available right now' });
     }
     if (!relay.ok && relay.invalidToken === true) {
-      return reply
-        .code(401)
-        .header('www-authenticate', nativeBearerChallenge(relay.nativeHost ?? null))
-        .send({ error: 'invalid_token' });
+      let challenge: string;
+      try {
+        challenge = nativeBearerChallenge(relay.nativeHost ?? null);
+      } catch (err) {
+        // A host the challenge cannot name: still the token's refusal,
+        // without the metadata — never a 500.
+        request.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'A bearer challenge could not name its host; answered without resource_metadata',
+        );
+        challenge = nativeBearerChallenge(null);
+      }
+      return reply.code(401).header('www-authenticate', challenge).send({ error: 'invalid_token' });
     }
     if (!relay.ok || relay.route !== route) {
       return reply.code(401).send({ error: 'unauthenticated' });

@@ -70,6 +70,7 @@ import {
   parseSignInEventsWire,
   protectedResourceMetadataUrl,
   nativeBearerChallenge,
+  isLiteralHostname,
   NATIVE_BEARER_CHALLENGE,
   renderAppleAppSiteAssociation,
   renderAssetLinks,
@@ -1451,7 +1452,15 @@ test('nativeBearerChallenge: the one challenge of a refused bearer token, nginxâ
     'a..example',
     '',
     '$host',
+    'localhost',
+    `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(63)}`,
   ]) {
     assert.throws(() => nativeBearerChallenge(bad), /literal hostname/, bad);
+    assert.equal(isLiteralHostname(bad), false, bad);
   }
+  // The one check: two labels or more, as the vhost generator requires.
+  for (const good of ['a.b', 'App.Example.com', 'x-1.y-2.example']) {
+    assert.equal(isLiteralHostname(good), true, good);
+  }
+  assert.equal(isLiteralHostname(undefined), false);
 });

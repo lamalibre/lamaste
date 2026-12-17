@@ -404,14 +404,25 @@ export const NATIVE_BEARER_CHALLENGE = 'Bearer error="invalid_token"';
  */
 export function nativeBearerChallenge(nativeHost: string | null): string {
   if (nativeHost === null) return NATIVE_BEARER_CHALLENGE;
-  if (!LITERAL_HOSTNAME_RE.test(nativeHost)) {
+  if (!isLiteralHostname(nativeHost)) {
     throw new Error('A bearer challenge names a literal hostname');
   }
   return `${NATIVE_BEARER_CHALLENGE}, resource_metadata="${protectedResourceMetadataUrl(nativeHost)}"`;
 }
 
 const LITERAL_HOSTNAME_RE =
-  /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+  /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+/**
+ * Whether `name` is a hostname that may be written as a literal into a
+ * vhost or a header: two or more labels of letters, digits and inner `-`
+ * (each 1–63 characters), 253 characters at most — no `$`, quote, space or
+ * other character nginx or a header would read. The one check the vhost
+ * generator (serverd `nginx.js`) and {@link nativeBearerChallenge} share.
+ */
+export function isLiteralHostname(name: unknown): name is string {
+  return typeof name === 'string' && LITERAL_HOSTNAME_RE.test(name);
+}
 
 /** One served native client of a host, as its discovery document lists it. */
 export type ProtectedResourceMetadataClient =
