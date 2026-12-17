@@ -220,16 +220,16 @@ A person's grants with every native client; `404 user_not_found`.
 A request to `https://<host>/api/<route>/app/*` carrying `Authorization` is authenticated by its token **instead of** a session cookie (a cookie beside it is ignored — a browser never attaches a bearer token by itself).
 
 1. **Gatekeeper** (`/authz/user-surface/<fqdn>`, which already receives the request's headers) takes the bearer path for the `Bearer` scheme only — any other `Authorization` (a Basic login a browser cached for the host) is ignored and the session decides — and requires exactly `Bearer <compact JWS>` (≤ 8 KiB) and verifies it (core `verifyNativeAccessToken`): `alg: RS256`, `typ: at+jwt`, a `kid` of the issuer's key set (from Authelia's `jwks.json`, cached, fetched again on an unknown key or a bad signature at most every 30 s), the signature, `iss` = `https://auth.<domain of the host>`, `aud` containing `https://<fqdn>`, `client_id` = one of the host's native clients, of either kind (from the panel's `native-apps.json` projection, which lists each with its `kind`; missing or unreadable → every bearer refused), `exp` in the future, `iat`/`nbf` within 30 s, a lifetime of at most 15 minutes (+30 s), a UUID `jti`, a Lamaste username in `preferred_username`. Then exactly a session's checks: domain membership (external members only where they would be admitted), the host's grant on a `restricted` host, the route served on this host. It signs the panel's relay assertion with `credential: { kind: "bearer", clientId, tokenSha256, exp }` beside the username. A token that fails → `401` with `X-Lamalibre-Refusal: invalid_token`; no keys yet → `503`.
-2. **nginx** answers a bearer's `401` as `401 { "error": "invalid_token" }` with `WWW-Authenticate: Bearer error="invalid_token"` (a session's stays `{ "error": "unauthenticated" }`), and never passes `Authorization` to the panel.
+2. **nginx** answers a bearer's `401` as `401 { "error": "invalid_token" }` with `WWW-Authenticate: Bearer error="invalid_token"` — on a host with a served native client also `resource_metadata` ([discovery](#discovery-protected-resource-metadata)) (a session's stays `{ "error": "unauthenticated" }`), and never passes `Authorization` to the panel.
 3. **The panel** requires the token to be **live**: recorded by the broker for a grant that has not ended, of this client and this person, within its lifetimes — else the same `401 invalid_token`. A live token for a route or a client that is not served for now (a hosting moving, the host disabled) is `503 { "error": "The plugin is not available right now" }`, so the app keeps it. Ending a grant therefore ends its access tokens at once; an access token minted any other way than through the broker is never accepted. The rest is a browser session's path: the user resolved in the directory (active, entitled, the plugin ready) and forwarded to the agent half as the same `{ type: "user", userId, username, roles }` caller — the half never sees the token, the client or the grant. The `Origin` rule for requests that change something is waived for a bearer (a native HTTP stack sends no `Origin`, and no browser attaches the token); `Sec-Fetch-*` rules stay. An open response ends when its grant ends (`grant_revoked`).
 
 ## Desktop apps
 
-A desktop app (Windows, macOS, Linux) cannot claim an HTTPS path on the host, so its client — `kind: "desktop"` — redirects to a listener the app opens on the device: RFC 8252 §7.3. Registered with its `loopbackPaths`, it is rendered with the redirect URIs `http://127.0.0.1<path>` and **no port**. Authelia (4.39.28, verified 2026-11-17) compares a loopback IP literal's redirect without its port and its path exactly, so the app listens on any free port; `localhost`, `[::1]` and `https://127.0.0.1` are refused against it. A desktop client has no association files and nothing on the host: no `/.well-known/` file and no redirect page are served for it. Everything else is a mobile client's: the broker, grants, rotation, reuse, standing, revocation per device, sign-in events, the bearer path — the agent half sees the same `user` caller.
+A desktop app (Windows, macOS, Linux) cannot claim an HTTPS path on the host, so its client — `kind: "desktop"` — redirects to a listener the app opens on the device: RFC 8252 §7.3. Registered with its `loopbackPaths`, it is rendered with the redirect URIs `http://127.0.0.1<path>` and **no port**. Authelia (4.39.28, verified 2026-11-17) compares a loopback IP literal's redirect without its port and its path exactly, so the app listens on any free port; `localhost`, `[::1]` and `https://127.0.0.1` are refused against it. A desktop client has no association files and no redirect page on the host; the host serves only its [discovery document](#discovery-protected-resource-metadata). Everything else is a mobile client's: the broker, grants, rotation, reuse, standing, revocation per device, sign-in events, the bearer path — the agent half sees the same `user` caller.
 
 What the app must do:
 
-1. Read the issuer's settings at `https://auth.<domain>/.well-known/openid-configuration`.
+1. From the host's address alone: fetch `https://<host>/.well-known/oauth-protected-resource` ([discovery](#discovery-protected-resource-metadata)), check that `resource` is the origin `https://<host>`, and take the client of kind `desktop` from `lamaste_native_clients` — or, configured with a client id, check that it is listed (if not, the app is not set up for this host or is switched off: say so before any browser opens). Then read the issuer's settings at `<authorization_servers[0]>/.well-known/openid-configuration` (`https://auth.<domain>`).
 2. Bind a TCP listener on `127.0.0.1` only (never `0.0.0.0`), on port 0 — any free port — before it opens the browser.
 3. Open the **system browser**, never an embedded web view (RFC 8252 §8.12), at the authorization endpoint with `response_type=code`, its `client_id`, `redirect_uri=http://127.0.0.1:<port><registered path>`, `scope=openid offline_access profile`, a fresh `state` and a PKCE `S256` `code_challenge`.
 4. Accept one request on the listener, check `state`, answer a short page saying the window can be closed, and close the listener.
@@ -241,6 +241,41 @@ What the app must do:
 10. Call `https://<host>/api/<route>/app/*` with `Authorization: Bearer <access token>`.
 
 **An unattended device** (signed in once by a dedicated account, offline for hours or days): its grant ends when it is not refreshed for `idleDays`, so set `idleDays` above the longest outage expected, and `absoluteDays` to how often a fresh sign-in is acceptable (up to 365). Each sign-in shows Authelia's consent screen once (`offline_access`). Give the account only the plugin role the device needs; a lost or compromised device's grant is ended from the panel or the CLI.
+
+## Discovery: Protected Resource Metadata
+
+Every application host with a **served** native client of either kind (enabled; its host present, enabled and not public; its domain active) publishes OAuth 2.0 Protected Resource Metadata (RFC 9728) at `GET https://<host>/.well-known/oauth-protected-resource`, before any authorization, as it serves its association files. A host with no served client serves no document (the request meets the host's usual authorization). Design: `native-client-discovery-design.md`.
+
+```json
+{
+  "resource": "https://app.example.com",
+  "authorization_servers": ["https://auth.example.com"],
+  "bearer_methods_supported": ["header"],
+  "scopes_supported": ["openid", "offline_access", "profile"],
+  "lamaste_native_clients": [
+    {
+      "client_id": "lamaste-native-pos",
+      "kind": "mobile",
+      "redirect_uris": ["https://app.example.com/app/callback"]
+    },
+    {
+      "client_id": "lamaste-native-till",
+      "kind": "desktop",
+      "redirect_uris": ["http://127.0.0.1/callback"]
+    }
+  ]
+}
+```
+
+- `resource` — the host's origin, which is the audience of its access tokens. Fetched from the host's address (`https://<host>/.well-known/oauth-protected-resource`), it is exactly the resource identifier the URL was built from, as RFC 9728 §3.3 requires. Found through a `401`'s `resource_metadata`, §3.3 says `resource` MUST be "identical to the URL that the client used to make the request" — here a URL under `/api/<route>/app/`, which `resource` is not. **The trade-off:** the protected resource is the whole host and its origin is the token audience, so a Lamaste-aware app compares `resource` with the **origin** of the URL it requested; a strict generic RFC 9728 client may reject the document reached from a `401` and should start from the host's address instead.
+- `authorization_servers` — the sign-in of the host's domain; read its `/.well-known/openid-configuration` next.
+- `lamaste_native_clients` — a Lamaste extension member (vendor-prefixed): the host's served clients only, at most one per kind, mobile first: id, kind, and the redirect URIs exactly as Authelia has them (a desktop client's `http://127.0.0.1<path>`, no port). Nothing else: no lifetimes, associations, grants, people, routes or plugins.
+
+Served `application/json`, `Cache-Control: max-age=300`, `X-Content-Type-Options: nosniff`, from `/var/www/lamaste/native/<host>/oauth-protected-resource.json` (0640; core `renderProtectedResourceMetadata`), rewritten when it changes: at once on a client's creation, change, enabling, disabling, deletion or move to another host; within a minute on other host changes (a host enabled, disabled or made public, a domain activated or removed), by the panel's minute tick. A client switched off disappears from it; the last one going takes the document and its location with it. A host whose clients cannot be rendered (refused by the core's renderers) is logged and serves no file and no location, and its `401` names no document; the other hosts are not held up. A failing state database stops the sync before anything is written or removed.
+
+A refused bearer token on such a host is answered `401 {"error":"invalid_token"}` with `WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://<host>/.well-known/oauth-protected-resource"` (RFC 9728 §5.1), so an app holding only a stale token finds the host's client and sign-in again. On a host without a served native client the challenge is `Bearer error="invalid_token"` alone, and its vhost is unchanged.
+
+**Why it is public.** A public client's id is no secret (RFC 6749 §2.2, RFC 8252 §8.4): it is in every authorization URL and every copy of the app, and knowing it only lets someone start a sign-in, which still needs the person's password and second factor, Authelia's policy and the broker's standing check. A mobile client's bundles and redirect paths are public in its association files already. The document names that host's clients only; nothing on `auth.<domain>` lists clients or hosts (RFC 8414's authorization-server metadata would have listed every host's). There is no per-client switch: a host that should show nothing has no native client.
 
 ## App association files
 

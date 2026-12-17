@@ -42,8 +42,7 @@ import {
   nativeClientId,
   nativeClientLifetimesValid,
   nativeClientUpdateKindError,
-  nativeLoopbackRedirectUris,
-  nativeRedirectUris,
+  nativeClientRedirectUris,
   siteUserSurfaceRoute,
   userSurfaceHosts,
 } from '@lamalibre/lamaste';
@@ -161,8 +160,8 @@ export function resolveNativeClient(client, state) {
  * client's on its host (none while the host is unresolved).
  */
 function redirectUrisOf(resolved) {
-  if (resolved.kind === 'desktop') return nativeLoopbackRedirectUris(resolved.loopbackPaths);
-  return resolved.fqdn ? nativeRedirectUris(resolved.fqdn, resolved.redirectPaths) : [];
+  if (resolved.kind !== 'desktop' && !resolved.fqdn) return [];
+  return nativeClientRedirectUris(resolved);
 }
 
 /** The API's view of a resolved client. */
@@ -284,7 +283,8 @@ export async function writeNativeAppsProjection(served) {
 
 /**
  * Render Authelia and Gatekeeper's projection again, then what the hosts
- * serve: the app association files and redirect pages (`native-files.js`)
+ * serve: the discovery documents, app association files and redirect pages
+ * (`native-files.js`)
  * and the vhosts of `hosts` — the hosts whose client changed (best effort;
  * warnings).
  *
@@ -310,7 +310,7 @@ async function syncProviders(logger, hosts = []) {
     logger?.warn({ err: err.message }, 'Native app files were not written');
     warnings.push({
       step: 'files',
-      message: `The app association files were not written (${err.message}); the panel writes them again within a minute`,
+      message: `The hosts' native app files (discovery document, association files) were not written (${err.message}); the panel writes them again within a minute`,
     });
   }
   for (const host of hosts) {

@@ -97,6 +97,15 @@ anyway), `[::1]` (one form is enough; IPv4 loopback exists on every supported OS
 - Nothing else in nginx changes. The native guard (D1) already applies to a host with any native
   client.
 
+> **Revised (native-client discovery, `native-client-discovery-design.md`).** "Writes nothing for it"
+> now reads "writes only the discovery document": a host with a served desktop client serves
+> `/.well-known/oauth-protected-resource` (RFC 9728 — its resource, its domain's sign-in, its
+> served clients of both kinds), written by `lib/native-files.js` as `oauth-protected-resource.json`
+> and located before authorization like the association files. Still no association file, no
+> redirect page and no redirect-path location for a desktop client. A refused bearer on the host
+> names the document in `WWW-Authenticate` (`resource_metadata`). Hosts without a served native
+> client render byte for byte as before.
+
 ### D4. Lifetimes for unattended devices
 
 Unchanged rules, unchanged bounds: access token 5–15 minutes, idle and absolute 1–365 days, idle ≤

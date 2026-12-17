@@ -15,14 +15,16 @@
  * session is.
  *
  * This module is browser-safe (no Node imports): the client's shape and
- * limits, its id, its redirect paths, the app association files the host
- * serves, and the words of the grant lifecycle the panel, its UI and its
+ * limits, its id, its redirect paths, the app association files and the
+ * Protected Resource Metadata (RFC 9728) the host serves, and the words of the grant lifecycle the panel, its UI and its
  * CLI share. The token verifier, the sign-in events and the Authelia
  * rendering live elsewhere (`native-token.ts`, `sign-in-events.ts`,
  * `server/authelia.ts`).
  */
 
 import { z } from 'zod';
+
+import { HOSTNAME_REGEX } from './constants.js';
 
 // ---------------------------------------------------------------------------
 // Client id
@@ -207,6 +209,28 @@ export function nativeLoopbackRedirectUris(paths: readonly string[]): string[] {
   });
 }
 
+/** What a native client's redirect URIs are rendered from, by its kind. */
+export type NativeClientRedirectSpec =
+  | {
+      readonly kind?: 'mobile' | undefined;
+      readonly fqdn: string;
+      readonly redirectPaths: readonly string[];
+    }
+  | { readonly kind: 'desktop'; readonly loopbackPaths: readonly string[] };
+
+/**
+ * The redirect URIs a native client is registered with at Authelia, by its
+ * kind: a mobile client's on its host ({@link nativeRedirectUris}), a
+ * desktop client's on the device's loopback ({@link nativeLoopbackRedirectUris}).
+ * The one rule every side renders them by — Authelia's client, the API's
+ * view, the host's discovery document.
+ */
+export function nativeClientRedirectUris(client: NativeClientRedirectSpec): string[] {
+  return client.kind === 'desktop'
+    ? nativeLoopbackRedirectUris(client.loopbackPaths)
+    : nativeRedirectUris(client.fqdn, client.redirectPaths);
+}
+
 // ---------------------------------------------------------------------------
 // App association files
 // ---------------------------------------------------------------------------
@@ -335,6 +359,116 @@ export function renderAssetLinks(associations: NativeAssociations): unknown[] | 
 }
 
 // ---------------------------------------------------------------------------
+// Protected Resource Metadata (RFC 9728): how an app finds a host's client
+// ---------------------------------------------------------------------------
+
+/**
+ * Where an application host with a served native client publishes its
+ * OAuth 2.0 Protected Resource Metadata (RFC 9728 §3), before any
+ * authorization.
+ */
+export const PROTECTED_RESOURCE_METADATA_PATH = '/.well-known/oauth-protected-resource';
+
+/**
+ * The Lamaste extension member of that document listing the host's served
+ * native clients (RFC 9728 §2 allows extension members; an unregistered one
+ * carries a vendor prefix).
+ */
+export const PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER = 'lamaste_native_clients';
+
+/** The bearer methods an application host accepts: the `Authorization` header only. */
+export const PROTECTED_RESOURCE_BEARER_METHODS = Object.freeze(['header'] as const);
+
+/**
+ * The URL of a host's Protected Resource Metadata —
+ * `https://<fqdn>/.well-known/oauth-protected-resource`, what the bearer
+ * path's `401` names in `WWW-Authenticate` (RFC 9728 §5.1).
+ */
+export function protectedResourceMetadataUrl(fqdn: string): string {
+  return `${nativeAudience(fqdn)}${PROTECTED_RESOURCE_METADATA_PATH}`;
+}
+
+/** One served native client of a host, as its discovery document lists it. */
+export type ProtectedResourceMetadataClient =
+  | {
+      readonly clientId: string;
+      readonly kind?: 'mobile' | undefined;
+      readonly redirectPaths: readonly string[];
+    }
+  | {
+      readonly clientId: string;
+      readonly kind: 'desktop';
+      readonly loopbackPaths: readonly string[];
+    };
+
+/** The document's entry for one client. */
+export interface ProtectedResourceMetadataClientEntry {
+  readonly client_id: string;
+  readonly kind: NativeClientKind;
+  readonly redirect_uris: string[];
+}
+
+/** The Protected Resource Metadata of an application host. */
+export interface ProtectedResourceMetadata {
+  readonly resource: string;
+  readonly authorization_servers: string[];
+  readonly bearer_methods_supported: string[];
+  readonly scopes_supported: string[];
+  readonly [PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER]: ProtectedResourceMetadataClientEntry[];
+}
+
+/**
+ * The Protected Resource Metadata (RFC 9728) an application host publishes
+ * for its **served** native clients — or null when it has none (the host
+ * then serves no document). `resource` is the host's origin, which is the
+ * access token's audience ({@link nativeAudience}); `authorization_servers`
+ * the sign-in of the host's domain, `https://auth.<domain>`, whose OIDC
+ * discovery the app reads next; and the {@link PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER}
+ * member names each client by id, kind and the redirect URIs exactly as
+ * Authelia has them ({@link nativeClientRedirectUris}) — nothing else.
+ *
+ * At most one client per kind (a host holds one of each), listed in
+ * {@link NATIVE_CLIENT_KINDS} order; the members in a fixed order, so the
+ * same clients always give the same bytes. Pure; throws on a host that is
+ * not a lower-case hostname under `domain`, a client id that is not a
+ * native client's, or two clients of one kind.
+ */
+export function renderProtectedResourceMetadata(input: {
+  readonly fqdn: string;
+  readonly domain: string;
+  readonly clients: readonly ProtectedResourceMetadataClient[];
+}): ProtectedResourceMetadata | null {
+  const { fqdn, domain, clients } = input;
+  if (!HOSTNAME_REGEX.test(fqdn) || !HOSTNAME_REGEX.test(domain) || !fqdn.endsWith(`.${domain}`)) {
+    throw new Error('Not an application host under its domain');
+  }
+  if (clients.length === 0) return null;
+  const byKind = new Map<NativeClientKind, ProtectedResourceMetadataClientEntry>();
+  for (const client of clients) {
+    if (!isNativeClientId(client.clientId)) throw new Error('Not a native client id');
+    const kind: NativeClientKind = client.kind === 'desktop' ? 'desktop' : 'mobile';
+    if (byKind.has(kind)) throw new Error(`Two ${kind} clients on one host`);
+    const redirectUris =
+      client.kind === 'desktop'
+        ? nativeClientRedirectUris({ kind: 'desktop', loopbackPaths: client.loopbackPaths })
+        : nativeClientRedirectUris({ fqdn, redirectPaths: client.redirectPaths });
+    byKind.set(kind, { client_id: client.clientId, kind, redirect_uris: redirectUris });
+  }
+  const entries: ProtectedResourceMetadataClientEntry[] = [];
+  for (const kind of NATIVE_CLIENT_KINDS) {
+    const entry = byKind.get(kind);
+    if (entry) entries.push(entry);
+  }
+  return {
+    resource: nativeAudience(fqdn),
+    authorization_servers: [`https://auth.${domain}`],
+    bearer_methods_supported: [...PROTECTED_RESOURCE_BEARER_METHODS],
+    scopes_supported: [...NATIVE_CLIENT_SCOPES],
+    [PROTECTED_RESOURCE_NATIVE_CLIENTS_MEMBER]: entries,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The client as the administrator writes it
 // ---------------------------------------------------------------------------
 
@@ -346,7 +480,9 @@ export type NativeClientHostKind = (typeof NATIVE_CLIENT_HOST_KINDS)[number];
 /**
  * The kinds of native client: `mobile` — claimed HTTPS redirect paths on the
  * host and its app association files; `desktop` — loopback redirects on the
- * device, no files on the host. A host has at most one client of each kind.
+ * device, nothing on the host but its discovery document
+ * ({@link renderProtectedResourceMetadata}), which lists clients of both
+ * kinds. A host has at most one client of each kind.
  */
 export const NATIVE_CLIENT_KINDS = Object.freeze(['mobile', 'desktop'] as const);
 

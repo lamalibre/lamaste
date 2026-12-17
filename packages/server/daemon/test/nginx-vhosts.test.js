@@ -10,6 +10,7 @@
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -1478,6 +1479,160 @@ test('a host with a native client: association files and redirect paths before a
   assert.throws(() =>
     nginx.nativeAppLocations({ ...NATIVE, redirectPaths: ['/api/x'] }, 'beta.example'),
   );
+});
+
+const METADATA_LOCATION = '= /.well-known/oauth-protected-resource';
+const CHALLENGE_WITH_METADATA =
+  `add_header WWW-Authenticate 'Bearer error="invalid_token", ` +
+  `resource_metadata="https://app.beta.example/.well-known/oauth-protected-resource"' always;`;
+
+/** A desktop-only host: the discovery document, no redirect paths, no association files. */
+const DESKTOP_ONLY = Object.freeze({
+  dir: '/var/www/lamaste/native/app.beta.example',
+  redirectPaths: [],
+  appleAppSiteAssociation: false,
+  assetLinks: false,
+});
+
+function assertMetadataLocation(config, label) {
+  const body = locationBody(config, METADATA_LOCATION);
+  assert.match(body, /auth_request off;/, label);
+  assert.match(
+    body,
+    /alias \/var\/www\/lamaste\/native\/app\.beta\.example\/oauth-protected-resource\.json;/,
+    label,
+  );
+  assert.match(body, /default_type application\/json;/, label);
+  assert.match(body, /add_header Cache-Control "max-age=300" always;/, label);
+  assert.match(body, /add_header X-Content-Type-Options "nosniff" always;/, label);
+}
+
+test('a host with a served native client publishes its Protected Resource Metadata before any check, and its bearer 401 names it — through lamaste-priv', () => {
+  const hosts = {
+    mobile: NATIVE,
+    desktop: DESKTOP_ONLY,
+    // Both kinds: the vhost sees the mobile client's locations; one document lists both
+    both: NATIVE,
+  };
+  for (const [kind, native] of Object.entries(hosts)) {
+    for (const mode of ['authenticated', 'restricted']) {
+      const label = `${kind} ${mode}`;
+      const { config } = nginx.renderTunnelVhost(
+        mode,
+        'app.beta.example',
+        'beta.example',
+        20010,
+        '/etc/letsencrypt/live/app.beta.example',
+        { userSurface: [{ route: 'demo', maxBodySizeMb: 10 }], native, nativeGuard: true },
+      );
+      assert.doesNotThrow(() => validateVhost(config), label);
+      assertMetadataLocation(config, label);
+      assert.equal(config.split(`location ${METADATA_LOCATION} {`).length, 2, label);
+      assert.ok(
+        locationBody(config, '= /internal/lamaste/user-surface-invalid-token').includes(
+          CHALLENGE_WITH_METADATA,
+        ),
+        label,
+      );
+      if (native === DESKTOP_ONLY) {
+        // The document alone: no association file, no redirect page
+        assert.doesNotMatch(config, /apple-app-site-association|assetlinks|redirect\.html/, label);
+      } else {
+        assert.match(config, /apple-app-site-association/, label);
+      }
+    }
+  }
+  // A web surface, served or not, carries it too.
+  const site = { id: 'demo-site', fqdn: 'app.beta.example' };
+  for (const served of [true, false]) {
+    const { config } = nginx.renderWebSurfaceVhost(
+      site,
+      '/etc/letsencrypt/live/app.beta.example',
+      'beta.example',
+      {
+        route: 'demo',
+        maxBodySizeMb: 10,
+        treesDir: '/var/www/lamaste/apps/demo',
+        served,
+        native: DESKTOP_ONLY,
+      },
+    );
+    assert.doesNotThrow(() => validateVhost(config), `site served=${served}`);
+    assertMetadataLocation(config, `site served=${served}`);
+    assert.doesNotMatch(config, /apple-app-site-association|redirect\.html/);
+    if (served) assert.ok(config.includes(CHALLENGE_WITH_METADATA));
+  }
+  // A host that lost its last served client (native null): no location, the plain challenge.
+  const gone = nginx.renderTunnelVhost(
+    'authenticated',
+    'app.beta.example',
+    'beta.example',
+    20010,
+    undefined,
+    { userSurface: [{ route: 'demo', maxBodySizeMb: 10 }], native: null, nativeGuard: true },
+  ).config;
+  assert.doesNotThrow(() => validateVhost(gone));
+  assert.doesNotMatch(gone, /oauth-protected-resource|resource_metadata/);
+  assert.match(
+    locationBody(gone, '= /internal/lamaste/user-surface-invalid-token'),
+    /add_header WWW-Authenticate 'Bearer error="invalid_token"' always;/,
+  );
+});
+
+test('a host without a served native client renders byte for byte as before the discovery document', () => {
+  // SHA-256 of each rendering, taken from the generators before RFC 9728
+  // discovery was added (develop 5fdd5c82). Discovery only adds to a host
+  // with a served native client; these change only with a deliberate change
+  // to vhosts without one.
+  const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
+  const cert = '/etc/letsencrypt/live/app.beta.example';
+  const site = { id: 'demo-site', fqdn: 'app.beta.example' };
+  const pinned = [
+    [
+      nginx.renderTunnelVhost('authenticated', 'app.beta.example', 'beta.example', 20010, cert, {
+        userSurface: [{ route: 'demo', maxBodySizeMb: 10 }],
+      }).config,
+      'e0ae612e5ed5470dd5229ad59519552fef0f0cb2adba0f2e1a79f19fc82d7479',
+    ],
+    [
+      nginx.renderTunnelVhost('restricted', 'app.beta.example', 'beta.example', 20010, cert, {
+        userSurface: [
+          { route: 'demo', maxBodySizeMb: 10 },
+          { route: 'away', maxBodySizeMb: 10, served: false },
+        ],
+        // A client registered but not served: the guard alone
+        nativeGuard: true,
+      }).config,
+      '83382615333efc7d987196e94e12fe3caaa6eb741cdd75f1a7d4a935386431ac',
+    ],
+    [
+      nginx.renderTunnelVhost('public', 'app.beta.example', 'beta.example', 20010, cert, {}).config,
+      '6351906878e5c6489539b54d90d42bbae4d55ffb66d16bdcead9dacffb1aadd0',
+    ],
+    [
+      nginx.renderWebSurfaceVhost(site, cert, 'beta.example', {
+        route: 'demo',
+        maxBodySizeMb: 10,
+        treesDir: '/var/www/lamaste/apps/demo',
+        served: true,
+        joined: [{ route: 'other', maxBodySizeMb: 20 }],
+      }).config,
+      '9e196e5b5b50b8fd6746712da2beccd036733040df0a6e7e76dc3b3facfc54d8',
+    ],
+    [
+      nginx.renderWebSurfaceVhost(site, cert, 'beta.example', {
+        route: 'demo',
+        maxBodySizeMb: 10,
+        treesDir: '/var/www/lamaste/apps/demo',
+        served: false,
+      }).config,
+      '1d6d99ee85a8ecddade6783e134ef61e7fd827795d2d9c915a1d7e65c8b431e7',
+    ],
+  ];
+  for (const [config, digest] of pinned) {
+    assert.doesNotMatch(config, /oauth-protected-resource|resource_metadata/);
+    assert.equal(sha(config), digest);
+  }
 });
 
 test('a bound route not served is answered by nginx, never by the tunnel; a refused bearer token is a JSON 401 the app refreshes on', () => {

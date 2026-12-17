@@ -49,8 +49,7 @@ import {
   isNativeLoopbackPath,
   isNativeRedirectPath,
   nativeAudience,
-  nativeLoopbackRedirectUris,
-  nativeRedirectUris,
+  nativeClientRedirectUris,
 } from '../native-apps.js';
 import { externalGroup, memberGroup, oidcClientGroup, siteGroup } from '../owned-groups.js';
 import type { OidcClientDeclaration } from '../schemas.js';
@@ -1502,13 +1501,6 @@ interface AutheliaNativeClientCommon {
   readonly accessTokenMinutes: number;
   /** The refresh token's lifetime at Authelia — renewed at every rotation, so the idle lifetime. */
   readonly idleDays: number;
-}
-
-/** The redirect URIs a native client is rendered with, by its kind. */
-function nativeClientRedirectUris(client: AutheliaNativeClient): string[] {
-  return client.kind === 'desktop'
-    ? nativeLoopbackRedirectUris(client.loopbackPaths)
-    : nativeRedirectUris(client.fqdn, client.redirectPaths);
 }
 
 /** Whether a native client's redirect paths are there and valid for its kind. */
