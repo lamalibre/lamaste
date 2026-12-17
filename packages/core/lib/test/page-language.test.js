@@ -192,10 +192,10 @@ function textDirection(tag) {
 }
 
 test('a right-to-left language is recognised', () => {
-  for (const tag of ['ar', 'fa', 'he', 'ur', 'ps', 'yi', 'az-Arab']) {
+  for (const tag of ['ar', 'fa', 'he', 'ur', 'ps', 'yi', 'az-Arab', 'pa-Arab']) {
     assert.equal(textDirection(tag), 'rtl', tag);
   }
-  for (const tag of ['en', 'tr', 'az', 'de', 'sd-Deva', 'ks-Deva']) {
+  for (const tag of ['en', 'tr', 'az', 'de', 'pa', 'sd-Deva', 'ks-Deva']) {
     assert.equal(textDirection(tag), 'ltr', tag);
   }
 });

@@ -3,7 +3,7 @@
   "meta": {
     "number": 12,
     "name": "Enrollment Token Lifecycle",
-    "suite": "e2e",
+    "suite": "e2e-three-vm",
     "description": "12 — Enrollment Token Lifecycle (Three-VM)",
     "deps": [],
     "requires": ["multipass", "curl", "jq", "openssl"]

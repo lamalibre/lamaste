@@ -153,10 +153,17 @@ per device sign-in, not per refresh.
    (`revoked_by_admin`; a new sign-in succeeds) or by Authelia's refusal (`issuer_refused`), or the
    client was disabled. A grant already ended for the person's standing (by the minute tick, an
    offboarding or an administrator's change to their standing) answers the next refresh with a
-   plain `invalid_grant`. A person who can still sign in to Authelia (no role, no grant to a
-   restricted host, no longer a member) then gets `not_permitted` at the code exchange and the app
-   stops there; a disabled or removed person is stopped at Authelia's sign-in and never reaches the
-   exchange. Either way no loop forms.
+   plain `invalid_grant`, and the sign-in that follows stops at one of three places. A disabled or
+   removed person: at Authelia's sign-in page. A person no longer a member of the domain, or an
+   external member without the host's grant: at the client's authorization policy
+   (`lamaste_client_<id>`, deny by default), which sends `error=access_denied` to the redirect URI
+   and no code. A member with no role, or without a restricted host's grant, and a person whose
+   username a pending cleanup still names (`cleanup_pending`): at the code exchange, with
+   `not_permitted`. The policy reads the domain groups in Authelia's users file, which Authelia
+   reloads about a second after Lamaste writes it (longer while a failed rendering waits for the
+   minute tick), so a sign-in in that window reaches the exchange and meets `not_permitted`
+   instead. In every case the app does not start a sign-in again by itself, after `access_denied`
+   either, so no loop forms.
 9. Sign out by calling the revocation endpoint with the refresh token.
 10. Call `https://<host>/api/<route>/app/*` with `Authorization: Bearer <access token>`.
 
