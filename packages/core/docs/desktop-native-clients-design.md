@@ -149,11 +149,14 @@ per device sign-in, not per refresh.
 8. On `invalid_grant` at the code exchange or a refresh, read `lamaste_error`. With
    `"not_permitted"` the person may not use this app: say so, and do not start a sign-in again
    automatically (reference, "The person refused"). Without it, sign in again: the code was bad or
-   spent, the grant's idle or absolute lifetime ended, it was reused, ended by an administrator or
-   by Authelia's refusal (`issuer_refused`), or the client was disabled. A grant already ended for
-   the person's standing (by the minute tick, an offboarding or an administrator) answers the next
-   refresh with a plain `invalid_grant`; the sign-in that follows gets `not_permitted` at its code
-   exchange and the app stops there — no loop forms.
+   spent, the grant's idle or absolute lifetime ended, it was reused, ended by an administrator
+   (`revoked_by_admin`; a new sign-in succeeds) or by Authelia's refusal (`issuer_refused`), or the
+   client was disabled. A grant already ended for the person's standing (by the minute tick, an
+   offboarding or an administrator's change to their standing) answers the next refresh with a
+   plain `invalid_grant`. A person who can still sign in to Authelia (no role, no grant to a
+   restricted host, no longer a member) then gets `not_permitted` at the code exchange and the app
+   stops there; a disabled or removed person is stopped at Authelia's sign-in and never reaches the
+   exchange. Either way no loop forms.
 9. Sign out by calling the revocation endpoint with the refresh token.
 10. Call `https://<host>/api/<route>/app/*` with `Authorization: Bearer <access token>`.
 
