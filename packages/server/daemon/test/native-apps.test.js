@@ -25,7 +25,12 @@ import {
   NATIVE_LIFETIME_DAYS,
   NATIVE_REFUSAL_MEMBER,
   NATIVE_REFUSAL_NOT_PERMITTED,
+  RELAY_ASSERTION_HEADER,
+  RELAY_PANEL_AUDIENCE,
+  RELAY_PANEL_PORT,
+  nativeBearerChallenge,
   normalizeIdentityBlock,
+  signRelayAssertion,
 } from '@lamalibre/lamaste';
 import { createCallerAssertionVerifier, createSignInEventsHandler } from '@lamalibre/lamaste/agent';
 
@@ -1228,6 +1233,144 @@ test('a tick whose rewrite installs the guard still forgets the tokens the backe
   } finally {
     lib.setNativeHostVhostRefreshForTests(null);
     lib.setNativeVhostDepsForTests(null);
+  }
+});
+
+test('a bearer token the panel finds no longer live is answered with the challenge nginx gives: the host’s metadata where its installed vhost names it', async () => {
+  const { relaySigner } = await import('../src/lib/relay-signing.js');
+  const key = await relaySigner.current();
+  const root = path.join(dir, 'native-challenge');
+  const served = {
+    clientId: TUNNEL_CLIENT,
+    kind: 'desktop',
+    fqdn: TUNNEL.fqdn,
+    domain: D,
+    served: true,
+    redirectPaths: [],
+    loopbackPaths: ['/callback'],
+    associations: {},
+  };
+  let clients = [served];
+  lib.setNativeFilesDepsForTests({
+    root,
+    listNativeClients: async () => clients,
+    pageInputsOf: async () => ({ brand: null, language: 'en' }),
+  });
+  lib.setServedUserSurfaceHostForTests(async (route) => (route === 'nx' ? TUNNEL : null));
+  // The vhosts nginx has installed: what the panel's challenge follows.
+  const nginx = await import('../src/lib/nginx.js');
+  const installed = new Map();
+  lib.setInstalledVhostReaderForTests(async (name) => installed.get(name) ?? null);
+  /** Install the tunnel's vhost as the generator renders it, with or without its native locations. */
+  const installVhost = async (withNative) => {
+    const native = withNative ? await lib.nativeHostOf(TUNNEL.fqdn) : null;
+    assert.equal(Boolean(native), withNative, 'the files the vhost names are on disk');
+    // The test's files live in a temporary root; the vhost names the web root's.
+    if (native) native.dir = `/var/www/lamaste/native/${TUNNEL.fqdn}`;
+    const { name, config } = nginx.renderTunnelVhost(
+      'authenticated',
+      TUNNEL.fqdn,
+      D,
+      20020,
+      undefined,
+      {
+        userSurface: [{ route: 'nx', maxBodySizeMb: 10 }],
+        native,
+        nativeGuard: true,
+      },
+    );
+    installed.set(name, config);
+  };
+  const url = '/api/nx/app/echo';
+  const relayed = (token) => ({
+    method: 'GET',
+    headers: {
+      [RELAY_ASSERTION_HEADER]: signRelayAssertion(
+        {
+          aud: RELAY_PANEL_AUDIENCE,
+          port: RELAY_PANEL_PORT,
+          caller: {
+            type: 'user',
+            username: 'ayse',
+            credential: {
+              kind: 'bearer',
+              clientId: TUNNEL_CLIENT,
+              tokenSha256: sha(token),
+              exp: Math.floor(Date.now() / 1000) + 600,
+            },
+          },
+          method: 'GET',
+          target: { route: 'nx', path: url },
+        },
+        key,
+      ),
+    },
+    raw: { url },
+    log: quiet,
+  });
+  try {
+    await lib.syncNativeAppFiles({ logger: quiet });
+    const issued = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+
+    // The host's first native client: its files are written, but the
+    // rewrite that adds its native locations failed or is held — nginx
+    // still routes /.well-known/oauth-protected-resource to the backend and
+    // answers with the plain challenge. So does the panel.
+    await installVhost(false);
+    const held = await lib.verifyUserSurfaceRelay(relayed('not-a-token-the-broker-issued'));
+    assert.equal(held.invalidToken, true);
+    assert.equal(held.nativeHost, null, 'a held rewrite: no metadata named');
+    assert.equal(nativeBearerChallenge(held.nativeHost), 'Bearer error="invalid_token"');
+
+    await installVhost(true);
+    const { grant } = await lib.findRefreshToken(sha(issued.refresh_token));
+    // Every way a token stops being live is the one refusal: an unknown
+    // token, then its grant revoked.
+    for (const [why, token, change] of [
+      ['unknown token', 'not-a-token-the-broker-issued', async () => {}],
+      [
+        'grant revoked',
+        issued.access_token,
+        () => lib.revokeNativeGrants({ grantId: grant.grantId }, 'revoked_by_admin'),
+      ],
+    ]) {
+      await change();
+      const refused = await lib.verifyUserSurfaceRelay(relayed(token));
+      assert.equal(refused.ok, false, why);
+      assert.equal(refused.invalidToken, true, why);
+      assert.equal(refused.nativeHost, TUNNEL.fqdn, why);
+      // What core's forwarder sends, byte for byte what the vhost's own 401
+      // carries (nginx-vhosts.test.js pins the vhost line).
+      assert.equal(
+        nativeBearerChallenge(refused.nativeHost),
+        `Bearer error="invalid_token", resource_metadata="https://${TUNNEL.fqdn}/.well-known/oauth-protected-resource"`,
+        why,
+      );
+    }
+
+    // The host serving no native client any more: until its vhost is
+    // rewritten nginx still names the metadata, and so does the panel; once
+    // the vhost without native locations is installed, neither does.
+    clients = [{ ...served, served: false, reason: 'disabled' }];
+    await lib.syncNativeAppFiles({ logger: quiet });
+    assert.equal(
+      (await lib.verifyUserSurfaceRelay(relayed(issued.access_token))).nativeHost,
+      TUNNEL.fqdn,
+    );
+    await installVhost(false);
+    const plain = await lib.verifyUserSurfaceRelay(relayed(issued.access_token));
+    assert.equal(plain.invalidToken, true);
+    assert.equal(plain.nativeHost, null);
+    assert.equal(nativeBearerChallenge(plain.nativeHost), 'Bearer error="invalid_token"');
+
+    // No installed vhost, or a route no host serves: no host to name.
+    installed.clear();
+    assert.equal(await lib.nativeHostOfRoute('nx', quiet), null);
+    assert.equal(await lib.nativeHostOfRoute('elsewhere', quiet), null);
+  } finally {
+    lib.setNativeFilesDepsForTests(null);
+    lib.setServedUserSurfaceHostForTests(null);
+    lib.setInstalledVhostReaderForTests(null);
   }
 });
 

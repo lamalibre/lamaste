@@ -69,6 +69,9 @@ import {
   parseSignInEvents,
   parseSignInEventsWire,
   protectedResourceMetadataUrl,
+  nativeBearerChallenge,
+  isLiteralHostname,
+  NATIVE_BEARER_CHALLENGE,
   renderAppleAppSiteAssociation,
   renderAssetLinks,
   renderProtectedResourceMetadata,
@@ -1430,4 +1433,34 @@ test('sign-in events handler: end to end through callAgentHalf; only Lamaste, th
     server.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('nativeBearerChallenge: the one challenge of a refused bearer token, nginx’s and the panel’s', () => {
+  assert.equal(NATIVE_BEARER_CHALLENGE, 'Bearer error="invalid_token"');
+  assert.equal(nativeBearerChallenge(null), 'Bearer error="invalid_token"');
+  assert.equal(
+    nativeBearerChallenge('App.Example.com'),
+    'Bearer error="invalid_token", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource"',
+  );
+  // Written into a vhost inside single quotes and into a header: a literal
+  // hostname only.
+  for (const bad of [
+    "a.example'; x",
+    'a example',
+    'a.example"',
+    '-a.example',
+    'a..example',
+    '',
+    '$host',
+    'localhost',
+    `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(63)}`,
+  ]) {
+    assert.throws(() => nativeBearerChallenge(bad), /literal hostname/, bad);
+    assert.equal(isLiteralHostname(bad), false, bad);
+  }
+  // The one check: two labels or more, as the vhost generator requires.
+  for (const good of ['a.b', 'App.Example.com', 'x-1.y-2.example']) {
+    assert.equal(isLiteralHostname(good), true, good);
+  }
+  assert.equal(isLiteralHostname(undefined), false);
 });

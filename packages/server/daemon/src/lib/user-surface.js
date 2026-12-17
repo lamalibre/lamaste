@@ -449,6 +449,14 @@ export function setServedUserSurfaceHostForTests(fn) {
   servedHostForTests = fn;
 }
 
+/** @type {((name: string) => Promise<string | null>) | null} */
+let installedVhostForTests = null;
+
+/** Tests: the installed vhosts a bearer challenge reads (null: sites-available). */
+export function setInstalledVhostReaderForTests(fn) {
+  installedVhostForTests = fn;
+}
+
 /** @param {object | null} deps the deps of `reconcileUserSurfaceVhosts` */
 export function setUserSurfaceReconcileDepsForTests(deps) {
   reconcileDepsOverride = deps;
@@ -610,11 +618,12 @@ async function panelVerifyKeys() {
  *
  * @param {import('fastify').FastifyRequest} request
  * A native app's bearer credential must be live too ({@link liveBearer}):
- * else `invalidToken`, answered 401 `invalid_token` so the app refreshes —
+ * else `invalidToken`, answered 401 `invalid_token` so the app refreshes,
+ * naming the host's metadata as nginx's own 401 does ({@link nativeHostOfRoute}) —
  * or, when the route or the client is not served for now, `unavailable`
  * (503: the token stays good).
  *
- * @returns {Promise<{ ok: true, username: string, route: string, bearer?: { grantId: string } } | { ok: false, reason: string, invalidToken?: boolean, unavailable?: boolean }>}
+ * @returns {Promise<{ ok: true, username: string, route: string, bearer?: { grantId: string } } | { ok: false, reason: string, invalidToken?: boolean, nativeHost?: string | null, unavailable?: boolean }>}
  */
 export async function verifyUserSurfaceRelay(request) {
   let keys;
@@ -655,7 +664,12 @@ export async function verifyUserSurfaceRelay(request) {
     request.log.info({ reason: live.reason }, 'User-surface bearer token not live');
     return live.unavailable
       ? { ok: false, reason: live.reason, unavailable: true }
-      : { ok: false, reason: live.reason, invalidToken: true };
+      : {
+          ok: false,
+          reason: live.reason,
+          invalidToken: true,
+          nativeHost: await nativeHostOfRoute(target.route, request.log),
+        };
   }
   return {
     ok: true,
@@ -663,6 +677,35 @@ export async function verifyUserSurfaceRelay(request) {
     route: target.route,
     bearer: { grantId: live.grantId },
   };
+}
+
+/**
+ * The host that serves `route` when its **installed** vhost names its
+ * Protected Resource Metadata in a bearer's challenge — what the panel's
+ * own `invalid_token` names (core `nativeBearerChallenge`), read from that
+ * vhost (`nginx.js` `installedNativeChallengeHost`), so nginx's answer and
+ * the panel's are the same while a rewrite is failed or held: a request
+ * reaches the panel only through the host serving its route. Null
+ * otherwise, and when it cannot be read (logged): the 401 is still
+ * answered, without metadata.
+ *
+ * @param {string} route
+ * @param {import('pino').Logger} [logger]
+ * @returns {Promise<string | null>}
+ */
+export async function nativeHostOfRoute(route, logger) {
+  try {
+    const host = await servedUserSurfaceHost(route);
+    if (!host) return null;
+    const { installedNativeChallengeHost, readInstalledVhost } = await import('./nginx.js');
+    return await installedNativeChallengeHost(host, installedVhostForTests ?? readInstalledVhost);
+  } catch (err) {
+    logger?.warn?.(
+      { route, err: err instanceof Error ? err.message : String(err) },
+      "Could not read the host's native clients for a bearer challenge",
+    );
+    return null;
+  }
 }
 
 /**

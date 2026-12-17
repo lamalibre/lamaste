@@ -31,7 +31,8 @@ import {
   ASSET_LINKS_PATH,
   PROTECTED_RESOURCE_METADATA_PATH,
   isNativeRedirectPath,
-  protectedResourceMetadataUrl,
+  nativeBearerChallenge,
+  isLiteralHostname,
 } from '@lamalibre/lamaste';
 import {
   nativeRedirectPageHeaders,
@@ -408,11 +409,8 @@ function assertHostUnderDomain(fqdn, domain) {
  * expand a variable there — so it is checked here, not trusted to the
  * callers' validation.
  */
-const LITERAL_HOSTNAME_RE =
-  /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
-
 function assertLiteralHostname(name) {
-  if (typeof name !== 'string' || !LITERAL_HOSTNAME_RE.test(name)) {
+  if (!isLiteralHostname(name)) {
     throw new Error(`Invalid hostname for nginx vhost: ${name}`);
   }
 }
@@ -1618,7 +1616,7 @@ ${USER_SURFACE_PROXY_HEADERS}
         default_type application/json;
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header WWW-Authenticate '${bearerChallenge(fqdn, native)}' always;
+        ${bearerChallengeLine(bearerChallenge(fqdn, native))}
         return 401 '{"error":"invalid_token"}';
     }
 
@@ -1646,11 +1644,11 @@ ${routes.join('')}${withheld.join('')}`;
 
 /**
  * The `WWW-Authenticate` value of a refused bearer token on host `fqdn`:
- * `Bearer error="invalid_token"`, and on a host with a served native client
- * `resource_metadata="https://<fqdn>/.well-known/oauth-protected-resource"`
- * (RFC 9728 §5.1). Written inside single quotes in the vhost: the hostname
- * is checked here as a literal hostname (letters, digits, `-` and `.`
- * only), so the value holds no quote, backslash, `$`, `;`, brace or
+ * core `nativeBearerChallenge` — the panel's own `401 invalid_token` uses
+ * the same renderer — naming the host's metadata only on a host with a
+ * served native client. Written inside single quotes in the vhost: the
+ * hostname is checked here as a literal hostname (letters, digits, `-` and
+ * `.` only), so the value holds no quote, backslash, `$`, `;`, brace or
  * whitespace nginx would read.
  *
  * @param {string} fqdn
@@ -1658,10 +1656,35 @@ ${routes.join('')}${withheld.join('')}`;
  * @returns {string}
  */
 function bearerChallenge(fqdn, native) {
-  const challenge = 'Bearer error="invalid_token"';
-  if (!native) return challenge;
+  if (!native) return nativeBearerChallenge(null);
   assertLiteralHostname(fqdn);
-  return `${challenge}, resource_metadata="${protectedResourceMetadataUrl(fqdn)}"`;
+  return nativeBearerChallenge(fqdn);
+}
+
+/** The line of a vhost that answers a refused bearer token, for `challenge`. */
+const bearerChallengeLine = (challenge) => `add_header WWW-Authenticate '${challenge}' always;`;
+
+/**
+ * The host whose **installed** vhost answers a refused bearer token with the
+ * challenge naming its Protected Resource Metadata, or null: the panel's own
+ * `401 invalid_token` follows the vhost nginx serves, never the files or
+ * clients on disk, so it names the metadata exactly when nginx routes
+ * `/.well-known/oauth-protected-resource` to the document — not while the
+ * rewrite that adds it failed or is held, nor after one that removed it.
+ * Both the decision and the value are read from the line
+ * {@link bearerChallenge} wrote, rendered by the same core function.
+ *
+ * @param {{ kind: 'site' | 'tunnel', id: string, fqdn: string }} host
+ * @param {(name: string) => Promise<string | null>} [read]
+ * @returns {Promise<string | null>}
+ */
+export async function installedNativeChallengeHost(host, read = readInstalledVhost) {
+  if (!isLiteralHostname(host.fqdn)) return null;
+  const fqdn = host.fqdn.toLowerCase();
+  const name = host.kind === 'site' ? `lamalibre-lamaste-site-${host.id}` : appVhostName(fqdn);
+  const installed = await read(name);
+  if (installed === null) return null;
+  return installed.includes(bearerChallengeLine(nativeBearerChallenge(fqdn))) ? fqdn : null;
 }
 
 /**

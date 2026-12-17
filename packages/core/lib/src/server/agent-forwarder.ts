@@ -96,6 +96,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { parseCallerIdentity } from '../caller-assertion.js';
 import type { UserCallerIdentity } from '../caller-assertion.js';
 import { RESERVED_API_PREFIXES } from '../constants.js';
+import { nativeBearerChallenge } from '../native-apps.js';
 import { AGENT_HALF_HOOKS_PREFIX } from '../hooks/index.js';
 import { AGENT_HALF_IDENTITY_PREFIX } from '../identity.js';
 import { AGENT_HALF_PEERS_PREFIX, PEER_DELEGATION_HEADER } from '../peers.js';
@@ -510,7 +511,9 @@ export interface UserSurfaceOptions extends AgentForwardTimeouts {
  *    request) — unless it came with a native app's bearer token
  *    (`bearer` on the relay check; no browser attaches one by itself). A
  *    bearer token that is not live is answered 401 `{ error:
- *    'invalid_token' }` with `WWW-Authenticate`, one whose route or client
+ *    'invalid_token' }` with `WWW-Authenticate` (core
+ *    `nativeBearerChallenge`: the host's metadata when it serves a native
+ *    client, as nginx's own 401 names it), one whose route or client
  *    is not served for now 503;
  * 5. the directory must know the user for this plugin
  *    (`resolveUserCaller`) — else its 403, 404 or 503;
@@ -571,10 +574,19 @@ export async function userSurfacePlugin(
       return reply.code(503).send({ error: 'The plugin is not available right now' });
     }
     if (!relay.ok && relay.invalidToken === true) {
-      return reply
-        .code(401)
-        .header('www-authenticate', 'Bearer error="invalid_token"')
-        .send({ error: 'invalid_token' });
+      let challenge: string;
+      try {
+        challenge = nativeBearerChallenge(relay.nativeHost ?? null);
+      } catch (err) {
+        // A host the challenge cannot name: still the token's refusal,
+        // without the metadata — never a 500.
+        request.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'A bearer challenge could not name its host; answered without resource_metadata',
+        );
+        challenge = nativeBearerChallenge(null);
+      }
+      return reply.code(401).header('www-authenticate', challenge).send({ error: 'invalid_token' });
     }
     if (!relay.ok || relay.route !== route) {
       return reply.code(401).send({ error: 'unauthenticated' });

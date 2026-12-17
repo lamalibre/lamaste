@@ -132,9 +132,15 @@ export type UserSurfaceRelayVerification =
       /**
        * A bearer token that is not (or no longer) live: answered 401
        * `invalid_token` with `WWW-Authenticate: Bearer error="invalid_token"`
-       * so the app refreshes it.
+       * (and `resource_metadata` with `nativeHost`) so the app refreshes it.
        */
       readonly invalidToken?: boolean | undefined;
+      /**
+       * With `invalidToken`: the host the request reached, when it serves a
+       * native client — its challenge names the host's Protected Resource
+       * Metadata (RFC 9728 §5.1), as nginx's does (`nativeBearerChallenge`).
+       */
+      readonly nativeHost?: string | null | undefined;
       /**
        * A live bearer token for a route or a client not served for now (a
        * hosting moving, a host disabled): answered 503, so the app keeps
