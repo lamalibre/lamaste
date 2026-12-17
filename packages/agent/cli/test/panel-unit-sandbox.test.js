@@ -12,9 +12,14 @@
  * nothing else. A third gives the probe a state directory outside those
  * paths: refused, naming the environment.
  *
- * Needs Linux with systemd as PID 1, `systemd-run`, root or passwordless
- * sudo (CI's ubuntu runners), and a curl on the PATH that verifies in the
- * handshake (core's probe decides); skipped otherwise, saying why — except
+ * The curl is a stand-in (Node) that verifies the server in the handshake
+ * and presents its certificate only to a server it verified: what is
+ * tested is where the probe writes, not this machine's curl (CI's
+ * ubuntu-latest has a curl the probe refuses; core's own tests and the
+ * client-tls jobs judge real curls).
+ *
+ * Needs Linux with systemd as PID 1, `systemd-run`, and root or
+ * passwordless sudo (CI's ubuntu runners); skipped otherwise, saying why — except
  * where `LAMASTE_REQUIRE_UNIT_SANDBOX_TEST=1` (CI's test job): there a
  * missing condition fails the test, so the check cannot quietly stop
  * running.
@@ -48,6 +53,7 @@ let home;
 let sandbox;
 let agent;
 let script;
+let curl;
 
 before(async () => {
   if (missing && required) throw new Error(`the unit sandbox test cannot run here: ${missing}`);
@@ -70,13 +76,18 @@ before(async () => {
   await mkdir(agent.agentLogsDir(LABEL), { recursive: true, mode: 0o700 });
   await mkdir(agent.agentDataDir(LABEL), { recursive: true, mode: 0o700 });
 
+  curl = path.join(work, 'bin', 'curl');
+  await mkdir(path.dirname(curl), { mode: 0o755 });
+  await writeFile(curl, standInCurl(), { mode: 0o755 });
+
   const core = import.meta.resolve('@lamalibre/lamaste');
   script = path.join(work, 'probe.mjs');
   await writeFile(
     script,
     `import { readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { assertCurlVerifiesInHandshake } from ${JSON.stringify(core)};
-const stateDir = process.argv[2];
+const curlPath = process.argv[2];
+const stateDir = process.argv[3];
 const out = {};
 try {
   writeFileSync('/tmp/lamaste-sandbox-' + process.pid, '');
@@ -87,9 +98,8 @@ try {
   out.tmpError = err.code;
 }
 try {
-  const curl = await assertCurlVerifiesInHandshake('curl', { stateDir });
+  await assertCurlVerifiesInHandshake(curlPath, { stateDir });
   out.ok = true;
-  out.curl = curl.path;
 } catch (err) {
   out.ok = false;
   out.error = err.message;
@@ -103,6 +113,39 @@ console.log(JSON.stringify(out));
 `,
   );
 });
+
+/**
+ * A curl that verifies the server first and presents its certificate only
+ * to a server it verified (core's tests' `strict` stand-in): `-V` answers
+ * a version; a run without `--cacert` (the probe reading its shared
+ * objects, Linux) connects and waits to be stopped.
+ */
+function standInCurl() {
+  return `#!${process.execPath}
+const fs = require('node:fs');
+const tls = require('node:tls');
+const args = process.argv.slice(2);
+if (args[0] === '-V') { console.log('curl 8.5.0 (x) libcurl/8.5.0 OpenSSL/3.0.13'); process.exit(0); }
+const url = new URL(args[args.length - 1]);
+if (!args.includes('--cacert')) {
+  require('node:net').connect(Number(url.port), url.hostname).on('error', () => process.exit(7));
+  setTimeout(() => process.exit(28), 20000);
+  return;
+}
+const get = (flag) => args[args.indexOf(flag) + 1];
+const ca = fs.readFileSync(get('--cacert'));
+const identity = { cert: fs.readFileSync(get('--cert')), key: fs.readFileSync(get('--key')) };
+const connect = (options, done) => {
+  const socket = tls.connect({ host: url.hostname, port: Number(url.port), ca, ...options });
+  socket.on('secureConnect', () => { socket.end(); setTimeout(() => done(true), 50); });
+  socket.on('error', () => done(false));
+};
+connect({ rejectUnauthorized: true }, (verified) => {
+  if (!verified) process.exit(60);
+  connect({ rejectUnauthorized: true, ...identity }, () => process.exit(0));
+});
+`;
+}
 
 after(async () => {
   if (work) await rm(work, { recursive: true, force: true });
@@ -130,6 +173,7 @@ function underSystemd(properties, stateDir) {
     ...properties.map((p) => `--property=${p}`),
     process.execPath,
     script,
+    curl,
     stateDir,
   ];
   const root = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -141,20 +185,10 @@ function underSystemd(properties, stateDir) {
   return JSON.parse(line);
 }
 
-/** Whether the curl on this machine's PATH passes the probe at all. */
-async function curlPasses() {
-  const { probeCurl } = await import('@lamalibre/lamaste');
-  const result = await probeCurl('curl', { workDir: path.join(work, 'outside') });
-  return result.problem === null ? null : `this machine's curl is refused (${result.problem})`;
-}
-
 test(
   'the probe runs under the panel unit’s sandbox, in the agent’s data directory',
   { skip },
-  async (t) => {
-    const refused = await curlPasses();
-    if (refused && required) throw new Error(refused);
-    if (refused) return t.skip(refused);
+  async () => {
     const out = underSystemd(sandbox, agent.agentDataDir(LABEL));
     assert.equal(out.ok, true, out.error);
     assert.equal(out.tmpWritable, true, 'PrivateTmp=yes: a /tmp of its own');
@@ -166,10 +200,7 @@ test(
 test(
   'with /tmp read-only and only the unit’s writable paths, the probe still runs',
   { skip },
-  async (t) => {
-    const refused = await curlPasses();
-    if (refused && required) throw new Error(refused);
-    if (refused) return t.skip(refused);
+  async () => {
     await rm(path.join(agent.agentDataDir(LABEL), 'curl-verdicts.json'), { force: true });
     const out = underSystemd(onlyItsWritablePaths(), agent.agentDataDir(LABEL));
     assert.equal(out.tmpWritable, false, 'ProtectSystem=strict leaves /tmp read-only');

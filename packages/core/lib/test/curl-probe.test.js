@@ -871,7 +871,13 @@ test(
         result.refusal ?? '',
         /presented a client certificate|Put a curl that verifies/,
       );
-      assert.equal(callsOf(strict), 0, 'curl was never run');
+      // No probe run reached a listener (on Linux the binary's identity is
+      // read first, by a run without --cacert).
+      assert.deepEqual(
+        argsOf(strict).filter((args) => args.includes('--cacert')),
+        [],
+        'curl was never run against a listener',
+      );
 
       await assert.rejects(
         assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS }),
@@ -885,7 +891,8 @@ test(
     }
     // Not kept, in memory or on disk: once the directory can be made, checked again.
     await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
-    assert.equal(callsOf(strict), PER_PROBE);
+    // Two verify runs and two control runs, each with --cacert.
+    assert.equal(argsOf(strict).filter((args) => args.includes('--cacert')).length, 4);
   },
 );
 
