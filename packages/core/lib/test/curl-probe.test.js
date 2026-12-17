@@ -12,6 +12,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import {
   appendFileSync,
   chmodSync,
+  existsSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -287,13 +288,16 @@ const mode = ${JSON.stringify(mode)};
 if (mode === 'never') process.exit(60);
 if (mode === 'hold' && args.includes('--cacert')) {
   // Hands a connection to the listener over to a process of its own that
-  // holds it open, sends nothing and outlives the probe's budget, then exits.
+  // holds it open and sends nothing: it outlives the probe's budget, exits
+  // once the listener closes the connection (15 s at most), and its pid is
+  // recorded so the test can make sure it is gone.
   const target = new URL(args[args.length - 1]);
   const holder = require('node:child_process').spawn(
     process.execPath,
-    ['-e', \`require('node:net').connect(\${target.port}, '\${target.hostname}', () => { process.stdout.write('held'); setTimeout(() => {}, 15000); })\`],
+    ['-e', \`const s = require('node:net').connect(\${target.port}, '\${target.hostname}', () => process.stdout.write('held')); s.on('close', () => process.exit(0)); s.on('error', () => process.exit(0)); setTimeout(() => process.exit(0), 15000);\`],
     { detached: true, stdio: ['ignore', 'pipe', 'ignore'] },
   );
+  fs.appendFileSync(${JSON.stringify(`${file}.holders`)}, holder.pid + '\\n');
   holder.stdout.once('data', () => { holder.unref(); process.exit(0); });
   return;
 }
@@ -590,15 +594,46 @@ test('probeCurl: a curl that exits otherwise or never connects is refused', asyn
   assert.match(missing.refusal, /Could not establish/);
 });
 
-test('probeCurl: a step that does not finish within the budget fails the probe: probe_failed, never a pass', async () => {
+test('probeCurl: a step that does not finish within the budget fails the probe: probe_failed, never a pass', async (t) => {
+  const hold = standInCurl('hold');
+  const holders = () =>
+    existsSync(`${hold}.holders`)
+      ? readFileSync(`${hold}.holders`, 'utf8').split('\n').filter(Boolean).map(Number)
+      : [];
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      if (err.code === 'ESRCH') return false;
+      throw err;
+    }
+  };
+  // Whatever happens, no holder outlives the test.
+  t.after(() => {
+    for (const pid of holders()) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch (err) {
+        if (err.code !== 'ESRCH') throw err;
+      }
+    }
+  });
   const started = Date.now();
-  const result = await probeCurl(standInCurl('hold'), { timeoutMs: 1_000 });
+  const result = await probeCurl(hold, { timeoutMs: 1_000 });
   assert.equal(result.problem, 'probe_failed');
   assert.match(result.refusal, /did not finish reading the connection in time/);
   const verify = result.outcomes.filter((o) => o.kind === 'verify');
   assert.ok(verify.length > 0 && verify.every((o) => o.failure !== null), JSON.stringify(verify));
   // Four runs of about a second each, well inside the holder's 15 s.
   assert.ok(Date.now() - started < 12_000, `took ${Date.now() - started} ms`);
+  // Each holder left when its listener closed the connection.
+  assert.ok(holders().length > 0, 'the stand-in recorded its holders');
+  const deadline = Date.now() + 5_000;
+  while (holders().some(alive) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(holders().filter(alive), [], 'no holder is alive after the probe');
 });
 
 test('every probe call runs curl with -q first: no .curlrc applies', async () => {

@@ -159,10 +159,12 @@ per device sign-in, not per refresh.
    (`lamaste_client_<id>`, deny by default), which sends `error=access_denied` to the redirect URI
    and no code. A member with no role, or without a restricted host's grant, and a person whose
    username a pending cleanup still names (`cleanup_pending`): at the code exchange, with
-   `not_permitted`. The policy reads the domain groups in Authelia's users file, which Authelia
-   reloads about a second after Lamaste writes it (longer while a failed rendering waits for the
-   minute tick), so a sign-in in that window reaches the exchange and meets `not_permitted`
-   instead. In every case the app does not start a sign-in again by itself, after `access_denied`
+   `not_permitted`. A person created under a deleted user's username holds none of the groups
+   Lamaste owns until the next rendering: the policy refuses them until then, and while the cleanup
+   is pending the exchange refuses them after it. The policy reads the domain groups in Authelia's
+   users file, which Authelia reloads about a second after Lamaste writes it (longer while a failed
+   rendering waits to be retried: 5 s after a grant or group change, otherwise the minute tick), so
+   a sign-in in that window reaches the exchange and meets `not_permitted` instead. In every case the app does not start a sign-in again by itself, after `access_denied`
    either, so no loop forms.
 9. Sign out by calling the revocation endpoint with the refresh token.
 10. Call `https://<host>/api/<route>/app/*` with `Authorization: Bearer <access token>`.
