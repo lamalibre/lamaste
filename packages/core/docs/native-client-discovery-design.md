@@ -37,10 +37,13 @@ bearer path's `401` (`WWW-Authenticate: … resource_metadata="…"`, RFC 9728 �
 }
 ```
 
-- `resource` is the host's origin, which is already the access token's audience (`https://<fqdn>`). RFC 9728 §3.3
-  has the client check it is identical to the resource it asked about; the protected resource here is the whole
-  host, so a client compares it with the **origin** of the URL it requested (the `401` that names the document
-  comes from a request under `/api/<route>/app/`) — a deliberate reading of §3.3.
+- `resource` is the host's origin, which is already the access token's audience (`https://<fqdn>`). Fetched from
+  the host's address, it is exactly the identifier the well-known URL was built from (RFC 9728 §3.3). Found through
+  a `401`'s `resource_metadata`, §3.3 says it MUST be "identical to the URL that the client used to make the
+  request" — a URL under `/api/<route>/app/`, which it is not. Trade-off, taken on purpose: the protected resource
+  is the whole host, so a Lamaste-aware app compares `resource` with the **origin** of the URL it requested; a
+  strict generic client may reject the document reached from a `401` and should start from the host's address.
+  Publishing one document per route instead would multiply documents without telling an app anything more.
 - `authorization_servers` is the host's domain's sign-in (the issuer whose `/.well-known/openid-configuration`
   the app reads next). One entry: a host belongs to one domain.
 - `lamaste_native_clients`: only **served** clients (enabled, host present/enabled/not public, active domain) —
@@ -107,5 +110,9 @@ person has signed in).
 - `lib/nginx.js` `nativeAppLocations`: `location = /.well-known/oauth-protected-resource` in the association files'
   shape; the bearer `401`'s `WWW-Authenticate` gains `resource_metadata` only on hosts with a served client
   (`bearerChallenge`, the hostname checked literal before it is written inside single quotes). Hosts without one
-  render byte for byte as before — `nginx-vhosts.test.js` pins five such renderings by SHA-256. `lamaste-priv`
+  render byte for byte as before — `nginx-vhosts.test.js` pins five such renderings by SHA-256.
+- A host whose clients the pure renderers refuse (`clientFilesOf`) is logged and left without files, and
+  `nativeHostOf` applies the same check, so its vhost has no locations and its `401` no `resource_metadata`; the
+  state database (the redirect page's brand and language) is read first, outside that check, so a failing read
+  throws and every host keeps its last good files. `lamaste-priv`
   needed no change; its tests cover the location and the header.
