@@ -1,7 +1,10 @@
 # Desktop Native Clients — Design Document
 
-> **Status:** as planned, 2026-11-17 (founder's go-ahead to plan it for 4.15.0). Not implemented.
-> **Release:** 4.15.0, with the agent half's key directory.
+> **Status:** as planned, 2026-11-17 (founder's go-ahead to plan it for 4.15.0). Implemented the same day on Lamaste
+> `feat/desktop-native-clients` (waves 1–4) — [As implemented](#as-implemented-2026-11-17), which amends the sections
+> below where the code differs; reference [Native Apps](04-api-reference/native-apps.md#desktop-apps). Proven on fresh
+> VMs — [Rodeo](#rodeo-2026-11-18-and-2026-12-02).
+> **Release:** 4.15.0 (2026-11-18), with the agent half's key directory.
 > **Builds on:** `native-apps-design.md` (native clients, the token broker, grants, the bearer path, sign-in events)
 > and its reference [Native Apps](04-api-reference/native-apps.md). Everything there holds unless this document says otherwise.
 
@@ -112,8 +115,8 @@ per device sign-in, not per refresh.
   A mobile client takes `redirectPaths` and `associations`, as now. A desktop client takes
   `loopbackPaths` and refuses `redirectPaths` and `associations`. `PATCH` cannot change `kind`
   (delete and create). `GET` answers `kind` and, for desktop, `loopbackPaths` and the rendered
-  `redirectUris`. A second client of the same kind on a host is `409 native_client_exists`, as now
-  (the message names the kind). Audit entries gain `kind`.
+  `redirectUris`. A second client of the same kind on a host is `409 host_has_client`, the code a
+  second mobile client already got (the message names the kind). Audit entries gain `kind`.
 - **Core.** `NativeClientCreateSchema` becomes a discriminated union on `kind`. Core gains
   `NATIVE_CLIENT_KINDS` and `nativeLoopbackRedirectUris`. `AutheliaNativeClient` gains `kind` and
   `loopbackPaths`, and `renderNativeClient` renders the loopback URIs for desktop. `native-apps.md`
@@ -160,7 +163,7 @@ per device sign-in, not per refresh.
   It is one more `clients[]` entry and its policy, rendered under the domain rendering lock like
   every other client.
 
-## Proof (to run before release)
+## Proof (as planned; results under [Rodeo](#rodeo-2026-11-18-and-2026-12-02))
 
 - **Unit**
   - Core: the schema per kind, the rendered client (loopback URIs, no port, no associations), a
@@ -182,3 +185,65 @@ per device sign-in, not per refresh.
 2. serverd: migration `0025`, `lib/native-apps.js` per kind, the API, audit, files only for mobile.
 3. CLI, panel, AdminClient, desktop commands.
 4. Spec 71; rodeo on fresh VMs with the 4.15.0 candidate.
+
+## As implemented (2026-11-17)
+
+Lamaste `feat/desktop-native-clients`: the plan `1909fb1b`, wave 1 core `11b59b71`, wave 2 serverd `ee9f37f3`,
+wave 3 CLI and panel `dfbd6567`, wave 4 spec 71 `40791b4e` (its reading fixed in `f262d679`); merged into
+`release/4.15.0` (`d5d898e5`) and released in 4.15.0. Where the code differs from the plan above:
+
+- **The refusal code (D5).** A second client of the same kind on a host is `409 host_has_client` — the code 4.14 gave
+  a second mobile client — with the message `This host has a <kind> native client already`. A slug whose id exists is
+  `409 client_exists`. Neither code is new; the plan's `native_client_exists` never existed.
+- **Core names.** `NATIVE_CLIENT_KINDS` and `isNativeClientKind`; `isNativeLoopbackPath` (the redirect-path rule
+  without the host's exclusions — `isNativeRedirectPath` is now that rule plus the `/api`, `/.well-known`, `/internal`
+  exclusions); `NATIVE_LOOPBACK_PATHS_MAX` (4) and `NATIVE_LOOPBACK_HOST` (`127.0.0.1`);
+  `nativeLoopbackRedirectUris`; `nativeClientUpdateKindError`; `nativeClientsOfHost` (every served client of a host,
+  at most one of each kind) in place of `nativeClientOfHost`. `verifyNativeAccessToken` takes the host's client ids,
+  so Gatekeeper admits a token of either of the host's clients. The browser-safe `./native-apps` subpath carries all
+  of it.
+- **Schemas (D5).** `NativeClientCreateSchema` adds `kind: "mobile"` to a body that names none, then is a
+  discriminated union on `kind` of two strict objects: a desktop body naming `redirectPaths` or `associations` (or a
+  mobile one naming `loopbackPaths`) is refused as an unknown key, `400 invalid_request`. `NativeClientUpdateSchema` is
+  one strict object for both kinds (`kind` is an unknown key, so it cannot change); a setting of the other kind is
+  refused by `nativeClientUpdateKindError` (`A desktop client has no redirectPaths or associations`), also
+  `400 invalid_request`.
+- **The view (D5).** Every client's view carries `kind`, `redirectPaths`, `loopbackPaths`, `associations` and
+  `redirectUris`; the other kind's settings are empty (`[]`, `{}`). A desktop client's `redirectUris` are its
+  loopback URIs whatever the state of its host.
+- **Migration `0025`.** SQLite cannot drop a table constraint in place, so `native_clients` is rebuilt with its rows:
+  `kind` (every existing client `mobile`), `loopback_paths_json` (`'[]'` for mobile; `redirect_paths_json` is `'[]'`
+  for desktop), unique `(host_kind, host_id, kind)`.
+- **Gatekeeper's projection.** Each entry carries `kind` (`mobile` when absent, as a projection written before kinds
+  reads); an entry is used only while it is the one client of its kind on its host and its id is listed once.
+- **Host moves.** A plugin's surface moving from its tunnel to its own site (`moveNativeClientHost`) takes every
+  client of the host, both kinds, in one statement, with one `native-app.host.moved` audit each.
+- **Files (D3).** `native-files.js` writes association files, redirect pages and their vhost locations for served
+  mobile clients only; `nativeGuardOf` applies the native guard to a host with a client of either kind, served or not.
+- **Audit.** `native-app.created`, `native-app.updated`, `native-app.enabled`, `native-app.disabled` and
+  `native-app.deleted` carry `kind`.
+- **CLI (D5).** `create` takes `--kind mobile|desktop` (default `mobile`) and `--loopback-path` (repeatable, or a comma
+  list); a setting of the other kind is refused before anything is sent (`nativeKindMismatch`, also on `update`,
+  against the client's kind as listed). `list` and `show` print the kind and a desktop client's loopback URIs.
+- **Panel (D5).** The create dialog offers, for each kind, only the hosts with no client of that kind; a desktop
+  client's paths show the redirect URIs they make (`loopbackRedirectPreview`).
+- **AdminClient and desktop (D5).** `NativeClientView` gains `kind` and `loopbackPaths` (`redirectUris` was there
+  since 4.14); the create request types are split by kind. The web and desktop clients already pass bodies and views
+  through unchanged, so neither they nor the Rust `admin_*` commands changed.
+- **Tests.** Core `native-apps.test.js` (schemas by kind, loopback URIs, a mobile client rendered byte for byte as
+  in 4.14, the projection); serverd `native-client-kinds-migration.test.js` (0025 on a 4.14 database),
+  `native-apps.test.js` (a desktop client beside the mobile one: rendering, projection, refusals, kind immutable,
+  audit, sign-in, refresh and reuse through the broker, a desktop-only host with no files and the guard) and
+  `user-surface-panel.test.js` (the bearer path with both clients); Gatekeeper `authz-native-bearer.test.js`; CLI and
+  panel `native-apps.test.js`.
+- **Spec 71 (Proof).** Beyond the plan, it also checks redirects the client does not hold — another path,
+  `localhost`, `[::1]`, the host's own form of the path — refused at authorization with no code delivered.
+
+### Rodeo (2026-11-18 and 2026-12-02)
+
+- **4.15.0 candidate, fresh VMs, 2026-11-18** (development Feria only; three-VM run `local-run-dc97b067`): spec 71
+  73 of 77 — four assertions of its own reading failed (Authelia's refusal page carries `error_status_code`, which the
+  spec took for a delivered `code`; fixed in `f262d679` to read the `code` parameter) — then 77 of 77 on its rerun
+  (`local-run-089b4cb0`). Regressions in the same run: 63 117/117, 64 70/70, 65 52/52; single-VM 40 77/77.
+- **4.16.0 candidate, fresh VMs, 2026-12-02** (three-VM campaign `local-run-51ffdcb2`): spec 71 77 of 77; 63 117/117,
+  64 70/70, 65 52/52; single-VM 40 77/77.
