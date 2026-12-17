@@ -52,7 +52,11 @@ import { updateOidcProvider } from './authelia.js';
 import { listGrantsOfType } from './gatekeeper-client.js';
 import { OIDC_CLIENT_RESOURCE, isUserFacingOidcClient } from './owned-groups.js';
 import { pluginDomainOr, primaryDomainName, withDomainRendering } from './domains.js';
-import { planNativeClients, writeNativeAppsProjection } from './native-apps.js';
+import {
+  forgetGuardPendingAccessTokens,
+  planNativeClients,
+  writeNativeAppsProjection,
+} from './native-apps.js';
 import { readPlugins } from './plugins.js';
 import { readRegistryCredentialConfig } from './registry-credential.js';
 
@@ -191,6 +195,34 @@ export async function planOidcClients(overrides = {}) {
 }
 
 /**
+ * Render Authelia's OIDC provider with the native clients of the active
+ * domains (lib/native-apps.js), and Gatekeeper's projection of them —
+ * narrowed before the provider and completed after it, so Gatekeeper never
+ * admits a client Authelia does not serve, nor one it stopped serving when
+ * the provider fails. The access tokens of the clients left out for their
+ * host's guard are forgotten before Authelia is told. Under the domain
+ * rendering lock.
+ *
+ * @param {ReadonlyArray<{ name: string }>} domains
+ * @param {object[]} served the plugin clients served
+ * @param {{ secretDigests: object, scopes: object }} opts
+ * @param {import('pino').Logger} logger
+ */
+async function renderProvider(domains, served, { secretDigests, scopes }, logger) {
+  const { clients: nativeClients, guardPending } = await planNativeClients(domains, logger);
+  await writeNativeAppsProjection(nativeClients, { narrowOnly: true, logger });
+  await forgetGuardPendingAccessTokens(guardPending, logger);
+
+  const outcome = await updateOidcProvider(keyed(domains), served, {
+    secretDigests,
+    scopes,
+    nativeClients,
+  });
+  await writeNativeAppsProjection(nativeClients, { logger });
+  return { outcome, nativeClients };
+}
+
+/**
  * Sync Authelia's OIDC clients and the secret store with the plugins and
  * the registry credential. Returns what was done, or `null` when the panel
  * has no domain yet (onboarding). Plan, secrets and write all happen under
@@ -211,18 +243,12 @@ export async function syncOidcClients(logger) {
     async (domains) => {
       const plan = await planOidcClients();
       const secrets = await reconcileOidcClientSecrets(STATE_DIR, plan.confidential);
-      // The native clients (lib/native-apps.js) of the active domains, and
-      // Gatekeeper's projection of them — narrowed before the provider and
-      // completed after it, so Gatekeeper never admits a client Authelia
-      // does not serve, nor one it stopped serving when the provider fails.
-      const nativeClients = await planNativeClients(domains, logger);
-      await writeNativeAppsProjection(nativeClients, { narrowOnly: true });
-      const outcome = await updateOidcProvider(keyed(domains), plan.served, {
-        secretDigests: secrets.digests,
-        scopes: plan.scopes,
-        nativeClients,
-      });
-      await writeNativeAppsProjection(nativeClients);
+      const { outcome, nativeClients } = await renderProvider(
+        domains,
+        plan.served,
+        { secretDigests: secrets.digests, scopes: plan.scopes },
+        logger,
+      );
       return {
         served: [...plan.served, ...nativeClients.map((c) => ({ id: c.clientId }))],
         reconciled: secrets,
@@ -327,11 +353,12 @@ export async function rotatePluginOidcClientSecret(pluginName, clientId, logger)
       const secret = await rotateOidcClientSecret(STATE_DIR, clientId);
       if (client.enabled) {
         const { served, scopes } = await planOidcClients();
-        await updateOidcProvider(keyed(domains), served, {
-          secretDigests: await readOidcClientSecretDigests(STATE_DIR),
-          scopes,
-          nativeClients: await planNativeClients(domains, logger),
-        });
+        await renderProvider(
+          domains,
+          served,
+          { secretDigests: await readOidcClientSecretDigests(STATE_DIR), scopes },
+          logger,
+        );
       }
       return secret;
     },

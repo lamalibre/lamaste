@@ -985,7 +985,8 @@ test('a tunnel host’s client is signed in only once its installed vhost keeps 
     isSiteEnabled,
     tunnelReconcileDeps: reconcileDeps,
   });
-  const planned = async () => (await lib.planNativeClients([{ name: D }])).map((c) => c.clientId);
+  const planned = async () =>
+    (await lib.planNativeClients([{ name: D }])).clients.map((c) => c.clientId);
   const rendered = () => provider.options.nativeClients.map((c) => c.clientId);
   let clientId;
   try {
@@ -1114,6 +1115,11 @@ test('a live grant whose host’s vhost loses the guard: its tokens neither serv
   try {
     const a = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
     const b = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+    // Another host's client: none of what follows touches its token.
+    const other = (await signIn('ali')).json();
+    const otherLive = async () =>
+      (await lib.liveAccessToken(sha(other.access_token), CLIENT, 'ali')).ok;
+    assert.equal(await otherLive(), true);
     const grantA = (await lib.findRefreshToken(sha(a.refresh_token))).grant.grantId;
     const grantB = (await lib.findRefreshToken(sha(b.refresh_token))).grant.grantId;
     assert.equal((await bearer(a.access_token)).ok, true);
@@ -1139,6 +1145,7 @@ test('a live grant whose host’s vhost loses the guard: its tokens neither serv
     });
     assert.deepEqual(await bearer(a.access_token), { ok: false, reason: 'token_unknown' });
     assert.deepEqual(await bearer(b.access_token), { ok: false, reason: 'token_unknown' });
+    assert.equal(await otherLive(), true, 'the bearer path forgets only that client’s tokens');
     // A refresh answers unavailable and issues nothing; the grant is live.
     const held = await refreshWith(a.refresh_token, TUNNEL_CLIENT);
     assert.equal(held.statusCode, 503, held.body);
@@ -1170,6 +1177,7 @@ test('a live grant whose host’s vhost loses the guard: its tokens neither serv
         .get(sha('later-token')),
       undefined,
     );
+    assert.equal(await otherLive(), true, 'a rendering forgets only that client’s tokens');
 
     // The guard back: the refresh issues a token the bearer path serves.
     vhosts.delete(name);
@@ -1179,6 +1187,131 @@ test('a live grant whose host’s vhost loses the guard: its tokens neither serv
   } finally {
     lib.setServedUserSurfaceHostForTests(null);
     lib.setNativeHostVhostRefreshForTests(null);
+    lib.setNativeVhostDepsForTests(null);
+  }
+});
+
+test('a tick whose rewrite installs the guard still forgets the tokens the backend may have seen', async () => {
+  const nginx = await import('../src/lib/nginx.js');
+  const name = nginx.appVhostName(TUNNEL.fqdn);
+  const vhosts = new Map();
+  lib.setNativeVhostDepsForTests({ readInstalledVhost: async (n) => vhosts.get(n) ?? null });
+  // The rewrite takes effect: the guard is installed.
+  lib.setNativeHostVhostRefreshForTests(async () => {
+    vhosts.delete(name);
+  });
+  try {
+    const issued = (await signIn('ayse', { clientId: TUNNEL_CLIENT })).json();
+    const grantId = (await lib.findRefreshToken(sha(issued.refresh_token))).grant.grantId;
+    const other = (await signIn('ali')).json();
+    vhosts.set(
+      name,
+      nginx.renderTunnelVhost(
+        'public',
+        TUNNEL.fqdn,
+        D,
+        8080,
+        `/etc/letsencrypt/live/${TUNNEL.fqdn}`,
+      ).config,
+    );
+    await lib.nativeTick(quiet);
+    assert.equal(vhosts.has(name), false, 'the tick rewrote it');
+    assert.deepEqual(await lib.liveAccessToken(sha(issued.access_token), TUNNEL_CLIENT, 'ayse'), {
+      ok: false,
+      reason: 'unknown',
+    });
+    assert.equal((await lib.getNativeGrant(grantId)).revokedAt, null);
+    assert.equal((await lib.liveAccessToken(sha(other.access_token), CLIENT, 'ali')).ok, true);
+    // Served again: its refresh issues a token.
+    assert.equal((await refreshWith(issued.refresh_token, TUNNEL_CLIENT)).statusCode, 200);
+  } finally {
+    lib.setNativeHostVhostRefreshForTests(null);
+    lib.setNativeVhostDepsForTests(null);
+  }
+});
+
+test('Gatekeeper’s projection that cannot be parsed blocks no rendering: kept as nothing, written anew', async () => {
+  const file = path.join(stateDir, 'native-apps.json');
+  const projected = async () =>
+    JSON.parse(await readFile(file, 'utf-8')).clients.map((c) => c.clientId);
+  const warnings = [];
+  const logger = { ...quiet, warn: (...args) => warnings.push(args) };
+  try {
+    await lib.syncOidcClients(quiet);
+    const { clients } = JSON.parse(await readFile(file, 'utf-8'));
+    for (const corrupt of [
+      '{not json',
+      JSON.stringify({ v: 9, clients: 'x' }),
+      '[]',
+      // Not a projection this panel writes, whatever it lists.
+      JSON.stringify({ v: 2, clients }),
+    ]) {
+      // Authelia failing: the narrowed write keeps nothing (fail closed).
+      await writeFile(file, corrupt);
+      failProvider = true;
+      await assert.rejects(lib.syncOidcClients(logger));
+      assert.deepEqual(await projected(), []);
+      // Authelia rendered: the projection is whole again.
+      failProvider = false;
+      await writeFile(file, corrupt);
+      await lib.syncOidcClients(logger);
+      assert.ok((await projected()).includes(CLIENT));
+    }
+    assert.ok(warnings.some((w) => /projection could not be read/.test(String(w.at(-1)))));
+  } finally {
+    failProvider = false;
+    await lib.syncOidcClients(quiet);
+  }
+});
+
+test('a client projected at another hostname is not kept by the narrowed write while Authelia fails', async () => {
+  const file = path.join(stateDir, 'native-apps.json');
+  await lib.syncOidcClients(quiet);
+  const current = JSON.parse(await readFile(file, 'utf-8'));
+  const entry = current.clients.find((c) => c.clientId === TUNNEL_CLIENT);
+  assert.ok(entry);
+  // As it was before its host moved: same id, another hostname.
+  await writeFile(
+    file,
+    JSON.stringify({
+      ...current,
+      clients: current.clients.map((c) =>
+        c.clientId === TUNNEL_CLIENT ? { ...c, fqdn: `old.${D}` } : c,
+      ),
+    }),
+  );
+  try {
+    failProvider = true;
+    await assert.rejects(lib.syncOidcClients(quiet));
+    const narrowed = JSON.parse(await readFile(file, 'utf-8')).clients;
+    assert.ok(!narrowed.some((c) => c.clientId === TUNNEL_CLIENT), 'neither old nor new host');
+    assert.ok(narrowed.some((c) => c.clientId === CLIENT));
+  } finally {
+    failProvider = false;
+    await lib.syncOidcClients(quiet);
+  }
+  assert.ok(
+    JSON.parse(await readFile(file, 'utf-8')).clients.some(
+      (c) => c.clientId === TUNNEL_CLIENT && c.fqdn === TUNNEL.fqdn,
+    ),
+  );
+});
+
+test('resolving one client reads only its own tunnel’s vhost, and a site’s none', async () => {
+  const reads = [];
+  lib.setNativeVhostDepsForTests({
+    readInstalledVhost: async (n) => {
+      reads.push(n);
+      return null;
+    },
+  });
+  try {
+    await lib.findResolvedNativeClient(TUNNEL_CLIENT);
+    assert.deepEqual(reads, [(await import('../src/lib/nginx.js')).appVhostName(TUNNEL.fqdn)]);
+    reads.length = 0;
+    await lib.findResolvedNativeClient(CLIENT);
+    assert.deepEqual(reads, []);
+  } finally {
     lib.setNativeVhostDepsForTests(null);
   }
 });
@@ -1236,7 +1369,9 @@ test('a vhost that cannot be read leaves only its own host’s clients out', asy
   const warnings = [];
   const logger = { ...quiet, warn: (obj, msg) => warnings.push({ obj, msg }) };
   try {
-    const planned = (await lib.planNativeClients([{ name: D }], logger)).map((c) => c.clientId);
+    const planned = (await lib.planNativeClients([{ name: D }], logger)).clients.map(
+      (c) => c.clientId,
+    );
     assert.ok(!planned.includes(TUNNEL_CLIENT));
     assert.ok(planned.includes(CLIENT), 'another host’s client is still planned');
     assert.ok(warnings.some((w) => w.obj.host === TUNNEL.fqdn && /could not be read/.test(w.msg)));

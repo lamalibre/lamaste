@@ -143,7 +143,9 @@ person has signed in).
   host whose clients wait for its guard, so the retry outlives a restart. When the minute's retry
   fails, the administrators are told (once a day per host, again after a rewrite took effect). While a client
   waits, its grants stay (a refresh answers unavailable) and its access tokens are forgotten — at every rendering
-  of Authelia and on the bearer path — so a token the backend may have seen is unknown when replayed. Gatekeeper's
+  of Authelia, at every minute tick before its rewrite (one that installs the guard leaves the rendering after it
+  nothing to find), and on the bearer path; planning forgets nothing — so a token the backend may have seen is
+  unknown when replayed. A projection that cannot be parsed counts as empty and is written anew. Gatekeeper's
   projection is narrowed before Authelia is rendered and completed after it: a client Authelia stops serving
   leaves it even when that rendering fails. After any tunnel's rewrite Authelia is rendered again: one that
   took effect admits its clients at once; one nginx refused corrects a rendering that read the vhost between its

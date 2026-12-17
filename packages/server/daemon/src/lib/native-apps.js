@@ -100,13 +100,15 @@ async function clientRows() {
  * hosts of native clients whose installed vhost would pass `Authorization`
  * to their backend ({@link unguardedTunnelHosts}).
  *
- * `onlyTunnel` limits the vhosts read to that tunnel's — enough to resolve
- * one client of it (the broker's and the bearer path's one client).
+ * `vhosts` says which tunnels' vhosts are read: `'all'` (the default),
+ * `'none'` (a site's client: a site has no guard to check) or
+ * `{ tunnel: id }` (enough to resolve one client of it — the broker's and
+ * the bearer path's one client).
  *
- * @param {{ logger?: import('pino').Logger, onlyTunnel?: string | null }} [opts]
+ * @param {{ logger?: import('pino').Logger, vhosts?: VhostScope }} [opts]
  * @returns {Promise<HostState>}
  */
-export async function readHostState({ logger, onlyTunnel = null } = {}) {
+export async function readHostState({ logger, vhosts = 'all' } = {}) {
   const [tunnels, sites, domains] = await Promise.all([
     readTunnels(),
     readSites(),
@@ -116,9 +118,11 @@ export async function readHostState({ logger, onlyTunnel = null } = {}) {
     tunnels,
     sites,
     domains,
-    unguarded: await unguardedTunnelHosts(tunnels, logger, onlyTunnel),
+    unguarded: await unguardedTunnelHosts(tunnels, logger, vhosts),
   };
 }
+
+/** @typedef {'all' | 'none' | { tunnel: string }} VhostScope */
 
 /**
  * @typedef {{ tunnels: object[], sites: object[], domains: string[], unguarded: Set<string> }} HostState
@@ -140,10 +144,11 @@ export async function readHostState({ logger, onlyTunnel = null } = {}) {
  *
  * @param {object[]} tunnels
  * @param {import('pino').Logger} [logger]
- * @param {string | null} [onlyTunnel] read only this tunnel's vhost
+ * @param {VhostScope} [scope] whose vhosts are read
  * @returns {Promise<Set<string>>}
  */
-async function unguardedTunnelHosts(tunnels, logger, onlyTunnel = null) {
+async function unguardedTunnelHosts(tunnels, logger, scope = 'all') {
+  if (scope === 'none') return new Set();
   const db = await getStateDb();
   const ids = new Set(
     db
@@ -158,7 +163,7 @@ async function unguardedTunnelHosts(tunnels, logger, onlyTunnel = null) {
         t &&
         ids.has(t.id) &&
         typeof t.fqdn === 'string' &&
-        (onlyTunnel === null || t.id === onlyTunnel),
+        (scope === 'all' || t.id === scope.tunnel),
     )
     .map((t) => t.fqdn.toLowerCase());
   const unguarded = await Promise.all(
@@ -286,7 +291,9 @@ export async function findResolvedNativeClient(clientId, state) {
   return resolveNativeClient(
     client,
     state ??
-      (await readHostState({ onlyTunnel: client.hostKind === 'tunnel' ? client.hostId : '' })),
+      (await readHostState({
+        vhosts: client.hostKind === 'tunnel' ? { tunnel: client.hostId } : 'none',
+      })),
   );
 }
 
@@ -322,10 +329,13 @@ async function clientRowOr404(clientId) {
  * lacks the native guard (`host_guard_pending`, {@link unguardedTunnelHosts}):
  * no one signs in with a client whose bearer token would reach the
  * backend. A plugin-owned site needs no guard: it proxies only to the
- * panel, `Authorization` cleared.
+ * panel, `Authorization` cleared. Those left out are named in
+ * `guardPending`, for the caller to forget their access tokens
+ * ({@link forgetGuardPendingAccessTokens}) — planning changes nothing.
  *
  * @param {ReadonlyArray<{ name: string }>} domains
- * @returns {Promise<import('@lamalibre/lamaste/server').AutheliaNativeClient[]>}
+ * @param {import('pino').Logger} [logger]
+ * @returns {Promise<{ clients: import('@lamalibre/lamaste/server').AutheliaNativeClient[], guardPending: string[] }>}
  */
 export async function planNativeClients(domains, logger) {
   const names = domains.map((d) => d.name);
@@ -337,19 +347,25 @@ export async function planNativeClients(domains, logger) {
     unguarded: await unguardedTunnelHosts(tunnels, logger),
   };
   const resolved = (await clientRows()).map((c) => resolveNativeClient(c, state));
-  await forgetGuardPendingAccessTokens(resolved, logger);
-  const served = resolved.filter((c) => c.served);
-  return served.map((c) => ({
-    clientId: c.clientId,
-    name: c.name,
-    fqdn: c.fqdn,
-    domain: c.domain,
-    ...(c.kind === 'desktop'
-      ? { kind: 'desktop', loopbackPaths: c.loopbackPaths }
-      : { kind: 'mobile', redirectPaths: c.redirectPaths }),
-    accessTokenMinutes: c.accessTokenMinutes,
-    idleDays: c.idleDays,
-  }));
+  const clients = resolved
+    .filter((c) => c.served)
+    .map((c) => ({
+      clientId: c.clientId,
+      name: c.name,
+      fqdn: c.fqdn,
+      domain: c.domain,
+      ...(c.kind === 'desktop'
+        ? { kind: 'desktop', loopbackPaths: c.loopbackPaths }
+        : { kind: 'mobile', redirectPaths: c.redirectPaths }),
+      accessTokenMinutes: c.accessTokenMinutes,
+      idleDays: c.idleDays,
+    }));
+  return { clients, guardPending: guardPendingIds(resolved) };
+}
+
+/** The ids of the clients among `resolved` left out for their host's guard. */
+function guardPendingIds(resolved) {
+  return resolved.filter((c) => c.reason === 'host_guard_pending').map((c) => c.clientId);
 }
 
 /**
@@ -362,20 +378,35 @@ export async function planNativeClients(domains, logger) {
  * projected, so a removal reaches Gatekeeper even when Authelia's rendering
  * fails), then without it after.
  *
+ * A projection that cannot be parsed counts as empty when narrowing (fail
+ * closed; logged): both writes then replace it.
+ *
  * @param {ReadonlyArray<{ clientId: string, kind: 'mobile' | 'desktop', fqdn: string, domain: string }>} served
+ * @param {{ narrowOnly?: boolean, logger?: import('pino').Logger }} [opts]
  */
-export async function writeNativeAppsProjection(served, { narrowOnly = false } = {}) {
+export async function writeNativeAppsProjection(served, { narrowOnly = false, logger } = {}) {
   if (narrowOnly) {
     // Only what was projected before and still is, unchanged: removals
     // land before Authelia is told, additions only after it served them.
-    let before = [];
+    let text = null;
     try {
-      const parsed = JSON.parse(
-        await readFile(path.join(STATE_DIR, NATIVE_APPS_PROJECTION_FILE), 'utf-8'),
-      );
-      before = Array.isArray(parsed?.clients) ? parsed.clients : [];
+      text = await readFile(path.join(STATE_DIR, NATIVE_APPS_PROJECTION_FILE), 'utf-8');
     } catch (err) {
       if (err?.code !== 'ENOENT') throw err;
+    }
+    let before = [];
+    if (text !== null) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        // Not JSON: no entry is kept.
+      }
+      if (parsed?.v === 1 && Array.isArray(parsed.clients)) {
+        before = parsed.clients.filter((c) => c && typeof c === 'object');
+      } else {
+        logger?.warn('Gatekeeper’s native-app projection could not be read; it is written anew');
+      }
     }
     const key = (c) => JSON.stringify([c.clientId, c.kind, c.fqdn, c.domain]);
     const kept = new Set(before.filter((c) => c?.enabled === true).map(key));
@@ -603,33 +634,44 @@ async function raiseFailedRewrite(key, host, err, logger, now = Date.now()) {
  */
 export async function holdUnguardedNativeHosts(logger) {
   const state = await readHostState({ logger });
-  // Their access tokens go at the rendering the flush then runs
-  // (planNativeClients).
   const resolved = (await clientRows()).map((c) => resolveNativeClient(c, state));
+  // Their access tokens go now: the flush's rewrite may install the guard,
+  // and the rendering after it would then find nothing to forget, while a
+  // token the backend saw stays live.
+  await forgetGuardPendingAccessTokens(guardPendingIds(resolved), logger);
   for (const c of resolved) {
     if (c.reason === 'host_guard_pending') holdHostVhost({ kind: c.hostKind, id: c.hostId });
   }
 }
 
 /**
- * Forget the access tokens of the clients among `resolved` whose host's
- * vhost lacks the guard (`host_guard_pending`): a token already issued
- * (≤ 15 min) may reach that backend, which could replay it here — it now
+ * Forget the access tokens of `clientIds` — clients whose host's vhost
+ * lacks the guard (`host_guard_pending`): a token already issued (≤ 15
+ * min) may have reached that backend, which could replay it here — it now
  * answers `token_unknown`. The grants stay: a refresh once the client is
- * served again issues a new token.
+ * served again issues a new token. Called by the commit steps — the
+ * rendering (`plugin-oidc.js`), the tick ({@link holdUnguardedNativeHosts})
+ * and the bearer path — never by a plan. A failure is logged, never
+ * thrown: it holds up no rendering.
  *
- * @param {ReadonlyArray<{ clientId: string, reason?: string }>} resolved
+ * @param {readonly string[]} clientIds
  * @param {import('pino').Logger} [logger]
  */
-export async function forgetGuardPendingAccessTokens(resolved, logger) {
-  const held = resolved.filter((c) => c.reason === 'host_guard_pending').map((c) => c.clientId);
-  if (held.length === 0) return;
-  const { forgetAccessTokensOfClients } = await import('./native-grants.js');
-  const forgotten = await forgetAccessTokensOfClients(held);
-  if (forgotten > 0) {
-    logger?.warn(
-      { clients: held, forgotten },
-      'Access tokens of native clients whose host’s vhost lacks the guard were forgotten',
+export async function forgetGuardPendingAccessTokens(clientIds, logger) {
+  if (clientIds.length === 0) return;
+  try {
+    const { forgetAccessTokensOfClients } = await import('./native-grants.js');
+    const forgotten = await forgetAccessTokensOfClients(clientIds);
+    if (forgotten > 0) {
+      logger?.warn(
+        { clients: clientIds, forgotten },
+        'Access tokens of native clients whose host’s vhost lacks the guard were forgotten',
+      );
+    }
+  } catch (err) {
+    logger?.error(
+      { clients: clientIds, err: err instanceof Error ? err.message : String(err) },
+      'Access tokens of native clients whose host’s vhost lacks the guard could not be forgotten',
     );
   }
 }

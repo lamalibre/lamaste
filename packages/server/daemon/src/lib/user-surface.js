@@ -441,7 +441,6 @@ export async function auditDeletedTunnelUserSurface(tunnel, opts) {
 /** Replaces the reconcile's nginx and state access (tests: no nginx to read or write). */
 let reconcileDepsOverride = null;
 
-/** @param {object | null} deps the deps of `reconcileUserSurfaceVhosts` */
 /** @type {((route: string) => Promise<object | null>) | null} */
 let servedHostForTests = null;
 
@@ -450,6 +449,7 @@ export function setServedUserSurfaceHostForTests(fn) {
   servedHostForTests = fn;
 }
 
+/** @param {object | null} deps the deps of `reconcileUserSurfaceVhosts` */
 export function setUserSurfaceReconcileDepsForTests(deps) {
   reconcileDepsOverride = deps;
 }
@@ -695,9 +695,12 @@ export async function liveBearer(credential, username, route) {
   if (!host) return { ok: false, reason: 'token_no_host', unavailable: true };
   if (!client.served) {
     // Its host's vhost lacks the guard: the token may have reached the
-    // backend — forget its tokens, so a replay is unknown.
+    // backend — forget its tokens, so a replay is unknown. The rows carry
+    // no issue time, so a token a refresh issued between the vhost read
+    // above and this forget (the guard installed meanwhile) goes too: that
+    // app meets one 401 and refreshes again.
     if (client.reason === 'host_guard_pending') {
-      await (await import('./native-apps.js')).forgetGuardPendingAccessTokens([client]);
+      await (await import('./native-apps.js')).forgetGuardPendingAccessTokens([client.clientId]);
     }
     return { ok: false, reason: 'token_client_not_served', unavailable: true };
   }

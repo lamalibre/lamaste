@@ -390,7 +390,14 @@ export async function forgetAccessTokensOfClients(clientIds) {
      WHERE grant_id IN (SELECT grant_id FROM native_grants WHERE client_id = ?)`,
   );
   let forgotten = 0;
-  for (const id of clientIds) forgotten += Number(forget.run(id).changes);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const id of clientIds) forgotten += Number(forget.run(id).changes);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return forgotten;
 }
 
