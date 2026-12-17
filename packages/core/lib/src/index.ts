@@ -292,6 +292,8 @@ export {
   NATIVE_CLIENT_SCOPES,
   NATIVE_CLIENT_GRANT_TYPES,
   NATIVE_REFRESH_GRACE_MS,
+  NATIVE_REFUSAL_MEMBER,
+  NATIVE_REFUSAL_NOT_PERMITTED,
   isNativeRedirectPath,
   nativeAudience,
   nativeRedirectUris,

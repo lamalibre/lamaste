@@ -22,6 +22,8 @@ import {
   AGENT_HALF_SIGN_IN_EVENTS_PATH,
   ManifestValidationError,
   NATIVE_REDIRECT_PAGE_KEYS,
+  NATIVE_REFUSAL_MEMBER,
+  NATIVE_REFUSAL_NOT_PERMITTED,
   NativeAssociationsSchema,
   NativeClientCreateSchema,
   NativeClientUpdateSchema,
@@ -109,6 +111,14 @@ test('client ids: lamaste-native-<slug>; lamaste and lamaste-* are reserved', ()
   assert.equal(isReservedOidcClientId('lamastex'), false);
   assert.equal(isReservedOidcClientId('feria-cli'), false);
   assert.ok(RESERVED_API_PREFIXES.includes('native-apps'));
+});
+
+test("the broker's refusal of the person: a vendor-prefixed member, the same from the browser-safe subpath", async () => {
+  assert.equal(NATIVE_REFUSAL_MEMBER, 'lamaste_error');
+  assert.equal(NATIVE_REFUSAL_NOT_PERMITTED, 'not_permitted');
+  const browserSafe = await import('../dist/native-apps.js');
+  assert.equal(browserSafe.NATIVE_REFUSAL_MEMBER, NATIVE_REFUSAL_MEMBER);
+  assert.equal(browserSafe.NATIVE_REFUSAL_NOT_PERMITTED, NATIVE_REFUSAL_NOT_PERMITTED);
 });
 
 test('manifest: a plugin may not declare a client id under lamaste-', () => {
