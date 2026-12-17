@@ -229,7 +229,7 @@ A desktop app (Windows, macOS, Linux) cannot claim an HTTPS path on the host, so
 
 What the app must do:
 
-1. From the host's address alone: fetch `https://<host>/.well-known/oauth-protected-resource` ([discovery](#discovery-protected-resource-metadata)), check that `resource` is `https://<host>`, and take the client of kind `desktop` from `lamaste_native_clients` — or, configured with a client id, check that it is listed (if not, the app is not set up for this host or is switched off: say so before any browser opens). Then read the issuer's settings at `<authorization_servers[0]>/.well-known/openid-configuration` (`https://auth.<domain>`).
+1. From the host's address alone: fetch `https://<host>/.well-known/oauth-protected-resource` ([discovery](#discovery-protected-resource-metadata)), check that `resource` is the origin `https://<host>`, and take the client of kind `desktop` from `lamaste_native_clients` — or, configured with a client id, check that it is listed (if not, the app is not set up for this host or is switched off: say so before any browser opens). Then read the issuer's settings at `<authorization_servers[0]>/.well-known/openid-configuration` (`https://auth.<domain>`).
 2. Bind a TCP listener on `127.0.0.1` only (never `0.0.0.0`), on port 0 — any free port — before it opens the browser.
 3. Open the **system browser**, never an embedded web view (RFC 8252 §8.12), at the authorization endpoint with `response_type=code`, its `client_id`, `redirect_uri=http://127.0.0.1:<port><registered path>`, `scope=openid offline_access profile`, a fresh `state` and a PKCE `S256` `code_challenge`.
 4. Accept one request on the listener, check `state`, answer a short page saying the window can be closed, and close the listener.
@@ -267,11 +267,11 @@ Every application host with a **served** native client of either kind (enabled; 
 }
 ```
 
-- `resource` — the host's origin, which is the audience of its access tokens. An app checks it equals the URL it fetched from (RFC 9728 §3.3).
+- `resource` — the host's origin, which is the audience of its access tokens. The protected resource is the whole host, so an app compares `resource` with the **origin** of the URL it requested — the host it was given, or the request whose `401` named the document — a deliberate reading of RFC 9728 §3.3, which asks for the resource identifier the client asked about.
 - `authorization_servers` — the sign-in of the host's domain; read its `/.well-known/openid-configuration` next.
 - `lamaste_native_clients` — a Lamaste extension member (vendor-prefixed): the host's served clients only, at most one per kind, mobile first: id, kind, and the redirect URIs exactly as Authelia has them (a desktop client's `http://127.0.0.1<path>`, no port). Nothing else: no lifetimes, associations, grants, people, routes or plugins.
 
-Served `application/json`, `Cache-Control: max-age=300`, `X-Content-Type-Options: nosniff`, from `/var/www/lamaste/native/<host>/oauth-protected-resource.json` (0640; core `renderProtectedResourceMetadata`), rewritten when it changes: on a client's creation, change, enabling, disabling or deletion, on host changes, and within a minute otherwise. A client switched off disappears from it; the last one going takes the document and its location with it.
+Served `application/json`, `Cache-Control: max-age=300`, `X-Content-Type-Options: nosniff`, from `/var/www/lamaste/native/<host>/oauth-protected-resource.json` (0640; core `renderProtectedResourceMetadata`), rewritten when it changes: at once on a client's creation, change, enabling, disabling, deletion or move to another host; within a minute on other host changes (a host enabled, disabled or made public, a domain activated or removed), by the panel's minute tick. A client switched off disappears from it; the last one going takes the document and its location with it.
 
 A refused bearer token on such a host is answered `401 {"error":"invalid_token"}` with `WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://<host>/.well-known/oauth-protected-resource"` (RFC 9728 §5.1), so an app holding only a stale token finds the host's client and sign-in again. On a host without a served native client the challenge is `Bearer error="invalid_token"` alone, and its vhost is unchanged.
 

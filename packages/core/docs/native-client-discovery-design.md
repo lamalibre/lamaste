@@ -25,27 +25,30 @@ bearer path's `401` (`WWW-Authenticate: … resource_metadata="…"`, RFC 9728 �
   "lamaste_native_clients": [
     {
       "client_id": "lamaste-native-<slug>",
-      "kind": "desktop",
-      "redirect_uris": ["http://127.0.0.1/callback"]
+      "kind": "mobile",
+      "redirect_uris": ["https://<fqdn>/app/callback"]
     },
     {
       "client_id": "lamaste-native-<slug2>",
-      "kind": "mobile",
-      "redirect_uris": ["https://<fqdn>/app/callback"]
+      "kind": "desktop",
+      "redirect_uris": ["http://127.0.0.1/callback"]
     }
   ]
 }
 ```
 
-- `resource` is the host's origin, which is already the access token's audience (`https://<fqdn>`); RFC 9728 §3.3
-  has the client check it equals the URL it fetched from.
+- `resource` is the host's origin, which is already the access token's audience (`https://<fqdn>`). RFC 9728 §3.3
+  has the client check it is identical to the resource it asked about; the protected resource here is the whole
+  host, so a client compares it with the **origin** of the URL it requested (the `401` that names the document
+  comes from a request under `/api/<route>/app/`) — a deliberate reading of §3.3.
 - `authorization_servers` is the host's domain's sign-in (the issuer whose `/.well-known/openid-configuration`
   the app reads next). One entry: a host belongs to one domain.
 - `lamaste_native_clients`: only **served** clients (enabled, host present/enabled/not public, active domain) —
-  at most one per kind, so ≤ 2 entries. Per client: id, kind, and the redirect URIs exactly as rendered for
+  at most one per kind (mobile first, in `NATIVE_CLIENT_KINDS` order), so ≤ 2 entries. Per client: id, kind, and the redirect URIs exactly as rendered for
   Authelia (desktop: `http://127.0.0.1<path>`, no port). Nothing else: no lifetimes, associations, grants, people,
   routes or plugins.
-- No served native client → no document (`404`), as today for the association files.
+- No served native client → no document: the location is not in the host's vhost, so the request meets the
+  host's usual authorization, as a path of the association files does today.
 
 ## How an app uses it
 
