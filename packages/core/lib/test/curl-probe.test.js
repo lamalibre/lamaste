@@ -13,12 +13,16 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lutimesSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -796,4 +800,116 @@ test("this machine's curl: the verdict CI expects of this runner", async (t) => 
   if (expected === 'pass') assert.equal(result.problem, null, result.refusal ?? '');
   else if (expected === 'refuse') assert.equal(result.problem, 'certificate_presented');
   else assert.ok(expected === undefined, 'LAMASTE_EXPECT_CURL_PROBE is pass or refuse');
+});
+
+// ---------------------------------------------------------------------------
+// Where the probe works: the caller's state directory, not the system's tmp
+// ---------------------------------------------------------------------------
+
+const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+/** Run `fn` with the system's temporary directory (TMPDIR) read-only. */
+async function withReadOnlyTmp(fn) {
+  const ro = mkdtempSync(path.join(tmpdir(), 'read-only-tmp-'));
+  chmodSync(ro, 0o500);
+  const saved = process.env['TMPDIR'];
+  process.env['TMPDIR'] = ro;
+  try {
+    return await fn(ro);
+  } finally {
+    if (saved === undefined) delete process.env['TMPDIR'];
+    else process.env['TMPDIR'] = saved;
+    chmodSync(ro, 0o700);
+  }
+}
+
+test(
+  'with a state directory the probe needs no writable temporary directory, and leaves only its verdict',
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    const strict = standInCurl('strict');
+    const state = path.join(mkdtempSync(path.join(tmpdir(), 'curl-state-')), 'state');
+    resetCurlTlsVerdicts();
+    await withReadOnlyTmp(async (ro) => {
+      assert.equal(tmpdir(), ro);
+      // Made 0700 when missing; the probe's working directory inside it, removed after.
+      await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
+      assert.equal(statSync(state).mode & 0o777, 0o700);
+      assert.deepEqual(readdirSync(state), ['curl-verdicts.json']);
+      assert.equal(callsOf(strict), PER_PROBE);
+      // probeCurl (curl-check) with the same directory.
+      const checked = await probeCurl(strict, { timeoutMs: NO_HANG_MS, workDir: state });
+      assert.equal(checked.problem, null, checked.refusal ?? '');
+      assert.deepEqual(readdirSync(state), ['curl-verdicts.json']);
+      // Without one, the probe needs the temporary directory: refused, as an
+      // environment problem.
+      const without = await probeCurl(strict, { timeoutMs: NO_HANG_MS });
+      assert.equal(without.problem, 'probe_environment');
+    });
+  },
+);
+
+test(
+  'a probe its environment keeps from running is refused saying so, never as an unsafe curl, and not kept',
+  { skip: asRoot && 'root writes a 0500 directory anyway' },
+  async () => {
+    const strict = standInCurl('strict');
+    const parent = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+    const state = path.join(parent, 'state');
+    chmodSync(parent, 0o500);
+    resetCurlTlsVerdicts();
+    try {
+      const result = await probeCurl(strict, { timeoutMs: NO_HANG_MS, workDir: state });
+      assert.equal(result.problem, 'probe_environment');
+      assert.match(
+        result.refusal ?? '',
+        /^Could not run the check of .* its working directory could not be made in /,
+      );
+      assert.match(result.refusal ?? '', /EACCES/);
+      assert.match(result.refusal ?? '', /not a finding about curl/);
+      assert.doesNotMatch(
+        result.refusal ?? '',
+        /presented a client certificate|Put a curl that verifies/,
+      );
+      assert.equal(callsOf(strict), 0, 'curl was never run');
+
+      await assert.rejects(
+        assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS }),
+        (err) =>
+          err instanceof CurlTlsRefusedError &&
+          /not a finding about curl/.test(err.message) &&
+          !/presented a client certificate/.test(err.message),
+      );
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+    // Not kept, in memory or on disk: once the directory can be made, checked again.
+    await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
+    assert.equal(callsOf(strict), PER_PROBE);
+  },
+);
+
+test('probe directories a crash left are swept: only old ones, only real directories', async () => {
+  const strict = standInCurl('strict');
+  const state = mkdtempSync(path.join(tmpdir(), 'curl-state-'));
+  const old = path.join(state, '.curl-probe-old');
+  const young = path.join(state, '.curl-probe-young');
+  const elsewhere = mkdtempSync(path.join(tmpdir(), 'not-a-probe-'));
+  const link = path.join(state, '.curl-probe-link');
+  mkdirSync(old);
+  writeFileSync(path.join(old, 'client.key'), 'left behind');
+  mkdirSync(young);
+  symlinkSync(elsewhere, link);
+  const longAgo = new Date(Date.now() - 20 * 60 * 1000);
+  utimesSync(old, longAgo, longAgo);
+  utimesSync(elsewhere, longAgo, longAgo);
+  lutimesSync(link, longAgo, longAgo);
+  resetCurlTlsVerdicts();
+  await assertCurlVerifiesInHandshake(strict, { stateDir: state, timeoutMs: NO_HANG_MS });
+  assert.deepEqual(readdirSync(state).sort(), [
+    '.curl-probe-link',
+    '.curl-probe-young',
+    'curl-verdicts.json',
+  ]);
+  assert.ok(existsSync(elsewhere), 'a link is never followed');
 });

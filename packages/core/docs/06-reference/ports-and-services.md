@@ -103,6 +103,8 @@ Per agent label, on the agent machine (user-level, no root):
 | `lamalibre-lamaste-sync-<label>.service` + `.timer` | `com.lamalibre.lamaste.sync-<label>`   | `lamaste-agent sync` every 30 s              |
 | `lamalibre-lamaste-panel-<label>.service`           | `com.lamalibre.lamaste.panel-<label>`  | Optional agent panel (`lamaste-agent panel`) |
 
+The Linux panel unit runs `lamaste-agentd` with `NoNewPrivileges=true`, `ProtectSystem=strict` and `PrivateTmp=yes`; its only writable paths (`ReadWritePaths=`) are the agent's logs directory and its data directory `~/.lamalibre/lamaste/agents/<label>/`. The daemon keeps its curl verdicts there (`curl-verdicts.json`) and runs the curl probe in a working directory it makes there (`.curl-probe-*`, 0700, removed after each probe), so the probe never needs `/tmp`. `lamaste-agent update` and `lamaste-agent panel --enable` rewrite a unit an older version wrote (keeping its agentd path and port), re-enable it when it was enabled and restart a running panel.
+
 ## Key File Paths
 
 ### Configuration

@@ -24,6 +24,7 @@ import {
   agentLogsDir,
   agentDataDir,
   runUserSystemctl,
+  restartPanelService,
 } from '@lamalibre/lamaste/agent';
 
 /**
@@ -192,16 +193,78 @@ async function writePanelPlist(content, label) {
  * even with lingering. default.target is what a user manager reaches.
  */
 const PANEL_UNIT_INSTALL_TARGET = 'default.target';
-const LEGACY_INSTALL_LINE = 'WantedBy=multi-user.target';
+
+/**
+ * The panel unit's sandbox. `ProtectSystem=strict` makes every path
+ * read-only except those named in `ReadWritePaths`: the agent's logs
+ * directory (stdout/stderr) and its data directory
+ * (`~/.lamalibre/lamaste/agents/<label>`: config, plugins, curl configs,
+ * the curl verdicts and the curl probe's working directory — core
+ * `assertCurlVerifiesInHandshake` with that directory as `stateDir`).
+ * `PrivateTmp=yes` gives the daemon a /tmp of its own, empty and not shared
+ * with other processes; nothing the daemon needs lives there.
+ *
+ * @param {string} label
+ * @returns {string[]}
+ */
+export function panelUnitSandbox(label) {
+  return [
+    'NoNewPrivileges=true',
+    'ProtectSystem=strict',
+    'PrivateTmp=yes',
+    `ReadWritePaths=${agentLogsDir(label)} ${agentDataDir(label)}`,
+  ];
+}
+
+/** @param {string} s */
+const systemdQuote = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+
+/**
+ * The arguments of an `ExecStart=` line written by {@link generatePanelSystemdUnit}
+ * (each one double-quoted), or null when the line is not of that shape.
+ *
+ * @param {string} line
+ * @returns {string[] | null}
+ */
+function parseQuotedExecStart(line) {
+  const rest = line.slice('ExecStart='.length);
+  const args = [];
+  const re = /\s*"((?:[^"\\]|\\.)*)"/y;
+  let at = 0;
+  while (at < rest.length) {
+    re.lastIndex = at;
+    const m = re.exec(rest);
+    if (!m) return rest.slice(at).trim() === '' ? args : null;
+    args.push(m[1].replace(/\\(.)/g, '$1'));
+    at = re.lastIndex;
+  }
+  return args;
+}
+
+/**
+ * The agentd path and port a panel unit runs, read from its `ExecStart=`.
+ *
+ * @param {string} content
+ * @param {string} label
+ * @returns {{ agentdPath: string, port: number } | null}
+ */
+export function panelUnitInvocation(content, label) {
+  const line = content.split('\n').find((l) => l.startsWith('ExecStart='));
+  if (!line) return null;
+  const args = parseQuotedExecStart(line);
+  if (!args || args.length !== 5) return null;
+  const [agentdPath, labelFlag, unitLabel, portFlag, portText] = args;
+  if (labelFlag !== '--label' || unitLabel !== label || portFlag !== '--port') return null;
+  if (!agentdPath || !path.isAbsolute(agentdPath)) return null;
+  if (!/^\d{1,5}$/.test(portText ?? '')) return null;
+  const port = Number(portText);
+  if (port < 1 || port > 65535) return null;
+  return { agentdPath, port };
+}
 
 function generatePanelSystemdUnit(label, port, agentdPath) {
-  const systemdQuote = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-
   const logFile = panelLogFile(label);
   const errorLogFile = panelErrorLogFile(label);
-  const logsDir = agentLogsDir(label);
-  const dataDir = agentDataDir(label);
-
   const execStart = [agentdPath, '--label', label, '--port', String(port)]
     .map(systemdQuote)
     .join(' ');
@@ -219,57 +282,77 @@ RestartSec=5
 StandardOutput=append:${logFile}
 StandardError=append:${errorLogFile}
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-NoNewPrivileges=true
-ProtectSystem=strict
-ReadWritePaths=${logsDir} ${dataDir}
+${panelUnitSandbox(label).join('\n')}
 
 [Install]
 WantedBy=${PANEL_UNIT_INSTALL_TARGET}
 `;
 }
 
+/** @param {string[]} args */
+async function systemctlAnswer(args) {
+  try {
+    const { stdout } = await runUserSystemctl(args);
+    return String(stdout).trim();
+  } catch (err) {
+    // `is-enabled` / `is-active` exit non-zero for a disabled / inactive
+    // unit and still print the state.
+    const out = err && typeof err === 'object' && 'stdout' in err ? err.stdout : '';
+    return String(out ?? '').trim();
+  }
+}
+
 /**
- * Repair a panel unit written before 4.3 with `WantedBy=multi-user.target`:
- * rewrite that line to default.target and, when the unit was enabled,
- * re-enable it so the boot-time link moves to default.target.wants/. A unit
- * that is missing or already correct is left alone. Linux only.
+ * Bring an installed panel unit up to the one this version writes, keeping
+ * the agentd path and port it runs. Units from older versions differ in
+ * their sandbox (before 5.0: no `PrivateTmp=yes`) or their install target
+ * (before 4.3: `WantedBy=multi-user.target`, which a user manager does not
+ * have, so the panel never started at boot). An enabled unit is re-enabled
+ * (its boot-time link follows the new `[Install]`), and a running panel is
+ * restarted through the service manager in a detached child (core
+ * `restartPanelService`, safe from inside the panel daemon), so the
+ * running daemon gets the new sandbox. A unit that is missing or already
+ * current is left alone; one whose `ExecStart=` lamaste-agent did not write
+ * is refused. Linux only.
  *
  * @param {string} label - Agent label
- * @returns {Promise<{ repaired: boolean, reenabled: boolean }>}
+ * @param {{ restart?: (label: string) => Promise<unknown> }} [deps]
+ * @returns {Promise<{ rewritten: boolean, reenabled: boolean, restarted: boolean }>}
  */
-export async function repairPanelServiceInstallTarget(label) {
-  if (isDarwin()) return { repaired: false, reenabled: false };
+export async function refreshPanelServiceUnit(label, { restart = restartPanelService } = {}) {
+  const unchanged = { rewritten: false, reenabled: false, restarted: false };
+  if (isDarwin()) return unchanged;
   const filePath = panelSystemdUnitPath(label);
   let content;
   try {
     content = await readFile(filePath, 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT') return { repaired: false, reenabled: false };
+    if (err.code === 'ENOENT') return unchanged;
     throw err;
   }
-  const lines = content.split('\n');
-  const index = lines.indexOf(LEGACY_INSTALL_LINE);
-  if (index === -1) return { repaired: false, reenabled: false };
-
-  // Was it enabled? `is-enabled` exits non-zero for a disabled unit.
-  const unit = panelSystemdUnitName(label);
-  let enabled = false;
-  try {
-    const { stdout } = await runUserSystemctl(['is-enabled', unit]);
-    enabled = String(stdout).trim() === 'enabled';
-  } catch {
-    enabled = false;
+  const invocation = panelUnitInvocation(content, label);
+  if (!invocation) {
+    throw new Error(
+      `${filePath} was not written by lamaste-agent (its ExecStart= names no agentd and port). ` +
+        'Write it again with `lamaste-agent panel --disable` then `lamaste-agent panel --enable`.',
+    );
   }
+  const desired = generatePanelSystemdUnit(label, invocation.port, invocation.agentdPath);
+  if (content === desired) return unchanged;
 
-  lines[index] = `WantedBy=${PANEL_UNIT_INSTALL_TARGET}`;
+  const unit = panelSystemdUnitName(label);
+  const enabled = (await systemctlAnswer(['is-enabled', unit])) === 'enabled';
+  const active = (await systemctlAnswer(['is-active', unit])) === 'active';
+
   const tmp = filePath + '.tmp';
-  await writeFile(tmp, lines.join('\n'), { encoding: 'utf8', mode: 0o644 });
+  await writeFile(tmp, desired, { encoding: 'utf8', mode: 0o644 });
   await rename(tmp, filePath);
   await runUserSystemctl(['daemon-reload']);
-  // reenable = disable (removes every link to the unit, the stray
+  // reenable = disable (removes every link to the unit, a stray
   // multi-user.target.wants/ one included) + enable (per the new [Install]).
   if (enabled) await runUserSystemctl(['reenable', unit]);
-  return { repaired: true, reenabled: enabled };
+  if (active) await restart(label);
+  return { rewritten: true, reenabled: enabled, restarted: active };
 }
 
 async function writePanelSystemdUnit(content, label) {

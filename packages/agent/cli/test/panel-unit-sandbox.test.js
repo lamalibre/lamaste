@@ -1,0 +1,197 @@
+/**
+ * The curl probe under the agent panel unit's own sandbox, run by systemd
+ * (`systemd-run --wait --pipe`, as this user, with the unit's
+ * `NoNewPrivileges=`, `ProtectSystem=`, `PrivateTmp=` and `ReadWritePaths=`
+ * lines as rendered): agentd calls `assertCurlVerifiesInHandshake` with the
+ * agent's data directory as its state directory, and the probe must run
+ * there. A second run drops `PrivateTmp=yes`, so /tmp is read-only as
+ * `ProtectSystem=strict` leaves it, and adds `ProtectHome=read-only`, so
+ * that only the unit's `ReadWritePaths=` are writable (strict alone leaves
+ * /home, /root and /run/user writable — the unit sets no `ProtectHome=`,
+ * because npm's cache is in the home directory): the probe must need
+ * nothing else. A third gives the probe a state directory outside those
+ * paths: refused, naming the environment.
+ *
+ * Needs Linux with systemd as PID 1, `systemd-run`, root or passwordless
+ * sudo (CI's ubuntu runners), and a curl on the PATH that verifies in the
+ * handshake (core's probe decides); skipped otherwise, saying why — except
+ * where `LAMASTE_REQUIRE_UNIT_SANDBOX_TEST=1` (CI's test job): there a
+ * missing condition fails the test, so the check cannot quietly stop
+ * running.
+ */
+
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+const LABEL = 'sandbox';
+
+function whyNot() {
+  if (process.platform !== 'linux') return 'Linux only';
+  if (!existsSync('/run/systemd/system')) return 'systemd is not PID 1';
+  if (!existsSync('/usr/bin/systemd-run')) return 'no systemd-run';
+  const root = typeof process.getuid === 'function' && process.getuid() === 0;
+  if (!root && spawnSync('sudo', ['-n', 'true']).status !== 0)
+    return 'needs root or passwordless sudo';
+  return null;
+}
+const required = process.env['LAMASTE_REQUIRE_UNIT_SANDBOX_TEST'] === '1';
+const missing = whyNot();
+const skip = required ? false : (missing ?? false);
+
+let work;
+let home;
+let sandbox;
+let agent;
+let script;
+
+before(async () => {
+  if (missing && required) throw new Error(`the unit sandbox test cannot run here: ${missing}`);
+  if (skip) return;
+  // Not under /tmp: the unit's PrivateTmp=yes would hide it.
+  work = await mkdtemp(path.join(os.homedir(), '.lamaste-unit-sandbox-'));
+  await chmod(work, 0o755);
+  home = path.join(work, 'home');
+  process.env.HOME = home;
+  process.env.LAMALIBRE_LAMASTE_AGENTD_PATH = process.execPath;
+  agent = await import('@lamalibre/lamaste/agent');
+  const service = await import('../src/lib/panel-service.js');
+  const unit = await service.generatePanelServiceConfig(LABEL, 9393);
+  sandbox = unit
+    .split('\n')
+    .filter((l) =>
+      /^(NoNewPrivileges|Protect\w+|Private\w+|ReadWritePaths|ReadOnlyPaths)=/.test(l),
+    );
+  assert.ok(sandbox.includes('ProtectSystem=strict'), unit);
+  await mkdir(agent.agentLogsDir(LABEL), { recursive: true, mode: 0o700 });
+  await mkdir(agent.agentDataDir(LABEL), { recursive: true, mode: 0o700 });
+
+  const core = import.meta.resolve('@lamalibre/lamaste');
+  script = path.join(work, 'probe.mjs');
+  await writeFile(
+    script,
+    `import { readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { assertCurlVerifiesInHandshake } from ${JSON.stringify(core)};
+const stateDir = process.argv[2];
+const out = {};
+try {
+  writeFileSync('/tmp/lamaste-sandbox-' + process.pid, '');
+  unlinkSync('/tmp/lamaste-sandbox-' + process.pid);
+  out.tmpWritable = true;
+} catch (err) {
+  out.tmpWritable = false;
+  out.tmpError = err.code;
+}
+try {
+  const curl = await assertCurlVerifiesInHandshake('curl', { stateDir });
+  out.ok = true;
+  out.curl = curl.path;
+} catch (err) {
+  out.ok = false;
+  out.error = err.message;
+}
+try {
+  out.entries = readdirSync(stateDir).sort();
+} catch (err) {
+  out.entries = err.code;
+}
+console.log(JSON.stringify(out));
+`,
+  );
+});
+
+after(async () => {
+  if (work) await rm(work, { recursive: true, force: true });
+});
+
+/**
+ * The unit's sandbox with /tmp read-only and nothing writable but its
+ * `ReadWritePaths=`.
+ */
+function onlyItsWritablePaths() {
+  return [...sandbox.filter((p) => !p.startsWith('PrivateTmp=')), 'ProtectHome=read-only'];
+}
+
+/** Run the probe script under `properties`, as this user, through systemd. */
+function underSystemd(properties, stateDir) {
+  const user = os.userInfo().username;
+  const args = [
+    '--quiet',
+    '--wait',
+    '--pipe',
+    '--collect',
+    `--uid=${user}`,
+    `--setenv=HOME=${home}`,
+    `--setenv=PATH=${process.env.PATH}`,
+    ...properties.map((p) => `--property=${p}`),
+    process.execPath,
+    script,
+    stateDir,
+  ];
+  const root = typeof process.getuid === 'function' && process.getuid() === 0;
+  const run = root
+    ? spawnSync('systemd-run', args, { encoding: 'utf8', timeout: 120_000 })
+    : spawnSync('sudo', ['-n', 'systemd-run', ...args], { encoding: 'utf8', timeout: 120_000 });
+  assert.equal(run.status, 0, `systemd-run failed: ${run.stderr}`);
+  const line = run.stdout.trim().split('\n').at(-1) ?? '';
+  return JSON.parse(line);
+}
+
+/** Whether the curl on this machine's PATH passes the probe at all. */
+async function curlPasses() {
+  const { probeCurl } = await import('@lamalibre/lamaste');
+  const result = await probeCurl('curl', { workDir: path.join(work, 'outside') });
+  return result.problem === null ? null : `this machine's curl is refused (${result.problem})`;
+}
+
+test(
+  'the probe runs under the panel unit’s sandbox, in the agent’s data directory',
+  { skip },
+  async (t) => {
+    const refused = await curlPasses();
+    if (refused && required) throw new Error(refused);
+    if (refused) return t.skip(refused);
+    const out = underSystemd(sandbox, agent.agentDataDir(LABEL));
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.tmpWritable, true, 'PrivateTmp=yes: a /tmp of its own');
+    assert.ok(out.entries.includes('curl-verdicts.json'), JSON.stringify(out.entries));
+    assert.ok(!out.entries.some((n) => n.startsWith('.curl-probe-')), JSON.stringify(out.entries));
+  },
+);
+
+test(
+  'with /tmp read-only and only the unit’s writable paths, the probe still runs',
+  { skip },
+  async (t) => {
+    const refused = await curlPasses();
+    if (refused && required) throw new Error(refused);
+    if (refused) return t.skip(refused);
+    await rm(path.join(agent.agentDataDir(LABEL), 'curl-verdicts.json'), { force: true });
+    const out = underSystemd(onlyItsWritablePaths(), agent.agentDataDir(LABEL));
+    assert.equal(out.tmpWritable, false, 'ProtectSystem=strict leaves /tmp read-only');
+    assert.equal(out.tmpError, 'EROFS');
+    assert.equal(out.ok, true, out.error);
+    assert.ok(out.entries.includes('curl-verdicts.json'), JSON.stringify(out.entries));
+    assert.ok(!out.entries.some((n) => n.startsWith('.curl-probe-')), JSON.stringify(out.entries));
+  },
+);
+
+test(
+  'a state directory outside the unit’s writable paths: refused, naming the environment',
+  { skip },
+  async () => {
+    // The agent's root (~/.lamalibre/lamaste), above its data directory: not writable in the unit.
+    const outside = path.join(agent.LAMASTE_DIR, 'not-writable-here');
+    const out = underSystemd(onlyItsWritablePaths(), outside);
+    assert.equal(out.ok, false);
+    assert.match(out.error, /^Could not run the check of /);
+    // A read-only parent: node's recursive mkdir reports EROFS or ENOENT.
+    assert.match(out.error, /could not be made in .*: (EROFS|ENOENT)/);
+    assert.match(out.error, /not a finding about curl/);
+    assert.doesNotMatch(out.error, /presented a client certificate/);
+  },
+);

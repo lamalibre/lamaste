@@ -21,7 +21,7 @@ import {
   generatePanelServiceConfig,
   writePanelServiceConfig,
   removePanelServiceConfig,
-  repairPanelServiceInstallTarget,
+  refreshPanelServiceUnit,
 } from '../lib/panel-service.js';
 import { exposePanelTunnel, retractPanelTunnel, fetchPanelTunnelStatus } from '../lib/panel-api.js';
 import { fetchPanelServerCertDigests } from '../lib/panel-cert.js';
@@ -128,12 +128,12 @@ async function resetPin(label, config, isJson) {
 }
 
 async function enablePanel(label, config, port, isJson, localOnly = false) {
-  // 1. Check if already enabled — a unit from before 4.3 is repaired so it
-  //    starts at boot (see repairPanelServiceInstallTarget)
+  // 1. Check if already enabled — a unit an older version wrote is brought
+  //    up to this one's (see refreshPanelServiceUnit)
   const loaded = await isPanelServiceLoaded(label);
   if (loaded) {
     try {
-      await repairPanelServiceInstallTarget(label);
+      await refreshPanelServiceUnit(label);
     } catch (err) {
       if (!isJson) {
         const msg = err instanceof Error ? err.message : 'Unknown error';
