@@ -614,7 +614,10 @@ export async function autheliaServiceState(
       reject: false,
       timeout: timeoutMs,
     });
-    if (result.timedOut === true || (result.failed === true && typeof result.exitCode !== 'number')) {
+    if (
+      result.timedOut === true ||
+      (result.failed === true && typeof result.exitCode !== 'number')
+    ) {
       return 'unknown';
     }
     stdout = typeof result.stdout === 'string' ? result.stdout : '';

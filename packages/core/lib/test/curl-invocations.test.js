@@ -65,7 +65,7 @@ const SITES = {
   'packages/provisioners/server/src/lib/env.js detectIP': 1,
   'packages/provisioners/server/src/tasks/gatekeeper.js gatekeeperTasks': 1,
   'packages/provisioners/server/src/tasks/panel.js panelTasks': 1,
-  'packages/provisioners/server/src/tasks/redeploy.js redeployTasks': 1,
+  'packages/provisioners/server/src/tasks/redeploy.js panelHealth': 1,
   'packages/server/daemon/src/routes/onboarding/provision.js runProvisioning': 1,
   // The apt package, not a program run.
   'packages/provisioners/server/src/tasks/harden.js hardenTasks': 1,

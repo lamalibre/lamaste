@@ -503,6 +503,27 @@ export function touchUsersFile() {
   return usersFileMutex.run(touchUsersFileLocked);
 }
 
+/**
+ * How the start-up touch of users.yml ended — `pending` until it has, then
+ * its `reload` (`reloaded`, `not-running`, `unwatched`, `unconfirmed`),
+ * `failed` when it threw, `not-onboarded` before Authelia is configured.
+ * `/api/health` carries it: create-lamaste's redeploy ends by requiring a
+ * reload line the panel read, so an Authelia whose log the panel cannot
+ * read (a newer release kept, its line changed) fails the update instead
+ * of leaving every change of a user unconfirmed.
+ */
+let startupUsersReload = 'pending';
+
+/** @param {string} status see {@link startupUsersReload} */
+export function recordStartupUsersReload(status) {
+  startupUsersReload = status;
+}
+
+/** The start-up touch's outcome ({@link recordStartupUsersReload}). */
+export function startupUsersReloadStatus() {
+  return startupUsersReload;
+}
+
 /** The number of the last write of users.yml the panel made (0: none since it started). */
 export function usersWriteSeq() {
   return writtenSeq;

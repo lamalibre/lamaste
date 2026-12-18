@@ -196,7 +196,7 @@ sudo systemctl status authelia
 1. refresh the verbatim sources in `packages/core/lib/test/fixtures/authelia-<version>/` (its `SOURCES.md` lists them — `internal/service/file_watcher.go`, `internal/service/const.go` and `internal/authentication/file_user_provider.go` among them) and the lines seen on a relay running it (`authelia-<version>-users-reload.json`), then run the core tests: a release that logs a reload differently, or changes its cooldown, fails `authelia-reload.test.js`;
 2. update both patterns together (core and `lamaste-priv`; the shared case table `authelia-reload-line-cases.json` holds them to each other).
 
-`create-lamaste` refuses an Authelia binary — the pinned one or a newer one it keeps — that no longer carries both messages: the install stops rather than leave every change of a user unconfirmed.
+`create-lamaste` refuses an Authelia binary — the pinned one or a newer one it keeps — that no longer carries both messages: the install stops rather than leave every change of a user unconfirmed. The messages alone do not prove the line's format, so every redeploy (and Panel Update) ends by checking it on the relay itself: the panel writes `users.yml` as it starts and waits for Authelia's reload line, reports the outcome on its loopback health endpoint (`usersReload`), and the last step, _Checking that the panel reads Authelia reloading users.yml_, fails the update unless it is `reloaded` (or Authelia is not running, or onboarding is not complete). A kept newer Authelia whose line changed fails there; install the pinned release, or a Lamaste release that reads the new line. Single-VM spec 46 checks the same on a fresh relay running the pin.
 
 ### System Package Updates (apt)
 

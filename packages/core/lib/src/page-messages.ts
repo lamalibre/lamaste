@@ -494,7 +494,7 @@ export const PAGE_MESSAGES_TR: Readonly<Record<PageMessageKey, string>> = Object
   'error.authelia_storage_unavailable':
     'Hizmet şu anda yanıt vermiyor. Lütfen biraz sonra yeniden deneyin.',
   'error.authelia_reload_unconfirmed':
-    'Yeni parolanız kaydedildi, ancak oturum açma onu henüz kabul etmiyor — o zamana kadar eski parolanız çalışmaya devam eder. Bir dakika sonra yeni parolanızla oturum açın; bu işlemi yinelemeyin.',
+    'Yeni şifreniz kaydedildi, ancak oturum açma onu henüz kabul etmiyor — o zamana kadar eski şifreniz çalışmaya devam eder. Bir dakika sonra yeni şifrenizle giriş yapın; bu işlemi yinelemeyin.',
   'error.not_found': 'Davet bulunamadı.',
   'error.not_found.create': 'Uygulama bulunamadı.',
   'error.tooManyRequests': 'Çok fazla istek gönderildi. Lütfen biraz bekleyip yeniden deneyin.',
