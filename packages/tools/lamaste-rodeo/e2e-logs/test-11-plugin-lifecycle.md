@@ -1,50 +1,50 @@
 # Lamaste E2E: 11 — Plugin Lifecycle (Three-VM)
 
-> Started at `2026-11-11 09:01:01 UTC`
+> Started at `2026-12-18 22:06:19 UTC`
 
 
 ## Pre-flight: check onboarding is complete
 
-✅ `09:01:01` Onboarding is complete  
+✅ `22:06:19` Onboarding is complete  
 
 ## Plugin list is initially empty
 
-✅ `09:01:01` Initial plugin list is empty on host VM  
+✅ `22:06:19` Initial plugin list is empty on host VM  
 
 ## Push-install config defaults
 
-✅ `09:01:01` Push install is disabled by default  
-✅ `09:01:01` Default policy is 'default'  
+✅ `22:06:19` Push install is disabled by default  
+✅ `22:06:19` Default policy is 'default'  
 
 ## Create push install policy
 
-✅ `09:01:02` Policy creation returned ok: true  
-✅ `09:01:02` Policy ID matches  
+✅ `22:06:19` Policy creation returned ok: true  
+✅ `22:06:19` Policy ID matches  
 
 ## Delete test policy
 
-✅ `09:01:02` Policy deletion returned ok: true  
+✅ `22:06:20` Policy deletion returned ok: true  
 
 ## Push install for agent
 
-ℹ️ `09:01:02` Found agent: test-agent  
-✅ `09:01:02` Push install enabled for agent  
-✅ `09:01:02` pushInstallEnabledUntil is set  
-ℹ️ `09:01:02` Agent status response: {"pushInstallEnabled":false}  
-✅ `09:01:02` Push install disabled for agent  
+ℹ️ `22:06:20` Found agent: test-agent  
+✅ `22:06:20` Push install enabled for agent  
+✅ `22:06:20` pushInstallEnabledUntil is set  
+ℹ️ `22:06:20` Agent status response: {"pushInstallEnabled":false}  
+✅ `22:06:20` Push install disabled for agent  
 
 ## Push install guard: global toggle off
 
-✅ `09:01:03` Cannot enable push install when globally disabled  
+✅ `22:06:20` Cannot enable push install when globally disabled  
 
 ## Sessions audit log
 
-✅ `09:01:03` Push install sessions is an array  
+✅ `22:06:20` Push install sessions is an array  
 
 ## Cleanup
 
-✅ `09:01:03` Push install disabled globally for cleanup  
-✅ `09:01:03` Cleanup complete — plugin state restored  
+✅ `22:06:21` Push install disabled globally for cleanup  
+✅ `22:06:21` Cleanup complete — plugin state restored  
 
 ---
 
