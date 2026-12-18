@@ -279,6 +279,9 @@ async function removeAuthelia() {
   // create-lamaste installed (the pinned release, at /usr/local/bin).
   await execa('rm', ['-rf', '/etc/authelia', '/var/log/authelia']).catch(() => {});
   await execa('rm', ['-f', '/usr/local/bin/authelia']).catch(() => {});
+  // The rotation rule create-lamaste installs for that log
+  // (provisioners/server lib/authelia-logrotate.js).
+  await execa('rm', ['-f', '/etc/logrotate.d/lamalibre-lamaste-authelia']).catch(() => {});
 }
 
 async function removeData() {

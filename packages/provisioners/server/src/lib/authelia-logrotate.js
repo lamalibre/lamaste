@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
-import { open, readdir } from 'node:fs/promises';
+import { mkdtemp, open, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { AUTHELIA_LOG_DIR } from './service-config.js';
 import { writeFileNoFollow } from './ownership.js';
@@ -59,31 +60,70 @@ async function readRegular(file) {
 }
 
 /**
- * Whether a logrotate rule's text names Authelia's log, and with which
- * method. Comments are not rules.
+ * Whether a logrotate rule's text asks for `copytruncate` (comments are not
+ * rules). Which rules rotate the log is logrotate's to say
+ * ({@link rulesCoveringAutheliaLog}); how one rotates it is read here.
  *
  * @param {string} text
- * @returns {{ names: boolean, copytruncate: boolean }}
  */
-export function ruleForAutheliaLog(text) {
-  const lines = text
+export function ruleCopiesAndTruncates(text) {
+  return text
     .split('\n')
     .map((l) => l.replace(/#.*/, '').trim())
-    .filter(Boolean);
-  const names = lines.some(
-    (l) => l.split(/\s+/).includes(AUTHELIA_LOG_FILE) || l.includes(`${AUTHELIA_LOG_DIR}/*`),
-  );
-  return { names, copytruncate: lines.includes('copytruncate') };
+    .includes('copytruncate');
+}
+
+/**
+ * Whether logrotate's debug output for one rule file rotates Authelia's
+ * log: logrotate itself expands the file's patterns (globs, braces,
+ * `olddir`), so a rule naming `/var/log/*\/*.log` counts as surely as one
+ * naming the path.
+ *
+ * @param {string} output `logrotate -d` stdout and stderr
+ */
+export function debugOutputCoversAutheliaLog(output) {
+  return output.split('\n').some((line) => line.trim() === `considering log ${AUTHELIA_LOG_FILE}`);
+}
+
+/**
+ * @typedef {(args: string[]) => Promise<{ exitCode: number | undefined, all?: string, failed?: boolean, code?: string }>} RunLogrotate
+ */
+
+/** logrotate, never reading or writing the system's state file. */
+async function realRunLogrotate(args) {
+  const { execa } = await import('execa');
+  return execa('logrotate', args, { reject: false, all: true, timeout: 30_000 });
+}
+
+/**
+ * The files of `dir` (other than ours) whose rules logrotate says rotate
+ * Authelia's log: each run alone through `logrotate -d` (a dry run; a
+ * throw-away state file). `null` when logrotate cannot be run.
+ *
+ * @param {{ dir: string, files: string[], run: RunLogrotate, stateFile: string }} opts
+ * @returns {Promise<string[] | null>}
+ */
+export async function rulesCoveringAutheliaLog({ dir, files, run, stateFile }) {
+  const covering = [];
+  for (const name of files) {
+    const file = path.join(dir, name);
+    const result = await run(['-d', '-s', stateFile, file]);
+    if (result.code === 'ENOENT' || (result.failed && result.exitCode === undefined)) return null;
+    if (debugOutputCoversAutheliaLog(result.all ?? '')) covering.push(file);
+  }
+  return covering;
 }
 
 /**
  * Install the rule (root 0644, atomic, never through a link) — unless
- * another rule already names the log: two rules for one file make
- * logrotate refuse its whole configuration. Such a rule is kept and
- * reported, with a warning when it does not copy and truncate.
+ * another rule already rotates the log, as logrotate itself says: two
+ * rules for one file make logrotate refuse its whole configuration. Such a
+ * rule is kept and reported, with a warning when it does not copy and
+ * truncate. When logrotate cannot be run, ours is installed (it is the
+ * one logrotate will read).
  *
- * @param {{ user: string, group: string, dir?: string, fileOwner?: { uid: number, gid: number } }} opts
- *   `fileOwner` root unless given (tests)
+ * @param {{ user: string, group: string, dir?: string, fileOwner?: { uid: number, gid: number },
+ *   run?: RunLogrotate }} opts `fileOwner` root unless given, `run` logrotate unless given (tests)
  * @returns {Promise<{ changed: boolean, warning?: string, kept?: string }>}
  */
 export async function ensureAutheliaLogrotate({
@@ -91,6 +131,7 @@ export async function ensureAutheliaLogrotate({
   group,
   dir = LOGROTATE_DIR,
   fileOwner = { uid: 0, gid: 0 },
+  run = realRunLogrotate,
 }) {
   const ours = path.join(dir, AUTHELIA_LOGROTATE_NAME);
   let names = [];
@@ -103,14 +144,36 @@ export async function ensureAutheliaLogrotate({
       warning: `${dir} does not exist — logrotate is not installed; Authelia's log is not rotated`,
     };
   }
+  // Regular files only, as logrotate's include reads them (it skips
+  // dot files and backup suffixes itself; a file it would not read
+  // answers nothing here either).
+  const candidates = [];
   for (const name of names) {
     if (name === AUTHELIA_LOGROTATE_NAME || name.startsWith('.')) continue;
-    const text = await readRegular(path.join(dir, name));
-    if (text === null) continue;
-    const rule = ruleForAutheliaLog(text);
-    if (!rule.names) continue;
-    const kept = path.join(dir, name);
-    return rule.copytruncate
+    if ((await readRegular(path.join(dir, name))) !== null) candidates.push(name);
+  }
+  const scratch = await mkdtemp(path.join(tmpdir(), 'lamaste-logrotate-'));
+  let covering;
+  try {
+    covering = await rulesCoveringAutheliaLog({
+      dir,
+      files: candidates,
+      run,
+      stateFile: path.join(scratch, 'state'),
+    });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+  // logrotate not runnable (covering null): ours, the rule it reads once it is.
+  if (covering !== null && covering.length > 0) {
+    const kept = covering[0];
+    const text = (await readRegular(kept)) ?? '';
+    if (ours !== kept && (await readRegular(ours)) !== null) {
+      // Ours from an earlier install beside the operator's: two rules for
+      // one file — logrotate would refuse its whole configuration.
+      await rm(ours, { force: true });
+    }
+    return ruleCopiesAndTruncates(text)
       ? { changed: false, kept }
       : {
           changed: false,

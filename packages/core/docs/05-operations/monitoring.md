@@ -175,7 +175,7 @@ sudo journalctl --vacuum-time=14d    # drop what is older now
 }
 ```
 
-Another file in `/etc/logrotate.d/` that already names the log is kept instead (two rules for one file make logrotate refuse its whole configuration); the installer warns when that rule does not use `copytruncate`.
+Another file in `/etc/logrotate.d/` that already rotates the log is kept instead (two rules for one file make logrotate refuse its whole configuration), and an earlier copy of Lamaste's rule beside it removed. Which files rotate it is logrotate's own answer: the installer runs `logrotate -d` (a dry run, with a throw-away state file) on each file alone, so a glob such as `/var/log/*/*.log` counts as surely as the path. It warns when that rule does not use `copytruncate`. `lamaste-server uninstall` removes Lamaste's rule with Authelia's log.
 
 Backups taken before an erasure keep everything they copied; age them out on the same schedule.
 
