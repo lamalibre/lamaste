@@ -81,7 +81,7 @@ export const USER_SURFACE_MAX_RESPONSE_SECONDS = 3600;
 
 /**
  * Requests one person keeps open to one plugin's user surface at a time —
- * per sign-in for a browser, per grant for a native app; one more is
+ * per user, their browser sessions and native grants together; one more is
  * answered `429` with `Retry-After`. A response may live an hour, so a rate
  * limit alone would let one person hold the panel's and the agent half's
  * connections by the thousand; a page's own requests stay well under it.

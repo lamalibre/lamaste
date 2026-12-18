@@ -470,8 +470,8 @@ export interface UserSurfaceOptions extends AgentForwardTimeouts {
    */
   readonly maxResponseMs?: number | undefined;
   /**
-   * Requests one person keeps open to one route at a time — keyed by the
-   * native grant for a bearer request, else by the user (default
+   * Requests one person keeps open to one route at a time — their browser
+   * sessions and every native grant together (default
    * {@link USER_SURFACE_MAX_IN_FLIGHT}).
    */
   readonly maxInFlight?: number | undefined;
@@ -559,7 +559,7 @@ export async function userSurfacePlugin(
   const reserved = new Set<string>(RESERVED_API_PREFIXES);
   const maxResponseMs = opts.maxResponseMs ?? USER_SURFACE_MAX_RESPONSE_MS;
   const maxInFlight = opts.maxInFlight ?? USER_SURFACE_MAX_IN_FLIGHT;
-  /** Requests open per route and person (`<route> user <id>` / `<route> grant <id>`). */
+  /** Requests open per route and person (`<route> <userId>`). */
   const inFlight = new Map<string, number>();
 
   passBodiesThrough(fastify);
@@ -661,14 +661,13 @@ export async function userSurfacePlugin(
       return reply.code(400).send({ error: userSurfaceErrorText(400) });
     }
 
-    // One person's open requests to this route: by the native grant for a
-    // bearer request (each device its own share), else by the user. Taken
-    // here, after every check that needs no forward, and given back once
-    // the forward is over (its answer sent or cut).
-    const slot =
-      relay.bearer !== undefined
-        ? `${route} grant ${relay.bearer.grantId}`
-        : `${route} user ${caller.userId}`;
+    // One person's open requests to this route, whatever carries them: a
+    // browser session or any of their native grants — a grant is one PKCE
+    // sign-in, so a person may hold any number, and a share per grant would
+    // be no bound on the person. Taken here, after every check that needs no
+    // forward, and given back once the forward is over (its answer sent or
+    // cut).
+    const slot = `${route} ${caller.userId}`;
     const openNow = inFlight.get(slot) ?? 0;
     if (openNow >= maxInFlight) {
       return reply

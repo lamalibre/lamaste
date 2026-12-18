@@ -1071,7 +1071,7 @@ test('user surface: no response outlives its bound', async () => {
   }
 });
 
-test('user surface: one person holds at most their share of open requests — per sign-in, per native grant', async () => {
+test('user surface: one person holds at most their share of open requests — per user, across their browser and every native grant', async () => {
   const { app } = await userSurfaceApp({
     maxInFlight: 2,
     // Gatekeeper's word stubbed: the user, and a native grant when the request names one.
@@ -1090,29 +1090,26 @@ test('user surface: one person holds at most their share of open requests — pe
   const open = [];
   try {
     const before = streams.length;
-    open.push(await openStream(port, '/api/fx/app/stream', {}));
-    open.push(await openStream(port, '/api/fx/app/stream', {}));
+    // Two native grants of the same person — two PKCE sign-ins — each holding one.
+    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-1' }));
+    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-2' }));
     for (const res of open) assert.equal(res.statusCode, 200);
     for (let i = 0; i < 200 && streams.length < before + 2; i += 1) await sleep(5);
 
-    // A third request of the same sign-in: refused before anything is forwarded.
+    // The person's share is spent: a third request is refused before anything
+    // is forwarded — from the browser, from either grant, or from a new grant.
     const seen = halfSeen;
-    const refused = await me();
-    assert.equal(refused.statusCode, 429);
-    assert.equal(refused.headers['retry-after'], '1');
-    assert.deepEqual(refused.json(), { error: 'Too many requests in progress' });
-    assert.equal(refused.headers['content-security-policy'], "sandbox; default-src 'none'");
+    for (const headers of [{}, { 'x-test-grant': 'g-1' }, { 'x-test-grant': 'g-3' }]) {
+      const refused = await me(headers);
+      assert.equal(refused.statusCode, 429, JSON.stringify(headers));
+      assert.equal(refused.headers['retry-after'], '1');
+      assert.deepEqual(refused.json(), { error: 'Too many requests in progress' });
+      assert.equal(refused.headers['content-security-policy'], "sandbox; default-src 'none'");
+    }
     assert.equal(halfSeen, seen, 'nothing reached the agent half');
 
-    // A native grant of the same person has its own share; and so has each grant.
-    assert.equal((await me({ 'x-test-grant': 'g-1' })).statusCode, 200);
-    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-1' }));
-    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-1' }));
-    for (let i = 0; i < 200 && streams.length < before + 4; i += 1) await sleep(5);
-    assert.equal((await me({ 'x-test-grant': 'g-1' })).statusCode, 429);
-    assert.equal((await me({ 'x-test-grant': 'g-2' })).statusCode, 200);
-
-    // The client goes away: its slot is given back once the forward is over.
+    // One grant's client goes away: its slot is given back to the person
+    // once the forward is over, whichever surface asks next.
     open[0].destroy();
     let again = await me();
     for (let i = 0; i < 200 && again.statusCode === 429; i += 1) {
@@ -1120,7 +1117,11 @@ test('user surface: one person holds at most their share of open requests — pe
       again = await me();
     }
     assert.equal(again.statusCode, 200);
-    assert.equal((await me()).statusCode, 200, 'a finished request holds no slot');
+    assert.equal(
+      (await me({ 'x-test-grant': 'g-3' })).statusCode,
+      200,
+      'a finished request holds no slot',
+    );
   } finally {
     for (const res of open) res.destroy();
     await app.close();
