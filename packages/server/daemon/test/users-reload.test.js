@@ -294,6 +294,42 @@ test('a password an administrator sets that Authelia has not loaded is answered 
   assert.match(set.json().error, /old password still signs in/);
 });
 
+test('a systemctl that cannot say whether Authelia runs confirms nothing: a disable not reloaded keeps its warning', async () => {
+  authelia.state.deaf = true;
+  authelia.state.unknownState = true;
+  const disabled = await call('PUT', '/api/users/coordinator', { disabled: true });
+  assert.equal(disabled.statusCode, 200, disabled.body);
+  assert.ok(
+    (disabled.json().warnings ?? []).some((w) => w.code === 'authelia_reload_unconfirmed'),
+    'not answered as in force',
+  );
+  await freshAuthelia();
+  await call('PUT', '/api/users/coordinator', { disabled: false });
+});
+
+test('a late reload of an unconfirmed write confirms no later write: the log must go quiet first', async () => {
+  // A user created while Authelia's reload of it is slow: not confirmed.
+  authelia.state.slow = true;
+  const first = await call('POST', '/api/users', created('latecomer'));
+  assert.equal(first.statusCode, 503, first.body);
+  // Its line comes now, as the next write begins — Authelia read the file
+  // before that write, and drops the write's own event in the cooldown. The
+  // next write changes nothing the domains' rendering writes again.
+  authelia.releaseLate();
+  const renamed = await call('PUT', '/api/users/coordinator', { displayname: 'Renamed' });
+  assert.equal(renamed.statusCode, 200, renamed.body);
+  const unconfirmed = (renamed.json().warnings ?? []).some(
+    (w) => w.code === 'authelia_reload_unconfirmed',
+  );
+  assert.ok(
+    unconfirmed || authelia.state.loaded.coordinator?.displayname === 'Renamed',
+    'answered as in force only when Authelia holds the change',
+  );
+  assert.equal(authelia.state.loaded.coordinator?.displayname, 'Renamed', 'it was reloaded');
+  await call('PUT', '/api/users/coordinator', { displayname: 'Coordinator' });
+  await call('DELETE', '/api/users/latecomer');
+});
+
 test('a restart confirms only the writes that had landed before it began, never one still on its way', async () => {
   const data = { users: await usersNow() };
   data.users.coordinator.displayname = 'Coordinator 4';

@@ -16,7 +16,12 @@
  * the race of the 5.0.0 campaign); `deaf` an Authelia that no longer sees
  * the file; `hear` — when a number — how many more replacements it sees
  * before it turns deaf; `failNext` reloads that fail; `running` whether it
- * runs.
+ * runs, `unknownState` a systemctl that cannot say. `slow` plays a reload
+ * that comes late: the first replacement it then sees is read at once but
+ * its line is not written, later ones are queued behind it (not seen);
+ * `releaseLate()` lets the line out at the panel's next `wait`, its
+ * cooldown starting then — as Authelia's watcher, busy with one event,
+ * logs it after the panel stopped waiting for it.
  */
 
 import { readFile, stat } from 'node:fs/promises';
@@ -37,6 +42,11 @@ export function createFakeAuthelia(usersFile) {
     hear: null,
     failNext: 0,
     running: true,
+    unknownState: false,
+    slow: false,
+    /** @type {{ users: object } | null} the slow reload's read, its line not yet written */
+    late: null,
+    releaseLate: false,
     dropped: 0,
     /** The bytes of users.yml at each event Authelia saw (reloaded, failed or dropped). */
     events: [],
@@ -64,6 +74,12 @@ export function createFakeAuthelia(usersFile) {
     if (v === state.seen) return;
     state.seen = v;
     if (!state.running || state.deaf) return;
+    if (state.slow) {
+      if (state.late === null) {
+        state.late = { users: yaml.load(await readFile(usersFile, 'utf-8'))?.users ?? {} };
+      }
+      return;
+    }
     if (state.hear !== null) {
       if (state.hear === 0) return;
       state.hear -= 1;
@@ -90,6 +106,14 @@ export function createFakeAuthelia(usersFile) {
       return log.length;
     },
     wait: async (offset, timeoutMs) => {
+      if (state.releaseLate && state.late !== null) {
+        // The late line: what Authelia read before; its cooldown begins now.
+        state.loaded = state.late.users;
+        state.cooldownUntil = state.now + FAKE_COOLDOWN_MS;
+        log.push('reloaded');
+        state.late = null;
+        state.releaseLate = false;
+      }
       await observe();
       if (offset < log.length) {
         return { outcome: /** @type {'reloaded'|'failed'} */ (log[offset]), offset: offset + 1 };
@@ -111,7 +135,8 @@ export function createFakeAuthelia(usersFile) {
     state,
     reloadLog,
     clock,
-    running: async () => state.running,
+    /** `running` | `stopped` — or `unknown` when `state.unknownState` (systemctl that could not run). */
+    running: async () => (state.unknownState ? 'unknown' : state.running ? 'running' : 'stopped'),
     /** A reload the panel did not cause: Authelia reads the file now, and its cooldown starts. */
     async reloadNow() {
       state.seen = await version();
@@ -126,6 +151,11 @@ export function createFakeAuthelia(usersFile) {
     },
     advance(ms) {
       state.now += ms;
+    },
+    /** The slow reload's line comes at the panel's next wait; replacements are seen again. */
+    releaseLate() {
+      state.slow = false;
+      state.releaseLate = true;
     },
   };
 }

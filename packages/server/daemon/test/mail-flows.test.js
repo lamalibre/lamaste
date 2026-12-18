@@ -709,7 +709,7 @@ test('reset finish while Authelia has not loaded the password: 503 with Retry-Af
       wait: async () => ({ outcome: 'timeout', offset: 0 }),
     },
     clock: { now: () => Date.now(), sleep: async () => {} },
-    running: async () => true,
+    running: async () => 'running',
   };
   lib.setAutheliaForTests(deaf);
   try {

@@ -974,7 +974,7 @@ test('a grant that gives a host group Authelia has not loaded is answered 503, a
       wait: async () => ({ outcome: 'timeout', offset: 0 }),
     },
     clock: { now: () => Date.now(), sleep: async () => {} },
-    running: async () => true,
+    running: async () => 'running',
   });
   try {
     const given = await call('POST', '/api/gatekeeper/grants', {

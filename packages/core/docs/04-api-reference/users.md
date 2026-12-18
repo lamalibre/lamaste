@@ -32,7 +32,7 @@ If onboarding is not complete, all endpoints return `503 Service Unavailable`.
 
 ### Authelia has not loaded the change
 
-Every write of `users.yml` waits until Authelia's log (`/var/log/authelia/authelia.log`) shows a reload of the file after the write — read by the root helper `lamaste-priv authelia-reload`, which answers only _reloaded_, _failed_ or _timed out_, never a line of the log. The panel never writes inside the half-second in which Authelia drops a change, and writes the same file again when no reload came or a reload failed (at most three writes, each waiting 1.5 s); a restart of Authelia, or an Authelia that does not run, counts as loaded (it reads the file as it starts). When the change is still not loaded:
+Every write of `users.yml` waits until Authelia's log (`/var/log/authelia/authelia.log`) shows a reload of the file after the write — read by the root helper `lamaste-priv authelia-reload`, which answers only _reloaded_, _failed_ or _timed out_, never a line of the log. The panel never writes inside the half-second in which Authelia drops a change, and writes the same file again when no reload came or a reload failed (at most three writes, each waiting 1.5 s); a restart of Authelia, or an Authelia systemd reports stopped (`inactive` or `failed`), counts as loaded (it reads the file as it starts); a `systemctl` that cannot be run or does not answer within 5 s, or a unit starting or stopping, counts as not loaded. When the change is still not loaded:
 
 - the file keeps it, and the identity tick writes it again every minute;
 - it is logged as an error, audited (`authelia.reload.unconfirmed`), and the administrators are notified (once an hour);
@@ -41,7 +41,7 @@ Every write of `users.yml` waits until Authelia's log (`/var/log/authelia/authel
 - a change that **narrows** — a disable, a delete, a group removed — answers as it would have, with a warning `{ "step": "authelia", "code": "authelia_reload_unconfirmed", "message": … }`: until Authelia loads it, the user may still sign in as before. So does a membership or grant taken away. Authelia's own access control admits each host only to the groups `users.yml` gives (a domain's members, an external member's granted hosts), so a membership or grant is not in force before Authelia has loaded them, whatever the panel and Gatekeeper already hold;
 - an invitation accepted while Authelia has not loaded the account is the exception to the `503`: the acceptance issues the second factor and finishes, so no administrator is needed, and answers `200` with `accessPending: true` and the warning.
 
-Authelia's log tells which reload happened, not which write it read: a reload that comes later than the wait for an earlier write could be taken for the next write's. The panel lowers that chance — after a wait without a reload, its next write waits out the cooldown such a late reload would start — but it remains a limit of reading the log.
+Authelia's log tells which reload happened, not which write it read: a reload that comes later than the wait for an earlier write could be taken for the next write's. So after any write it waited for in vain (or wrote without reading the log), the panel's next write first waits until the log has shown no reload for 1.5 s, at most three such windows; a reload seen meanwhile is that late one, and its cooldown is waited out. A log that never goes quiet leaves the write made and not confirmed.
 
 ## Endpoints
 

@@ -92,6 +92,10 @@ export interface ExecResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode?: number;
+  /** With `reject: false` (execa): the command did not answer within `timeout`. */
+  readonly timedOut?: boolean;
+  /** With `reject: false` (execa): it failed — with no `exitCode` when it could not run at all. */
+  readonly failed?: boolean;
 }
 
 export interface ExecError extends Error {
@@ -586,6 +590,41 @@ export async function isAutheliaRunning(exec: ExecFn): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** How long {@link autheliaServiceState} lets `systemctl is-active` take. */
+export const AUTHELIA_STATE_TIMEOUT_MS = 5_000;
+
+/**
+ * Whether Authelia runs, as three answers: `running` (`active`), `stopped`
+ * (`inactive` or `failed` — it reads users.yml when it starts), and
+ * `unknown` for anything else: a unit starting, stopping or reloading,
+ * `systemctl` that could not be run (EAGAIN, ENOMEM) or did not answer
+ * within {@link AUTHELIA_STATE_TIMEOUT_MS}. A caller that confirms a change
+ * of users.yml takes only `stopped` as loaded: `unknown` is not.
+ */
+export async function autheliaServiceState(
+  exec: ExecFn,
+  timeoutMs: number = AUTHELIA_STATE_TIMEOUT_MS,
+): Promise<'running' | 'stopped' | 'unknown'> {
+  let stdout: string;
+  try {
+    // `reject: false`: is-active answers a stopped unit with exit status 3.
+    const result = await exec('systemctl', ['is-active', AUTHELIA_SERVICE], {
+      reject: false,
+      timeout: timeoutMs,
+    });
+    if (result.timedOut === true || (result.failed === true && typeof result.exitCode !== 'number')) {
+      return 'unknown';
+    }
+    stdout = typeof result.stdout === 'string' ? result.stdout : '';
+  } catch {
+    return 'unknown';
+  }
+  const state = stdout.trim();
+  if (state === 'active') return 'running';
+  if (state === 'inactive' || state === 'failed') return 'stopped';
+  return 'unknown';
 }
 
 // ---------------------------------------------------------------------------

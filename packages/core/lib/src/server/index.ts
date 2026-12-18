@@ -226,6 +226,8 @@ export {
   reloadAuthelia,
   autheliaReady,
   isAutheliaRunning,
+  autheliaServiceState,
+  AUTHELIA_STATE_TIMEOUT_MS,
   updateDomainAccess as updateAutheliaDomainAccess,
   updateAutheliaMail,
   applyAutheliaMail,

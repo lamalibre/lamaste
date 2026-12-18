@@ -55,6 +55,7 @@ import {
   startAuthelia as startAutheliaCore,
   reloadAuthelia as reloadAutheliaCore,
   isAutheliaRunning as isAutheliaRunningCore,
+  autheliaServiceState,
   updateAutheliaDomainAccess,
   autheliaWatchesUsersFile,
   updateAutheliaMail,
@@ -142,7 +143,10 @@ const realClock = Object.freeze({
 let clock = realClock;
 
 /** Whether Authelia runs — replaced in tests (it does). */
-const realRunning = () => isAutheliaRunningCore(execa);
+// `running` | `stopped` | `unknown` (core `autheliaServiceState`): only a
+// stopped Authelia confirms a write — it reads the file when it starts; a
+// systemctl that could not run or answer is no confirmation.
+const realRunning = () => autheliaServiceState(execa);
 let autheliaRunning = realRunning;
 
 /**
@@ -159,6 +163,15 @@ let landedSeq = 0;
 let confirmedSeq = 0;
 /** When the panel last saw Authelia reload users.yml (its clock), or null. */
 let lastReloadSeenAt = null;
+/**
+ * Whether a reload the panel did not see may still come for an earlier
+ * write (one it waited for in vain, or wrote without reading the log). Its
+ * line, late, would come after the next write's offset and confirm that
+ * write while Authelia read the file before it — and dropped the next
+ * write's own event in the cooldown it began. So the next write first
+ * waits for a quiet log (`awaitQuietLog`).
+ */
+let lateReloadPossible = false;
 /** Store a TOTP secret in Authelia's database — replaced in tests. */
 let totpWriter = writeRealTotp;
 /** Authelia's per-user storage — replaced in tests. */
@@ -191,11 +204,12 @@ export function setAutheliaForTests(overrides) {
   usersFileDirty = false;
   reloadLog = overrides?.reloadLog ?? (overrides ? instantReloadLog : realReloadLog);
   clock = overrides?.clock ?? realClock;
-  autheliaRunning = overrides?.running ?? (overrides ? async () => true : realRunning);
+  autheliaRunning = overrides?.running ?? (overrides ? async () => 'running' : realRunning);
   writtenSeq = 0;
   landedSeq = 0;
   confirmedSeq = 0;
   lastReloadSeenAt = null;
+  lateReloadPossible = false;
   ownedGroups = null;
   totpWriter = overrides?.writeTotp ?? writeRealTotp;
   userStorage = overrides?.userStorage ?? realUserStorage;
@@ -391,7 +405,7 @@ async function confirmUsersWriteLocked(write, changes) {
   if (!(await watchesUsersFile())) {
     await write();
     landedSeq = seq;
-    if (!(await autheliaRunning().catch(() => true))) {
+    if ((await autheliaRunning().catch(() => 'unknown')) === 'stopped') {
       confirmedSeq = seq;
       return { seq, reload: 'not-running' };
     }
@@ -399,6 +413,22 @@ async function confirmUsersWriteLocked(write, changes) {
     return { seq, reload: 'unwatched' };
   }
   let reason = 'not reloaded';
+  if (lateReloadPossible) {
+    let quiet = false;
+    try {
+      quiet = await awaitQuietLog();
+      if (!quiet) reason = 'Authelia kept reloading users.yml';
+    } catch (err) {
+      reason = `Authelia's log could not be read (${err.message})`;
+    }
+    if (!quiet) {
+      // No line read now could be told from a late one: the write is made,
+      // not confirmed — the next write waits for quiet again.
+      await write();
+      landedSeq = seq;
+      return { seq, reload: 'unconfirmed', reason };
+    }
+  }
   for (let attempt = 1; attempt <= USERS_WRITE_ATTEMPTS; attempt++) {
     if (lastReloadSeenAt !== null) {
       const wait = lastReloadSeenAt + USERS_RELOAD_SPACING_MS - clock.now();
@@ -412,12 +442,16 @@ async function confirmUsersWriteLocked(write, changes) {
     }
     await write();
     landedSeq = seq;
-    if (mark === null) break;
+    if (mark === null) {
+      lateReloadPossible = true;
+      break;
+    }
     let outcome;
     try {
       ({ outcome } = await reloadLog.wait(mark, USERS_RELOAD_WAIT_MS));
     } catch (err) {
       reason = `Authelia's log could not be read (${err.message})`;
+      lateReloadPossible = true;
       break;
     }
     if (outcome === 'reloaded') {
@@ -431,9 +465,11 @@ async function confirmUsersWriteLocked(write, changes) {
     }
     reason = 'Authelia did not reload users.yml';
     // A reload may still come, late: the next write waits out the cooldown
-    // it would start, so it is not dropped into it unseen.
+    // it would start, so it is not dropped into it unseen, and waits for a
+    // quiet log, so its line confirms nothing later.
     lastReloadSeenAt = clock.now();
-    if (!(await autheliaRunning().catch(() => true))) {
+    lateReloadPossible = true;
+    if ((await autheliaRunning().catch(() => 'unknown')) === 'stopped') {
       if (seq > confirmedSeq) confirmedSeq = seq;
       return { seq, reload: 'not-running' };
     }
@@ -492,6 +528,31 @@ export function usersWriteInForce(seq) {
 function noteAutheliaRestarted(seq) {
   if (seq > confirmedSeq) confirmedSeq = seq;
   lastReloadSeenAt = null;
+  // A late line of a write before the restart is before the next offset.
+  lateReloadPossible = false;
+}
+
+/**
+ * Wait until Authelia's log shows no reload for {@link USERS_RELOAD_WAIT_MS}
+ * — a late reload of an earlier write has come or will not — at most
+ * {@link USERS_WRITE_ATTEMPTS} windows. A line seen is that reload: its
+ * cooldown begins then. Returns whether the log went quiet (throws when it
+ * cannot be read).
+ *
+ * @returns {Promise<boolean>}
+ */
+async function awaitQuietLog() {
+  let mark = await reloadLog.offset();
+  for (let window = 1; window <= USERS_WRITE_ATTEMPTS; window++) {
+    const { outcome, offset } = await reloadLog.wait(mark, USERS_RELOAD_WAIT_MS);
+    if (outcome === 'timeout') {
+      lateReloadPossible = false;
+      return true;
+    }
+    lastReloadSeenAt = clock.now();
+    mark = offset;
+  }
+  return false;
 }
 
 /**
