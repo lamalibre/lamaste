@@ -182,10 +182,7 @@ test(
       await tick();
       let blocks = 1;
       for (let attempt = 1; ; attempt += 1) {
-        assert.ok(
-          blocks <= 32,
-          'no first write, up to 512 MiB, showed progress before the buffer emptied',
-        );
+        assert.ok(blocks <= 32, 'the count never rose (does it count queued bytes?)');
         // The previous attempt finishes first: the half reads until nothing
         // is queued, so this attempt starts from an empty connection.
         for (let bites = 0; req.socket.writableLength > 0 || req.writableNeedDrain; bites += 1) {
