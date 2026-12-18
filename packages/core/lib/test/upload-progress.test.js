@@ -1,9 +1,9 @@
 /**
  * The forwarder's watch on an agent half it sends a request body to:
- * progress, not 'drain', keeps it waiting (N2). Real sockets on one machine
- * cannot show the difference reliably — loopback windows open in bursts that
- * empty the buffer — so the connection is a stand-in here; the slow reader
- * over real sockets is in forward-body.test.js.
+ * progress, not 'drain', keeps it waiting (N2). The watch's timing is
+ * tested on a stand-in connection; what it reads — `bytesTaken` rising
+ * while the connection stays full, with no 'drain' — on a real socket; the
+ * slow reader through the whole forwarder is in forward-body.test.js.
  */
 
 import assert from 'node:assert/strict';
@@ -99,4 +99,91 @@ test('not armed while the connection has room, and never after stop', (t) => {
   t.mock.timers.tick(5_000);
   assert.equal(stalled, false);
   assert.equal(target.listenerCount('drain'), 0);
+});
+
+test('a real socket: what the connection took rises while it stays full', async () => {
+  // The half: a raw TCP server that reads nothing until told, then 1 MiB at
+  // a time. The relay: an http.request with one write in flight and far
+  // more queued behind it, so it stays full (`writableNeedDrain`) while the
+  // half reads — what the forwarder sees from a half that reads slowly.
+  //
+  // A socket counts a write as taken once all of it is, and writes made in
+  // one tick (or queued behind one in flight) go out together as one, so
+  // progress shows in whole writes. The forwarder's are small — it pipes
+  // the client's body with backpressure, an HTTP/2 frame at a time — so it
+  // sees progress long before the half has read everything buffered. Here
+  // the first write is sent on its own, the second a tick later.
+  const net = await import('node:net');
+  const http = await import('node:http');
+  const MIB = 1024 * 1024;
+  let conn;
+  let accepted;
+  const connected = new Promise((resolve) => (accepted = resolve));
+  const server = net.createServer((socket) => {
+    socket.pause();
+    conn = socket;
+    accepted();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  /** The half reads one more MiB, then stops again. */
+  const readBite = () =>
+    new Promise((resolve) => {
+      let read = 0;
+      const onData = (chunk) => {
+        read += chunk.length;
+        if (read >= MIB) {
+          conn.pause();
+          conn.off('data', onData);
+          resolve();
+        }
+      };
+      conn.on('data', onData);
+      conn.resume();
+    });
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const req = http.request({
+    host: '127.0.0.1',
+    port: server.address().port,
+    method: 'POST',
+    path: '/',
+    headers: { 'content-type': 'application/octet-stream' },
+  });
+  req.on('error', () => {});
+  try {
+    req.flushHeaders();
+    await connected;
+    await new Promise((resolve) =>
+      req.socket.connecting ? req.socket.once('connect', resolve) : resolve(),
+    );
+    await pause(50);
+    const before = bytesTaken(req);
+    // One write in flight (16 MiB), then 64 MiB queued behind it — each
+    // more than the kernel's buffers take on loopback (Linux's defaults
+    // allow some 10 MiB between sender and receiver), so neither is taken
+    // before the half reads.
+    req.write(Buffer.alloc(16 * MIB, 'a'));
+    await pause(50);
+    req.write(Buffer.alloc(64 * MIB, 'b'));
+    await pause(50);
+    assert.equal(req.writableNeedDrain, true, 'the connection is full');
+    assert.equal(bytesTaken(req), before, 'nothing taken while the first write is in flight');
+    // The half reads until the first write has all gone.
+    let bites = 0;
+    while (bytesTaken(req) === before) {
+      assert.ok(bites < 64, 'the first write never completed');
+      await readBite();
+      bites += 1;
+      await pause(20);
+    }
+    // It rose by the whole first write — and the connection is still full:
+    // no 'drain', which is why the watch goes by progress.
+    // (16 MiB and its chunked-encoding framing.)
+    const taken = bytesTaken(req) - before;
+    assert.ok(taken >= 16 * MIB && taken < 16 * MIB + 64, `took ${taken}`);
+    assert.equal(req.writableNeedDrain, true, 'still full after the half read');
+  } finally {
+    req.destroy();
+    conn?.destroy();
+    server.close();
+  }
 });
