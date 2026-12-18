@@ -114,6 +114,10 @@ function startFakeHalf() {
         });
         return;
       }
+      if (req.url === '/app/silent') {
+        // An application that never answers: the forwarder's headers timeout.
+        return;
+      }
       if (req.url === '/app/headers' || req.url === '/admin/headers') {
         // An application that tries to steer nginx and the browser.
         head(200, {
@@ -1131,6 +1135,67 @@ test('user surface: one person holds at most their share of open requests — pe
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+test('user surface: a forward that fails gives the slot back — no answer in time (504), a stalled upload (408), a dead tunnel (502)', async () => {
+  // A share of one: a slot a failure kept would turn the next request into a 429.
+  const { app } = await userSurfaceApp({
+    maxInFlight: 1,
+    requestBodyIdleTimeoutMs: 300,
+    verifyRelay: (request) => ({
+      ok: true,
+      username: 'ayse',
+      route: request.raw.url?.startsWith('/api/dead/') ? 'dead' : PLUGIN,
+    }),
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = app.server.address().port;
+  const me = () => app.inject({ method: 'GET', url: '/api/fx/app/me' });
+  try {
+    // The half never answers: 504 once the headers timeout passes.
+    const silent = await app.inject({ method: 'GET', url: '/api/fx/app/silent' });
+    assert.equal(silent.statusCode, 504);
+    assert.equal((await me()).statusCode, 200, 'the 504 gave its slot back');
+
+    // An upload that stalls after its first bytes: 408 from the relay.
+    const stalled = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/api/fx/app/upload',
+          headers: {
+            origin: ORIGIN,
+            'content-type': 'application/octet-stream',
+            'content-length': '32768',
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+          req.destroy();
+        },
+      );
+      req.on('error', reject);
+      req.write(Buffer.alloc(1024));
+    });
+    assert.equal(stalled, 408);
+    let after408 = await me();
+    for (let i = 0; i < 200 && after408.statusCode === 429; i += 1) {
+      await sleep(5);
+      after408 = await me();
+    }
+    assert.equal(after408.statusCode, 200, 'the 408 gave its slot back');
+
+    // A tunnel nothing listens on: 502, twice — the first kept no slot.
+    for (let i = 0; i < 2; i += 1) {
+      const dead = await app.inject({ method: 'GET', url: '/api/dead/app/me' });
+      assert.equal(dead.statusCode, 502, `attempt ${i + 1}`);
+    }
+  } finally {
+    await app.close();
+  }
+});
 
 test('admin forwarder: nothing is forwarded while the hosting is down — a dead tunnel’s answer, or the fallback', async () => {
   const { default: Fastify } = await import('fastify');

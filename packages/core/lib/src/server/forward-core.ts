@@ -589,9 +589,14 @@ function openUpstream(params: {
     // complete: stop the upstream request too, and stop waiting for its
     // headers. Watched on the response, not the request — an IncomingMessage
     // emits 'close' as soon as its body has been read, which for a piped
-    // request body is long before the reply exists.
+    // request body is long before the reply exists. "Complete" is
+    // `writableEnded` — the relay called end() — never `writableFinished`:
+    // an HTTP/2 compatibility response reads finished once its stream is
+    // closed, so a consumer's RST_STREAM before any answer would pass for
+    // a finished response, leaving the provider's call (and the slots it
+    // holds) open until the headers timeout.
     clientRes.once('close', () => {
-      if (clientRes.writableFinished) return;
+      if (clientRes.writableEnded) return;
       upstream.destroy();
       fail(499, 'The client closed the connection');
     });
