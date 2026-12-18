@@ -53,6 +53,7 @@ import {
 } from '../native-apps.js';
 import { externalGroup, memberGroup, oidcClientGroup, siteGroup } from '../owned-groups.js';
 import type { OidcClientDeclaration } from '../schemas.js';
+import { AUTHELIA_LOG_FILE } from './authelia-reload.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -91,6 +92,10 @@ export interface ExecResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode?: number;
+  /** With `reject: false` (execa): the command did not answer within `timeout`. */
+  readonly timedOut?: boolean;
+  /** With `reject: false` (execa): it failed — with no `exitCode` when it could not run at all. */
+  readonly failed?: boolean;
 }
 
 export interface ExecError extends Error {
@@ -258,7 +263,7 @@ export async function writeAutheliaConfig(
     },
     log: {
       level: 'info',
-      file_path: path.join(AUTHELIA_LOG_DIR, 'authelia.log'),
+      file_path: AUTHELIA_LOG_FILE,
     },
     identity_validation: {
       reset_password: {
@@ -587,13 +592,52 @@ export async function isAutheliaRunning(exec: ExecFn): Promise<boolean> {
   }
 }
 
+/** How long {@link autheliaServiceState} lets `systemctl is-active` take. */
+export const AUTHELIA_STATE_TIMEOUT_MS = 5_000;
+
+/**
+ * Whether Authelia runs, as three answers: `running` (`active`), `stopped`
+ * (`inactive` or `failed` — it reads users.yml when it starts), and
+ * `unknown` for anything else: a unit starting, stopping or reloading,
+ * `systemctl` that could not be run (EAGAIN, ENOMEM) or did not answer
+ * within {@link AUTHELIA_STATE_TIMEOUT_MS}. A caller that confirms a change
+ * of users.yml takes only `stopped` as loaded: `unknown` is not.
+ */
+export async function autheliaServiceState(
+  exec: ExecFn,
+  timeoutMs: number = AUTHELIA_STATE_TIMEOUT_MS,
+): Promise<'running' | 'stopped' | 'unknown'> {
+  let stdout: string;
+  try {
+    // `reject: false`: is-active answers a stopped unit with exit status 3.
+    const result = await exec('systemctl', ['is-active', AUTHELIA_SERVICE], {
+      reject: false,
+      timeout: timeoutMs,
+    });
+    if (
+      result.timedOut === true ||
+      (result.failed === true && typeof result.exitCode !== 'number')
+    ) {
+      return 'unknown';
+    }
+    stdout = typeof result.stdout === 'string' ? result.stdout : '';
+  } catch {
+    return 'unknown';
+  }
+  const state = stdout.trim();
+  if (state === 'active') return 'running';
+  if (state === 'inactive' || state === 'failed') return 'stopped';
+  return 'unknown';
+}
+
 // ---------------------------------------------------------------------------
 // Access control sync
 // ---------------------------------------------------------------------------
 
 /**
  * How Authelia must hold users.yml for the groups Lamaste owns there to
- * decide who reaches what (packages/core/docs/external-members-design.md):
+ * decide who reaches what (packages/core/docs/external-members-design.md),
+ * and for the panel to know when a change of it is in force:
  *
  * - `file.watch: true` — a change is reloaded without a restart;
  * - `refresh_interval: always` — a session's groups are read again at
@@ -606,13 +650,35 @@ export async function isAutheliaRunning(exec: ExecFn): Promise<boolean> {
  *   at Lamaste's own reset page through `password_reset.custom_url` — one
  *   of this relay's `https://auth.<domain>/reset` — with which Authelia
  *   shows the link and registers none of its reset endpoints (4.39.28
- *   `internal/server/handlers.go`; packages/core/docs/mail-design.md §5).
+ *   `internal/server/handlers.go`; packages/core/docs/mail-design.md §5);
+ * - its log at {@link AUTHELIA_LOG_FILE}, in the text format, at `info` or
+ *   finer — where the panel reads that Authelia reloaded the file it wrote
+ *   (server/authelia-reload.ts). Without it no write could be confirmed,
+ *   so the configuration counts as not holding the file as Lamaste needs:
+ *   the panel then restarts Authelia after a change instead.
  */
 const LAMASTE_USERS_FILE_SETTINGS = {
   refresh_interval: 'always',
   password_change: { disable: true },
   password_reset: { disable: true },
 } as const;
+
+/** The log levels at which Authelia logs its reloads of users.yml (`info` and finer). */
+const RELOAD_LOGGING_LEVELS: ReadonlySet<unknown> = new Set(['info', 'debug', 'trace']);
+
+/**
+ * Whether the configuration has Authelia log its reloads where and as the
+ * panel reads them: {@link AUTHELIA_LOG_FILE}, the text format (Authelia's
+ * default), `info` (its default) or finer.
+ */
+function reloadsLogged(config: Record<string, unknown>): boolean {
+  const log = config.log as Record<string, unknown> | undefined;
+  return (
+    log?.file_path === AUTHELIA_LOG_FILE &&
+    (log.level === undefined || RELOAD_LOGGING_LEVELS.has(log.level)) &&
+    (log.format === undefined || log.format === 'text')
+  );
+}
 
 /**
  * The reset URLs Authelia may link to: `https://auth.<domain>/reset` of
@@ -660,6 +726,13 @@ export function ensureUsersFileWatched(config: Record<string, unknown>): void {
     backend.password_reset as Record<string, unknown> | undefined,
   );
   backend.password_reset = resetUrl === null ? { disable: true } : { custom_url: resetUrl };
+  if (!reloadsLogged(config)) {
+    const log = { ...((config.log as Record<string, unknown> | undefined) ?? {}) };
+    log.file_path = AUTHELIA_LOG_FILE;
+    if (log.level !== undefined && !RELOAD_LOGGING_LEVELS.has(log.level)) log.level = 'info';
+    if (log.format !== undefined && log.format !== 'text') delete log.format;
+    config.log = log;
+  }
 }
 
 /**
@@ -683,7 +756,8 @@ export function usersFileWatched(config: Record<string, unknown>): boolean {
     file.watch === true &&
     backend.refresh_interval === LAMASTE_USERS_FILE_SETTINGS.refresh_interval &&
     change?.disable === true &&
-    resetHeld
+    resetHeld &&
+    reloadsLogged(config)
   );
 }
 

@@ -76,6 +76,9 @@ import {
   autheliaHoldsOidcIdentity,
   purgeAutheliaUserSecondFactors,
   readUsersRaw,
+  touchUsersFile,
+  usersWriteInForce,
+  usersWriteSeq,
 } from './authelia.js';
 import { bumpUserEpoch } from './config.js';
 import {
@@ -98,6 +101,7 @@ import {
   reservedInvitationUsernames,
 } from './invitations.js';
 import { removeGrantsForUser } from './user-access.js';
+import { reportReloadUnconfirmed } from './users-reload.js';
 import { withUsersLock } from './users-lock.js';
 
 /** How long the reconcile waits before reading users.yml again to confirm a user is gone. */
@@ -947,7 +951,18 @@ export async function directoryUserOfInvitation(invitationId) {
  *    own password reset rewrites the file from what it last read, so a
  *    write made within its reload cooldown can be lost. When the change is
  *    not there it is made once more (steps 3 and 4); when it is still not
- *    there, `persisted` is false and a `persist` warning says so.
+ *    there, `persisted` is false and a `persist` warning says so;
+ * 6. whether the change is in force — Authelia reloaded users.yml after it
+ *    (each write waits for that: lib/authelia.js), or restarted since.
+ *    When not, users.yml is written once more (the same content, confirmed
+ *    as every write); still not: `inForce` is false, an
+ *    `authelia_reload_unconfirmed` warning says so, it is logged as an
+ *    error, audited (`authelia.reload.unconfirmed`) and the administrators
+ *    are notified (once an hour). The file keeps the change; the identity
+ *    tick writes it again within a minute. A caller whose change widens
+ *    what someone may do answers 503 then (lib/users-reload.js
+ *    `reloadUnconfirmedError`):
+ *    a person told "done" would be refused at once.
  *
  * Then the plugins' audiences are recomputed. A refusal `mutate` (or step
  * 2) throws comes back as it was, nothing written; what goes wrong after
@@ -958,7 +973,7 @@ export async function directoryUserOfInvitation(invitationId) {
  * @template T
  * @param {() => Promise<T>} mutate
  * @param {{ actor: string, logger?: import('pino').Logger, creates?: string[], deleted?: string[], domains?: Readonly<Record<string, ReadonlyArray<string | { name: string, kind: 'member' | 'external' }>>>, renderDomains?: boolean, autheliaStorage?: boolean, confirmDelayMs?: number, expect?: (users: Record<string, unknown>) => boolean, invitationId?: string | null, vetCreates?: (username: string) => Promise<void> }} opts
- * @returns {Promise<{ result: T, directory: DirectoryReconcileResult | null, warnings: Array<{ step: string, message: string }>, persisted: boolean }>}
+ * @returns {Promise<{ result: T, directory: DirectoryReconcileResult | null, warnings: Array<{ step: string, message: string, code?: string }>, persisted: boolean, inForce: boolean }>}
  */
 export async function changeUsers(
   mutate,
@@ -1013,7 +1028,8 @@ export async function changeUsers(
   const render = async () => {
     if (!renderDomains) return;
     try {
-      await syncDomainAccess({ logger });
+      // The change's reload is reported once, below (step 6).
+      await syncDomainAccess({ logger, reportReload: false });
     } catch (err) {
       logger?.error({ err: err.message }, 'Rendering domain access after a users change failed');
       warnings.push({
@@ -1067,6 +1083,9 @@ export async function changeUsers(
     let value = await mutate();
     let reconciled = await settle();
     await render();
+    // The rendering writes users.yml too (the owned groups): the change is
+    // in force only once the last of these writes is.
+    let written = usersWriteSeq();
 
     let persisted = true;
     if (expect && !(await holds())) {
@@ -1087,6 +1106,7 @@ export async function changeUsers(
             : again;
         }
         await render();
+        written = usersWriteSeq();
         persisted = await holds();
       } catch (err) {
         logger?.warn({ err: err.message }, 'Making a lost users change again failed');
@@ -1101,7 +1121,21 @@ export async function changeUsers(
         });
       }
     }
-    return { result: value, directory: reconciled, persisted };
+    let inForce = usersWriteInForce(written);
+    if (!inForce) {
+      // Every write already waited for Authelia and was made again: once
+      // more, past whatever held it, before the answer says so.
+      try {
+        await touchUsersFile();
+      } catch (err) {
+        logger?.warn({ err: err.message }, 'Writing users.yml again failed');
+      }
+      inForce = usersWriteInForce(written);
+    }
+    if (!inForce) {
+      warnings.push(await reportReloadUnconfirmed({ actor, logger }));
+    }
+    return { result: value, directory: reconciled, persisted, inForce };
   });
 
   const { recomputeAudiences } = await import('./audience.js');

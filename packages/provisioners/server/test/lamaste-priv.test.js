@@ -10,7 +10,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  appendFileSync,
+  chmodSync,
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const require = createRequire(import.meta.url);
 const priv = require(fileURLToPath(new URL('../scripts/lamaste-priv', import.meta.url)));
@@ -671,4 +684,331 @@ test('self-update runs npx with @lamalibre routed to the registry, the version p
     '--yes',
   ]);
   assert.deepEqual(argv.slice(0, 2), ['--unit', 'u1']);
+});
+
+// ---------------------------------------------------------------------------
+// authelia-reload — whether Authelia reloaded users.yml (core server/authelia-reload.ts)
+// ---------------------------------------------------------------------------
+
+const reloadLineCases = JSON.parse(
+  readFileSync(
+    fileURLToPath(
+      new URL('../../../core/lib/test/fixtures/authelia-reload-line-cases.json', import.meta.url),
+    ),
+    'utf8',
+  ),
+);
+const pinnedReloadLines = JSON.parse(
+  readFileSync(
+    fileURLToPath(
+      new URL(
+        '../../../core/lib/test/fixtures/authelia-4.39.28-users-reload.json',
+        import.meta.url,
+      ),
+    ),
+    'utf8',
+  ),
+).logged;
+
+test('authelia-reload: the action, the offset and the wait are validated before anything is read', () => {
+  assert.deepEqual(priv.parseAutheliaReloadArgs(['offset']), { action: 'offset' });
+  assert.deepEqual(priv.parseAutheliaReloadArgs(['wait', '0', '1']), {
+    action: 'wait',
+    offset: 0,
+    timeoutMs: 1,
+  });
+  assert.deepEqual(priv.parseAutheliaReloadArgs(['wait', '123456789', '10000']), {
+    action: 'wait',
+    offset: 123456789,
+    timeoutMs: 10000,
+  });
+  for (const bad of [
+    [],
+    ['offset', 'x'],
+    ['offset', '/var/log/authelia/authelia.log'],
+    ['wait'],
+    ['wait', '0'],
+    ['wait', '0', '100', 'extra'],
+    ['wait', '-1', '100'],
+    ['wait', '01', '100'],
+    ['wait', '0x10', '100'],
+    ['wait', '1e3', '100'],
+    ['wait', '1.5', '100'],
+    ['wait', ' 1', '100'],
+    ['wait', '1\n', '100'],
+    ['wait', '99999999999999999', '100'],
+    ['wait', '0', '0'],
+    ['wait', '0', '-1'],
+    ['wait', '0', '10001'],
+    ['wait', '0', '010'],
+    ['wait', '0', '1.5'],
+    ['wait', '/etc/shadow', '100'],
+    ['wait', '0', '100', '/etc/shadow'],
+    ['tail', '0', '100'],
+  ]) {
+    assert.throws(() => priv.parseAutheliaReloadArgs(bad), priv.UsageError, JSON.stringify(bad));
+  }
+  assert.equal(priv.AUTHELIA_RELOAD_WAIT_MAX_MS, 10000);
+});
+
+test('authelia-reload: refused unless run as root', () => {
+  if (process.getuid?.() === 0) return;
+  assert.throws(() => priv.main(['authelia-reload', 'offset']), /must run as root/);
+  assert.throws(() => priv.main(['authelia-reload', 'wait', '0', '100']), /must run as root/);
+});
+
+test("authelia-reload: the log's lines read as core's case table says — whole lines only", () => {
+  for (const c of reloadLineCases.cases) {
+    assert.equal(priv.classifyAutheliaLogLine(c.line), c.is, c.why);
+  }
+  assert.equal(priv.classifyAutheliaLogLine(pinnedReloadLines.reloaded), 'reloaded');
+  assert.equal(priv.classifyAutheliaLogLine(pinnedReloadLines.failed), 'failed');
+});
+
+test("authelia-reload: the log's path and the patterns are core's", async () => {
+  const core = await import('@lamalibre/lamaste/server');
+  assert.equal(priv.AUTHELIA_LOG_FILE, core.AUTHELIA_LOG_FILE);
+  assert.equal(priv.AUTHELIA_LOG_FILE, '/var/log/authelia/authelia.log');
+  assert.equal(priv.AUTHELIA_RELOAD_WAIT_MAX_MS, core.AUTHELIA_RELOAD_WAIT_MAX_MS);
+  assert.equal(
+    priv.AUTHELIA_USERS_RELOADED_LINE_RE.source,
+    core.AUTHELIA_USERS_RELOADED_LINE_RE.source,
+  );
+  assert.equal(
+    priv.AUTHELIA_USERS_RELOAD_FAILED_LINE_RE.source,
+    core.AUTHELIA_USERS_RELOAD_FAILED_LINE_RE.source,
+  );
+});
+
+/** A log file in a fresh directory, and a clock the test moves (each sleep runs `onSleep` first). */
+function reloadLog(initial = '') {
+  const dir = mkdtempSync(join(tmpdir(), 'lamaste-priv-reload-'));
+  const file = join(dir, 'authelia.log');
+  writeFileSync(file, initial);
+  let t = 0;
+  const sleeps = [];
+  const clock = {
+    now: () => t,
+    sleep: (ms) => {
+      sleeps.push(ms);
+      clock.onSleep?.(sleeps.length);
+      t += ms;
+    },
+    onSleep: null,
+  };
+  return { dir, file, clock, sleeps, done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+const OTHER_LINE =
+  'time="2026-12-18T10:54:09+03:00" level=error msg="Unsuccessful 1FA authentication attempt by user \'\'" error="user not found" method=POST path=/api/firstfactor remote_ip=10.13.37.3\n';
+
+test('authelia-reload wait: a reload past the offset — not one before it — answers reloaded, just past its line', () => {
+  const before = `${pinnedReloadLines.reloaded}\n${OTHER_LINE}`;
+  const log = reloadLog(before);
+  try {
+    const offset = Buffer.byteLength(before);
+    appendFileSync(log.file, OTHER_LINE + pinnedReloadLines.reloaded + '\n' + OTHER_LINE);
+    const result = priv.waitForAutheliaReloadIn(log.file, offset, 1000, log.clock);
+    assert.deepEqual(result, {
+      outcome: 'reloaded',
+      offset: offset + Buffer.byteLength(OTHER_LINE + pinnedReloadLines.reloaded + '\n'),
+    });
+    assert.deepEqual(Object.keys(result).sort(), ['offset', 'outcome']);
+    assert.equal(log.sleeps.length, 0);
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: only a reload before the offset — times out at the bound, never past it', () => {
+  const before = `${pinnedReloadLines.reloaded}\n`;
+  const log = reloadLog(before);
+  try {
+    const result = priv.waitForAutheliaReloadIn(
+      log.file,
+      Buffer.byteLength(before),
+      250,
+      log.clock,
+    );
+    assert.deepEqual(result, { outcome: 'timeout', offset: Buffer.byteLength(before) });
+    assert.equal(
+      log.sleeps.reduce((a, b) => a + b, 0),
+      250,
+    );
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: a failed reload past the offset is failed — never a success', () => {
+  const log = reloadLog(OTHER_LINE);
+  try {
+    log.clock.onSleep = (n) => {
+      if (n === 2) {
+        appendFileSync(log.file, `${pinnedReloadLines.failed}\n${pinnedReloadLines.reloaded}\n`);
+      }
+    };
+    const result = priv.waitForAutheliaReloadIn(
+      log.file,
+      Buffer.byteLength(OTHER_LINE),
+      1000,
+      log.clock,
+    );
+    assert.equal(result.outcome, 'failed');
+    assert.equal(
+      result.offset,
+      Buffer.byteLength(OTHER_LINE) + Buffer.byteLength(`${pinnedReloadLines.failed}\n`),
+    );
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: a line is matched only once it is whole', () => {
+  const log = reloadLog('');
+  try {
+    const line = `${pinnedReloadLines.reloaded}\n`;
+    appendFileSync(log.file, line.slice(0, 40));
+    log.clock.onSleep = (n) => {
+      if (n === 3) appendFileSync(log.file, line.slice(40, -1));
+      if (n === 5) appendFileSync(log.file, '\n');
+    };
+    assert.deepEqual(priv.waitForAutheliaReloadIn(log.file, 0, 1000, log.clock), {
+      outcome: 'reloaded',
+      offset: Buffer.byteLength(line),
+    });
+    assert.equal(log.sleeps.length, 5);
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: a part line at the offset is no reload line', () => {
+  // The offset falls inside a reload line: its tail is not a whole line.
+  const line = `${pinnedReloadLines.reloaded}\n`;
+  const log = reloadLog(line);
+  try {
+    assert.deepEqual(priv.waitForAutheliaReloadIn(log.file, 10, 100, log.clock), {
+      outcome: 'timeout',
+      offset: Buffer.byteLength(line),
+    });
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: a log shorter than the offset was truncated — read from its start', () => {
+  const log = reloadLog(`${OTHER_LINE}${pinnedReloadLines.reloaded}\n`);
+  try {
+    // logrotate copytruncate: the file is emptied, then Authelia writes on.
+    truncateSync(log.file, 0);
+    appendFileSync(log.file, `${pinnedReloadLines.reloaded}\n`);
+    assert.deepEqual(priv.waitForAutheliaReloadIn(log.file, 100000, 1000, log.clock), {
+      outcome: 'reloaded',
+      offset: Buffer.byteLength(`${pinnedReloadLines.reloaded}\n`),
+    });
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: truncated while waiting — read again from its start', () => {
+  const start = OTHER_LINE.repeat(4);
+  const log = reloadLog(start);
+  try {
+    log.clock.onSleep = (n) => {
+      if (n === 2) {
+        truncateSync(log.file, 0);
+        appendFileSync(log.file, `${OTHER_LINE}${pinnedReloadLines.reloaded}\n`);
+      }
+    };
+    assert.deepEqual(
+      priv.waitForAutheliaReloadIn(log.file, Buffer.byteLength(start), 1000, log.clock),
+      {
+        outcome: 'reloaded',
+        offset: Buffer.byteLength(`${OTHER_LINE}${pinnedReloadLines.reloaded}\n`),
+      },
+    );
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: no log yet — waits for it; a link in its place is refused', () => {
+  const log = reloadLog('');
+  try {
+    rmSync(log.file);
+    log.clock.onSleep = (n) => {
+      if (n === 2) writeFileSync(log.file, `${pinnedReloadLines.reloaded}\n`);
+    };
+    assert.equal(priv.waitForAutheliaReloadIn(log.file, 0, 1000, log.clock).outcome, 'reloaded');
+    const target = join(log.dir, 'other');
+    writeFileSync(target, `${pinnedReloadLines.reloaded}\n`);
+    rmSync(log.file);
+    symlinkSync(target, log.file);
+    assert.throws(() => priv.waitForAutheliaReloadIn(log.file, 0, 100, log.clock), /ELOOP/);
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload: a FIFO in the place of the log is refused at once, never waited on', () => {
+  const log = reloadLog('');
+  try {
+    rmSync(log.file);
+    execFileSync('mkfifo', [log.file]);
+    assert.throws(() => priv.logSize(log.file), /not a regular file/);
+    assert.throws(
+      () => priv.waitForAutheliaReloadIn(log.file, 0, 100, log.clock),
+      /not a regular file/,
+    );
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload: a log with a second link, or writable by others, is refused', () => {
+  const log = reloadLog(`${pinnedReloadLines.reloaded}\n`);
+  try {
+    linkSync(log.file, join(log.dir, 'other'));
+    assert.throws(() => priv.logSize(log.file), /other links/);
+    assert.throws(() => priv.waitForAutheliaReloadIn(log.file, 0, 100, log.clock), /other links/);
+    rmSync(join(log.dir, 'other'));
+    assert.equal(priv.logSize(log.file), Buffer.byteLength(`${pinnedReloadLines.reloaded}\n`));
+    chmodSync(log.file, 0o664);
+    assert.throws(() => priv.logSize(log.file), /writable by others/);
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: the bound holds while reading a long log', () => {
+  const log = reloadLog('');
+  try {
+    appendFileSync(log.file, OTHER_LINE.repeat(20000));
+    const size = Buffer.byteLength(OTHER_LINE) * 20000;
+    // Each look at the clock costs 10 ms: the bound of 25 ms passes within a few chunks.
+    let t = 0;
+    const clock = { now: () => (t += 10), sleep: () => {} };
+    const result = priv.waitForAutheliaReloadIn(log.file, 0, 25, clock);
+    assert.equal(result.outcome, 'timeout');
+    assert.ok(result.offset > 0 && result.offset < size, `read ${result.offset} of ${size}`);
+  } finally {
+    log.done();
+  }
+});
+
+test('authelia-reload wait: a part line longer than a read is dropped, the next whole line still read', () => {
+  const log = reloadLog('');
+  try {
+    appendFileSync(log.file, `${'x'.repeat(600 * 1024)}\n${pinnedReloadLines.reloaded}\n`);
+    const result = priv.waitForAutheliaReloadIn(log.file, 0, 1000, log.clock);
+    assert.equal(result.outcome, 'reloaded');
+    assert.equal(
+      result.offset,
+      600 * 1024 + 1 + Buffer.byteLength(`${pinnedReloadLines.reloaded}\n`),
+    );
+  } finally {
+    log.done();
+  }
 });

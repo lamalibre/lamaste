@@ -191,6 +191,13 @@ An installed Authelia **newer** than the pin is kept, never downgraded: its data
 sudo systemctl status authelia
 ```
 
+**The reload lines.** The panel confirms every change of `users.yml` by two lines Authelia logs — `Reloaded successfully` and `Error occurred during reload`, from its users watcher (core `server/authelia-reload.ts`, the root helper `lamaste-priv authelia-reload`). Before an Authelia release becomes the pin:
+
+1. refresh the verbatim sources in `packages/core/lib/test/fixtures/authelia-<version>/` (its `SOURCES.md` lists them — `internal/service/file_watcher.go`, `internal/service/const.go` and `internal/authentication/file_user_provider.go` among them) and the lines seen on a relay running it (`authelia-<version>-users-reload.json`), then run the core tests: a release that logs a reload differently, or changes its cooldown, fails `authelia-reload.test.js`;
+2. update both patterns together (core and `lamaste-priv`; the shared case table `authelia-reload-line-cases.json` holds them to each other).
+
+`create-lamaste` refuses an Authelia binary — the pinned one or a newer one it keeps — that no longer carries both messages: the install stops rather than leave every change of a user unconfirmed. The messages alone do not prove the line's format, so every redeploy (and Panel Update) ends by checking it on the relay itself: the panel writes `users.yml` as it starts and once a minute after, waits each time for Authelia's reload line, and reports on its loopback health endpoint (`usersReload`) `reloaded` once any of those writes saw it. The step _Checking that the panel reads Authelia reloading users.yml_, just before Gatekeeper's check, waits up to 120 s for `reloaded` (or Authelia not running, or onboarding not complete): a first write left unconfirmed — Authelia still restarting on a slow relay — is waited out, and only no `reloaded` by then fails the update. An Authelia configured not to watch the file fails it at once. A kept newer Authelia whose line changed fails there; install the pinned release, or a Lamaste release that reads the new line. Single-VM spec 46 checks the same on a fresh relay running the pin.
+
 ### System Package Updates (apt)
 
 The underlying Ubuntu system should be kept up to date for security patches.

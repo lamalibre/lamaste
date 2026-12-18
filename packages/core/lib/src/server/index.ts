@@ -226,6 +226,8 @@ export {
   reloadAuthelia,
   autheliaReady,
   isAutheliaRunning,
+  autheliaServiceState,
+  AUTHELIA_STATE_TIMEOUT_MS,
   updateDomainAccess as updateAutheliaDomainAccess,
   updateAutheliaMail,
   applyAutheliaMail,
@@ -307,6 +309,21 @@ export {
   TOTP_CODE_RE,
 } from './authelia-user-storage.js';
 export type { AutheliaTotpVerdict } from './authelia-user-storage.js';
+
+// --- Whether Authelia has loaded users.yml (its log, through the root helper) ---
+export {
+  AUTHELIA_LOG_FILE,
+  AUTHELIA_USERS_RELOADED_MESSAGE,
+  AUTHELIA_USERS_RELOAD_FAILED_MESSAGE,
+  AUTHELIA_USERS_RELOADED_LINE_RE,
+  AUTHELIA_USERS_RELOAD_FAILED_LINE_RE,
+  AUTHELIA_RELOAD_WAIT_MAX_MS,
+  AUTHELIA_USERS_RELOAD_COOLDOWN_MS,
+  classifyAutheliaLogLine,
+  autheliaLogOffset,
+  waitForAutheliaReload,
+} from './authelia-reload.js';
+export type { AutheliaReloadOutcome } from './authelia-reload.js';
 
 // --- OIDC client secrets (confidential clients) ---
 export {

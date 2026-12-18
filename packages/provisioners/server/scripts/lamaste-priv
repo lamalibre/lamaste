@@ -28,6 +28,12 @@
  *                                      print `ok <step>` when the code is the
  *                                      user's for a step within one of now,
  *                                      `no` otherwise — never the secret
+ *   authelia-reload offset             print the size of Authelia's log — nothing else
+ *   authelia-reload wait <offset> <timeout-ms>
+ *                                      wait (at most AUTHELIA_RELOAD_WAIT_MAX_MS) for
+ *                                      Authelia to log a reload of users.yml past
+ *                                      <offset>; print `reloaded|failed|timeout <offset
+ *                                      read up to>` — never a line of the log
  *   self-update <version>              run create-lamaste@<version> detached (@lamalibre
  *                                      from root's npm @lamalibre:registry, else the hosted Feria)
  *   hooks install <route> <sha256|none>  stdin: the plugin's approved relay hook
@@ -1198,6 +1204,189 @@ function selfUpdate(version) {
 }
 
 // ---------------------------------------------------------------------------
+// Whether Authelia reloaded users.yml (core server/authelia-reload.ts)
+// ---------------------------------------------------------------------------
+//
+// Authelia drops a change of users.yml that comes within half a second of
+// its previous reload, and offers no way to ask which file it holds — only
+// its log says what it did. The panel cannot read the log (0600
+// lamaste-authelia); this reads it for the panel and answers with an outcome
+// and an offset only. The log's path is fixed here; only an offset and a
+// bounded wait come from the command line. The patterns are core's
+// (AUTHELIA_USERS_RELOADED_LINE_RE, AUTHELIA_USERS_RELOAD_FAILED_LINE_RE),
+// held to one case table with them by test/lamaste-priv.test.js: whole
+// lines of Authelia's text format, which quotes and escapes every value it
+// logs, so no username or URL in another line can read as one of them.
+
+const AUTHELIA_LOG_FILE = '/var/log/authelia/authelia.log';
+const AUTHELIA_USERS_RELOADED_LINE_RE =
+  /^time="[0-9TZ:.+-]{19,40}" level=info msg="Reloaded successfully" file=\/etc\/authelia\/users\.yml op=[A-Z|]{4,40} service=watcher watcher=users$/;
+const AUTHELIA_USERS_RELOAD_FAILED_LINE_RE =
+  /^time="[0-9TZ:.+-]{19,40}" level=error msg="Error occurred during reload" error="(?:[^"\\]|\\.)*" file=\/etc\/authelia\/users\.yml op=[A-Z|]{4,40} service=watcher watcher=users$/;
+const AUTHELIA_RELOAD_WAIT_MAX_MS = 10000;
+/** How often the log is read again while waiting. */
+const AUTHELIA_RELOAD_POLL_MS = 20;
+/** The most read from the log at once; a longer line is not one of Authelia's reload lines. */
+const AUTHELIA_LOG_CHUNK_BYTES = 256 * 1024;
+
+const LOG_OFFSET_RE = /^(0|[1-9][0-9]{0,15})$/;
+const RELOAD_WAIT_RE = /^[1-9][0-9]{0,4}$/;
+
+/** What one line of Authelia's log says about users.yml: a reload, a failed one, or nothing. */
+function classifyAutheliaLogLine(line) {
+  if (AUTHELIA_USERS_RELOADED_LINE_RE.test(line)) return 'reloaded';
+  if (AUTHELIA_USERS_RELOAD_FAILED_LINE_RE.test(line)) return 'failed';
+  return null;
+}
+
+/**
+ * `offset` | `wait <offset> <timeout-ms>` — validated before anything is read:
+ * a decimal offset (a safe integer) and a wait of 1 to
+ * {@link AUTHELIA_RELOAD_WAIT_MAX_MS} milliseconds.
+ */
+function parseAutheliaReloadArgs(args) {
+  if (args.length === 1 && args[0] === 'offset') return { action: 'offset' };
+  if (args.length === 3 && args[0] === 'wait') {
+    const [, offsetText, waitText] = args;
+    if (!LOG_OFFSET_RE.test(offsetText) || !Number.isSafeInteger(Number(offsetText))) {
+      throw new UsageError('authelia-reload wait: the offset must be a decimal integer');
+    }
+    const timeoutMs = Number(waitText);
+    if (!RELOAD_WAIT_RE.test(waitText) || timeoutMs > AUTHELIA_RELOAD_WAIT_MAX_MS) {
+      throw new UsageError(
+        `authelia-reload wait: the wait must be 1 to ${AUTHELIA_RELOAD_WAIT_MAX_MS} milliseconds`,
+      );
+    }
+    return { action: 'wait', offset: Number(offsetText), timeoutMs };
+  }
+  throw new UsageError(
+    'usage: authelia-reload offset | authelia-reload wait <offset> <timeout-ms>',
+  );
+}
+
+/**
+ * Open Authelia's log for reading, or null when it does not exist yet —
+ * only as what Authelia writes: never through a link (O_NOFOLLOW), never
+ * blocking on a FIFO put in its place (O_NONBLOCK), and only a regular file
+ * with one link, owned by root or by its directory's owner (Authelia's
+ * account) and writable by no one else. Anything else is refused: the
+ * helper runs as root, and must not read — or give the size of — another
+ * file.
+ *
+ * @returns {{ fd: number, st: fs.Stats } | null}
+ */
+function openAutheliaLog(file) {
+  let fd;
+  try {
+    fd = fs.openSync(
+      file,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${file} is not a regular file`);
+    if (st.nlink !== 1) throw new Error(`${file} has other links`);
+    const dir = fs.lstatSync(path.dirname(file));
+    if (st.uid !== 0 && st.uid !== dir.uid) {
+      throw new Error(`${file} is not owned by root or by its directory's owner`);
+    }
+    if ((st.mode & 0o022) !== 0) throw new Error(`${file} is writable by others`);
+    return { fd, st };
+  } catch (err) {
+    fs.closeSync(fd);
+    throw err;
+  }
+}
+
+/** The log's size now (0 when Authelia has not written it yet). */
+function logSize(file) {
+  const log = openAutheliaLog(file);
+  if (log === null) return 0;
+  fs.closeSync(log.fd);
+  return log.st.size;
+}
+
+/** Block the (single-purpose) helper for `ms`. */
+function blockFor(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Read `file` from `offset` until a reload line, a failed reload line or
+ * `timeoutMs` — whichever comes first — and say which, with the offset read
+ * up to (just past the deciding line). A log shorter than the offset was
+ * truncated or rotated by copying (logrotate `copytruncate`): reading
+ * starts again at its beginning, then and whenever it shrinks again. Only
+ * whole lines are matched; a part line at the offset or at the end is left
+ * for the next read.
+ *
+ * @param {string} file
+ * @param {number} offset
+ * @param {number} timeoutMs
+ * @param {{ now?: () => number, sleep?: (ms: number) => void }} [clock]
+ * @returns {{ outcome: 'reloaded' | 'failed' | 'timeout', offset: number }}
+ */
+function waitForAutheliaReloadIn(file, offset, timeoutMs, clock = {}) {
+  const now = clock.now ?? (() => Number(process.hrtime.bigint() / 1000000n));
+  const sleep = clock.sleep ?? blockFor;
+  const deadline = now() + timeoutMs;
+  let position = offset;
+  let pending = Buffer.alloc(0);
+  for (;;) {
+    const log = openAutheliaLog(file);
+    if (log !== null) {
+      const { fd, st } = log;
+      try {
+        if (st.size < position) {
+          position = 0;
+          pending = Buffer.alloc(0);
+        }
+        while (position < st.size) {
+          const chunk = Buffer.alloc(Math.min(AUTHELIA_LOG_CHUNK_BYTES, st.size - position));
+          const read = fs.readSync(fd, chunk, 0, chunk.length, position);
+          if (read === 0) break;
+          let data = Buffer.concat([pending, chunk.subarray(0, read)]);
+          let consumed = position - pending.length;
+          position += read;
+          for (;;) {
+            const nl = data.indexOf(0x0a);
+            if (nl < 0) break;
+            const line = data.subarray(0, nl).toString('utf8');
+            consumed += nl + 1;
+            data = data.subarray(nl + 1);
+            const outcome = classifyAutheliaLogLine(line.endsWith('\r') ? line.slice(0, -1) : line);
+            if (outcome) return { outcome, offset: consumed };
+          }
+          // A part line longer than a chunk cannot be a reload line: drop it.
+          pending = data.length > AUTHELIA_LOG_CHUNK_BYTES ? Buffer.alloc(0) : Buffer.from(data);
+          // The bound holds while reading too, however long the log.
+          if (now() >= deadline) return { outcome: 'timeout', offset: position - pending.length };
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    const left = deadline - now();
+    if (left <= 0) return { outcome: 'timeout', offset: position - pending.length };
+    sleep(Math.min(AUTHELIA_RELOAD_POLL_MS, left));
+  }
+}
+
+function autheliaReload(args) {
+  const parsed = parseAutheliaReloadArgs(args);
+  if (parsed.action === 'offset') {
+    process.stdout.write(`${logSize(AUTHELIA_LOG_FILE)}\n`);
+    return;
+  }
+  const result = waitForAutheliaReloadIn(AUTHELIA_LOG_FILE, parsed.offset, parsed.timeoutMs);
+  process.stdout.write(`${result.outcome} ${result.offset}\n`);
+}
+
+// ---------------------------------------------------------------------------
 // Relay hook runners
 // ---------------------------------------------------------------------------
 
@@ -1402,6 +1591,9 @@ function main(argv) {
     case 'authelia-user':
       autheliaUser(rest);
       return;
+    case 'authelia-reload':
+      autheliaReload(rest);
+      return;
     case 'self-update':
       if (rest.length !== 1) throw new UsageError('usage: self-update <version>');
       selfUpdate(rest[0]);
@@ -1436,6 +1628,14 @@ if (require.main === module) {
     assertAutheliaUsername,
     parseAutheliaUserArgs,
     exportNamesUsername,
+    parseAutheliaReloadArgs,
+    classifyAutheliaLogLine,
+    waitForAutheliaReloadIn,
+    logSize,
+    AUTHELIA_LOG_FILE,
+    AUTHELIA_RELOAD_WAIT_MAX_MS,
+    AUTHELIA_USERS_RELOADED_LINE_RE,
+    AUTHELIA_USERS_RELOAD_FAILED_LINE_RE,
     LAMALIBRE_REGISTRY_URL,
     chooseLamalibreRegistry,
     selfUpdateArgs,

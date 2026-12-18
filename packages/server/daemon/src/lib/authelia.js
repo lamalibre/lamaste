@@ -18,12 +18,20 @@
  * the rendering did not know (created since, perhaps under a deleted
  * user's username) gets none until the next one; after a rendering failed,
  * writes only narrow. A write never drops a user it was not told to delete.
- * After every write the file is touched once Authelia's reload cooldown has
- * passed ({@link USERS_FILE_TOUCH_DELAY_MS}) — read again, the owned groups
- * applied again, written: Authelia skips a change that lands within half a
- * second of its previous reload, and this guarantees one reload after the
- * last write, with the groups Lamaste decided even if something else wrote
- * the file meanwhile. The identity tick and the start touch it too.
+ *
+ * Every write is confirmed before the lock is let go: Authelia drops a
+ * change that lands within half a second of its previous reload (4.39.28
+ * `FileUserProvider.Reload`, `ErrWatcherCooldown` — not queued), so a write
+ * is in force only once Authelia's log says it reloaded the file after the
+ * write ({@link confirmUsersWriteLocked}, through the root helper's
+ * `authelia-reload` verb). A write never lands in a cooldown the panel
+ * knows of, and one Authelia did not reload is written again, the same
+ * bytes, a bounded number of times; a restart of Authelia confirms every
+ * write before it. Whether a change is in force is
+ * {@link usersWriteInForce}; `changeUsers` (lib/directory.js) answers with
+ * it. The identity tick and the start touch the file too — read again, the
+ * owned groups applied again, written and confirmed — so a hand edit gets
+ * Lamaste's groups back.
  *
  * Tests point the users file, the TOTP writer and the renderers elsewhere
  * ({@link setAutheliaForTests}).
@@ -35,6 +43,9 @@ import { readFile } from 'node:fs/promises';
 import { PromiseChainMutex, isLamasteOwnedGroup, mergeOwnedGroups } from '@lamalibre/lamaste';
 import {
   AUTHELIA_USERS,
+  AUTHELIA_USERS_RELOAD_COOLDOWN_MS,
+  autheliaLogOffset,
+  waitForAutheliaReload,
   isAutheliaInstalled as isAutheliaInstalledCore,
   writeAutheliaConfig as writeAutheliaConfigCore,
   readAutheliaUsers,
@@ -44,6 +55,7 @@ import {
   startAuthelia as startAutheliaCore,
   reloadAuthelia as reloadAutheliaCore,
   isAutheliaRunning as isAutheliaRunningCore,
+  autheliaServiceState,
   updateAutheliaDomainAccess,
   autheliaWatchesUsersFile,
   updateAutheliaMail,
@@ -58,11 +70,21 @@ import {
 } from '@lamalibre/lamaste/server';
 
 /**
- * How long after a write of users.yml it is written again with the same
- * content: past Authelia's half-second reload cooldown (its watcher skips a
- * change within 0.5 s of its previous reload, it does not queue it).
+ * How long after a confirmed reload of users.yml the next write waits, at
+ * the least: past Authelia's half-second cooldown (counted from when that
+ * reload began, which is before the panel read its line), with a margin.
  */
-export const USERS_FILE_TOUCH_DELAY_MS = 600;
+export const USERS_RELOAD_SPACING_MS = AUTHELIA_USERS_RELOAD_COOLDOWN_MS + 100;
+
+/**
+ * How long one attempt waits for Authelia's reload line. Authelia reloads
+ * the moment the file is replaced; this is the bound past which the write
+ * counts as not reloaded and is made again.
+ */
+export const USERS_RELOAD_WAIT_MS = 1500;
+
+/** How many times a write Authelia did not reload is made — the first included. */
+export const USERS_WRITE_ATTEMPTS = 3;
 
 // bcryptjs hasher — signature matches the core lib's BcryptHashFn.
 const bcryptHash = (password, cost) => bcrypt.hash(password, cost);
@@ -87,24 +109,69 @@ const realWatches = () => autheliaWatchesUsersFile();
 let watchesUsersFile = realWatches;
 /** Whether users.yml changed since Authelia last (re)read it for certain — see {@link takeUsersFileDirty}. */
 let usersFileDirty = false;
-/** The reload touch's delay; null: none (tests unless they ask). */
-let touchDelayMs = USERS_FILE_TOUCH_DELAY_MS;
+
 /**
- * What schedules the reload touch. `set`'s callback returns the touch's
- * promise, so a test's timer can fire it and wait for it — replaced in tests.
+ * Where the panel reads that Authelia reloaded users.yml: `offset()` — the
+ * log's size now; `wait(offset, ms)` — the first reload line past it
+ * (core server/authelia-reload.ts over `lamaste-priv authelia-reload`) —
+ * replaced in tests.
  *
- * @typedef {{ set: (fire: () => Promise<void>, ms: number) => unknown, clear: (handle: unknown) => void }} TouchTimers
- * @type {TouchTimers}
+ * @typedef {{ offset: () => Promise<number>, wait: (offset: number, timeoutMs: number) => Promise<import('@lamalibre/lamaste/server').AutheliaReloadOutcome> }} AutheliaReloadLog
+ * @type {AutheliaReloadLog}
  */
-const realTouchTimers = {
-  set: (fire, ms) => {
-    const timer = setTimeout(fire, ms);
-    timer.unref();
-    return timer;
-  },
-  clear: (timer) => clearTimeout(/** @type {NodeJS.Timeout} */ (timer)),
-};
-let touchTimers = realTouchTimers;
+const realReloadLog = Object.freeze({
+  offset: () => autheliaLogOffset(execa),
+  wait: (offset, timeoutMs) => waitForAutheliaReload(offset, timeoutMs, execa),
+});
+/** A log in which every write is reloaded at once — tests that do not ask for another. */
+const instantReloadLog = Object.freeze({
+  offset: async () => 0,
+  wait: async () => ({ outcome: /** @type {const} */ ('reloaded'), offset: 0 }),
+});
+let reloadLog = realReloadLog;
+
+/**
+ * The panel's clock for spacing writes — replaced in tests.
+ *
+ * @typedef {{ now: () => number, sleep: (ms: number) => Promise<void> }} UsersClock
+ * @type {UsersClock}
+ */
+const realClock = Object.freeze({
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+});
+let clock = realClock;
+
+/** Whether Authelia runs — replaced in tests (it does). */
+// `running` | `stopped` | `unknown` (core `autheliaServiceState`): only a
+// stopped Authelia confirms a write — it reads the file when it starts; a
+// systemctl that could not run or answer is no confirmation.
+const realRunning = () => autheliaServiceState(execa);
+let autheliaRunning = realRunning;
+
+/**
+ * The writes of users.yml, numbered: `written` — the last one begun;
+ * `landed` — the last one whose file is in place (renamed); `confirmed` —
+ * the last one known in force (reloaded by Authelia, or landed before a
+ * restart of it began). Each write reads the file under the lock, so a
+ * write in force carries every earlier one; a restart confirms only what
+ * had landed before it began — a write still on its way is confirmed by
+ * its own wait.
+ */
+let writtenSeq = 0;
+let landedSeq = 0;
+let confirmedSeq = 0;
+/** When the panel last saw Authelia reload users.yml (its clock), or null. */
+let lastReloadSeenAt = null;
+/**
+ * Whether a reload the panel did not see may still come for an earlier
+ * write (one it waited for in vain, or wrote without reading the log). Its
+ * line, late, would come after the next write's offset and confirm that
+ * write while Authelia read the file before it — and dropped the next
+ * write's own event in the cooldown it began. So the next write first
+ * waits for a quiet log (`awaitQuietLog`).
+ */
+let lateReloadPossible = false;
 /** Store a TOTP secret in Authelia's database — replaced in tests. */
 let totpWriter = writeRealTotp;
 /** Authelia's per-user storage — replaced in tests. */
@@ -123,28 +190,28 @@ let mailWriter = updateRealMail;
 /**
  * Point the users file, the Authelia restart, the TOTP writer, the
  * per-user storage and the domain rendering elsewhere (tests); `null`
- * restores Authelia's. The reload touch is off in tests unless
- * `touchDelayMs` asks for it, on `touchTimers` when given (a test's own
- * clock). The owned groups the last rendering decided
- * are forgotten either way.
+ * restores Authelia's. Writes are confirmed in `reloadLog` (tests: one
+ * that reloads every write at once, unless given), spaced on `clock` and
+ * checked against `running` when not reloaded. The owned groups the last
+ * rendering decided and the writes' numbering are forgotten either way.
  *
- * @param {{ usersFile?: string, restart?: () => Promise<unknown>, watchesUsersFile?: () => Promise<boolean>, writeTotp?: (username: string, secret: string) => Promise<void>, userStorage?: { purgeSecondFactors: (username: string) => Promise<void>, holdsOidcIdentifier: (username: string) => Promise<boolean>, verifyTotp?: (username: string, code: string) => Promise<{ ok: boolean, step?: number }> }, domainAccess?: (access: object) => Promise<{ changed: boolean }>, oidcProvider?: (domains: object[], clients: object[], options: object) => Promise<{ changed: boolean, clients: number }>, mail?: (settings: object) => Promise<{ changed: boolean }>, touchDelayMs?: number | null, touchTimers?: TouchTimers } | null} overrides
+ * @param {{ usersFile?: string, restart?: () => Promise<unknown>, watchesUsersFile?: () => Promise<boolean>, writeTotp?: (username: string, secret: string) => Promise<void>, userStorage?: { purgeSecondFactors: (username: string) => Promise<void>, holdsOidcIdentifier: (username: string) => Promise<boolean>, verifyTotp?: (username: string, code: string) => Promise<{ ok: boolean, step?: number }> }, domainAccess?: (access: object) => Promise<{ changed: boolean }>, oidcProvider?: (domains: object[], clients: object[], options: object) => Promise<{ changed: boolean, clients: number }>, mail?: (settings: object) => Promise<{ changed: boolean }>, reloadLog?: AutheliaReloadLog, clock?: UsersClock, running?: () => Promise<boolean> } | null} overrides
  */
 export function setAutheliaForTests(overrides) {
   usersFile = overrides?.usersFile ?? AUTHELIA_USERS;
   restartAuthelia = overrides?.restart ?? restartRealAuthelia;
   watchesUsersFile = overrides?.watchesUsersFile ?? (overrides ? async () => true : realWatches);
   usersFileDirty = false;
-  touchDelayMs =
-    overrides?.touchDelayMs !== undefined
-      ? overrides.touchDelayMs
-      : overrides
-        ? null
-        : USERS_FILE_TOUCH_DELAY_MS;
+  reloadLog = overrides?.reloadLog ?? (overrides ? instantReloadLog : realReloadLog);
+  clock = overrides?.clock ?? realClock;
+  autheliaRunning = overrides?.running ?? (overrides ? async () => 'running' : realRunning);
+  writtenSeq = 0;
+  landedSeq = 0;
+  confirmedSeq = 0;
+  lastReloadSeenAt = null;
+  lateReloadPossible = false;
+  usersReload = 'pending';
   ownedGroups = null;
-  if (touchTimer) touchTimers.clear(touchTimer);
-  touchTimer = null;
-  touchTimers = overrides?.touchTimers ?? realTouchTimers;
   totpWriter = overrides?.writeTotp ?? writeRealTotp;
   userStorage = overrides?.userStorage ?? realUserStorage;
   domainAccessWriter = overrides?.domainAccess ?? updateRealDomainAccess;
@@ -197,7 +264,7 @@ export function verifyAutheliaUserTotp(username, code) {
  * @returns {Promise<{ changed: boolean }>}
  */
 export function updateAutheliaMailSettings(settings) {
-  return mailWriter(settings);
+  return restartsWhenChanged(() => mailWriter(settings));
 }
 
 /** True once create-lamaste has installed Authelia. */
@@ -217,7 +284,7 @@ export async function writeAutheliaConfig(domain, secrets) {
 }
 
 // ---------------------------------------------------------------------------
-// users.yml: one writer, the owned groups kept, a reload guaranteed
+// users.yml: one writer, the owned groups kept, every write confirmed
 // ---------------------------------------------------------------------------
 
 /** One write of users.yml at a time (a rendering's and a change's alike). */
@@ -233,9 +300,6 @@ const usersFileMutex = new PromiseChainMutex();
  * @type {{ desired: Map<string, readonly string[]>, domains: readonly string[], known: Set<string>, narrowOnly: boolean } | null}
  */
 let ownedGroups = null;
-
-/** The pending reload touch. */
-let touchTimer = null;
 
 /** `usersData` with the owned groups the last rendering decided, when there was one. */
 function withOwnedGroups(usersData) {
@@ -287,49 +351,244 @@ export function setEmptyReadWaitForTests(wait) {
 }
 
 /**
- * Write users.yml (holding the file lock) and schedule the reload touch
- * ({@link touchUsersFileLocked}) for {@link USERS_FILE_TOUCH_DELAY_MS}
- * after the last write. A write that changes the file marks it dirty
- * ({@link takeUsersFileDirty}).
+ * Write users.yml (holding the file lock) and confirm the write
+ * ({@link confirmUsersWriteLocked}). A write that changes the file marks it
+ * dirty ({@link takeUsersFileDirty}).
+ *
+ * @returns {Promise<UsersWriteOutcome>}
  */
 async function writeUsersLocked(usersData, current) {
-  if (JSON.stringify(current) !== JSON.stringify(usersData)) usersFileDirty = true;
-  await writeAutheliaUsers(usersData, usersFile);
-  scheduleTouch();
+  const changes = JSON.stringify(current) !== JSON.stringify(usersData);
+  if (changes) usersFileDirty = true;
+  return confirmUsersWriteLocked(() => writeAutheliaUsers(usersData, usersFile), changes);
 }
 
-function scheduleTouch() {
-  if (touchDelayMs === null) return;
-  if (touchTimer) touchTimers.clear(touchTimer);
-  touchTimer = touchTimers.set(() => {
-    touchTimer = null;
-    return usersFileMutex.run(touchUsersFileLocked).catch(() => {
-      // The file went or cannot be read (tests): the next write, the tick or
-      // the next start touches again.
-    });
-  }, touchDelayMs);
+/**
+ * How a write of users.yml ended:
+ *
+ * - `reloaded` — Authelia's log says it reloaded the file after the write;
+ * - `not-running` — Authelia does not run: it reads the file when it starts;
+ * - `unwatched` — Authelia's configuration does not have it watch the file:
+ *   the domains' rendering restarts it after a change (a restart then
+ *   confirms the write — {@link usersWriteInForce});
+ * - `unconfirmed` — no reload was seen after {@link USERS_WRITE_ATTEMPTS}
+ *   writes, or Authelia logged that it could not reload, or its log could
+ *   not be read: the file holds the change, Authelia may not.
+ *
+ * @typedef {{ seq: number, reload: 'reloaded' | 'not-running' | 'unwatched' | 'unconfirmed', reason?: string }} UsersWriteOutcome
+ */
+
+/**
+ * Make a write of users.yml (`write`, which replaces the file by rename)
+ * and wait — holding the file lock — until Authelia reloaded it:
+ *
+ * 1. never inside a cooldown the panel knows of: at least
+ *    {@link USERS_RELOAD_SPACING_MS} after the last reload it saw;
+ * 2. the log's size before the write, the write, then the first reload
+ *    line past that size, for up to {@link USERS_RELOAD_WAIT_MS};
+ * 3. no line (a cooldown the panel did not know of, an event lost) or a
+ *    failed reload (Authelia keeps its last copy, and sets no cooldown):
+ *    the same write again, up to {@link USERS_WRITE_ATTEMPTS} in all —
+ *    unless Authelia does not run, when it reads the file as it starts.
+ *
+ * When Authelia does not watch the file (or has no configuration yet, at
+ * onboarding), nothing is waited for: a write is in force when Authelia
+ * does not run (it reads the file as it starts); else one that changes it
+ * once the rendering restarted Authelia, one that changes nothing as much
+ * as the write before it.
+ *
+ * @param {() => Promise<void>} write
+ * @param {boolean} changes whether the write changes the file
+ * @returns {Promise<UsersWriteOutcome>}
+ */
+async function confirmUsersWriteLocked(write, changes) {
+  const seq = ++writtenSeq;
+  if (!(await watchesUsersFile())) {
+    await write();
+    landedSeq = seq;
+    if ((await autheliaRunning().catch(() => 'unknown')) === 'stopped') {
+      confirmedSeq = seq;
+      return { seq, reload: 'not-running' };
+    }
+    if (!changes && confirmedSeq === seq - 1) confirmedSeq = seq;
+    return { seq, reload: 'unwatched' };
+  }
+  let reason = 'not reloaded';
+  if (lateReloadPossible) {
+    let quiet = false;
+    try {
+      quiet = await awaitQuietLog();
+      if (!quiet) reason = 'Authelia kept reloading users.yml';
+    } catch (err) {
+      reason = `Authelia's log could not be read (${err.message})`;
+    }
+    if (!quiet) {
+      // No line read now could be told from a late one: the write is made,
+      // not confirmed — the next write waits for quiet again.
+      await write();
+      landedSeq = seq;
+      return { seq, reload: 'unconfirmed', reason };
+    }
+  }
+  for (let attempt = 1; attempt <= USERS_WRITE_ATTEMPTS; attempt++) {
+    if (lastReloadSeenAt !== null) {
+      const wait = lastReloadSeenAt + USERS_RELOAD_SPACING_MS - clock.now();
+      if (wait > 0) await clock.sleep(wait);
+    }
+    let mark = null;
+    try {
+      mark = await reloadLog.offset();
+    } catch (err) {
+      reason = `Authelia's log could not be read (${err.message})`;
+    }
+    await write();
+    landedSeq = seq;
+    if (mark === null) {
+      lateReloadPossible = true;
+      break;
+    }
+    let outcome;
+    try {
+      ({ outcome } = await reloadLog.wait(mark, USERS_RELOAD_WAIT_MS));
+    } catch (err) {
+      reason = `Authelia's log could not be read (${err.message})`;
+      lateReloadPossible = true;
+      break;
+    }
+    if (outcome === 'reloaded') {
+      lastReloadSeenAt = clock.now();
+      if (seq > confirmedSeq) confirmedSeq = seq;
+      return { seq, reload: 'reloaded' };
+    }
+    if (outcome === 'failed') {
+      reason = 'Authelia could not reload users.yml';
+      continue;
+    }
+    reason = 'Authelia did not reload users.yml';
+    // A reload may still come, late: the next write waits out the cooldown
+    // it would start, so it is not dropped into it unseen, and waits for a
+    // quiet log, so its line confirms nothing later.
+    lastReloadSeenAt = clock.now();
+    lateReloadPossible = true;
+    if ((await autheliaRunning().catch(() => 'unknown')) === 'stopped') {
+      if (seq > confirmedSeq) confirmedSeq = seq;
+      return { seq, reload: 'not-running' };
+    }
+  }
+  return { seq, reload: 'unconfirmed', reason };
 }
 
 /**
  * Read users.yml, apply the owned groups the last rendering decided, and
- * write it — whether or not anything changed: a write Authelia's watcher
- * skipped in its cooldown is reloaded now, and a change something else
- * made meanwhile (a hand edit) gets Lamaste's groups back.
+ * write it — whether or not anything changed — and confirm the write: a
+ * change something else made meanwhile (a hand edit) gets Lamaste's groups
+ * back, and Authelia holds what the file says.
+ *
+ * @returns {Promise<UsersWriteOutcome>}
  */
 async function touchUsersFileLocked() {
   const current = await readCurrentLocked();
   const next = withOwnedGroups(current);
   if (next !== current) usersFileDirty = true;
-  await writeAutheliaUsers(next, usersFile);
+  return confirmUsersWriteLocked(() => writeAutheliaUsers(next, usersFile), next !== current);
 }
 
 /**
  * Touch users.yml now ({@link touchUsersFileLocked}) — at start and on the
- * identity tick, so a reload a restart of the panel cut short (its touch
- * pending) or skipped for any reason is never missing for long.
+ * identity tick, so a write a restart of the panel cut short, one left
+ * unconfirmed, or a hand edit is never missing for long.
+ *
+ * @returns {Promise<UsersWriteOutcome>}
  */
-export function touchUsersFile() {
-  return usersFileMutex.run(touchUsersFileLocked);
+export async function touchUsersFile() {
+  try {
+    const outcome = await usersFileMutex.run(touchUsersFileLocked);
+    recordUsersReload(outcome.reload);
+    return outcome;
+  } catch (err) {
+    recordUsersReload('failed');
+    throw err;
+  }
+}
+
+/**
+ * How the panel's touches of users.yml since it started have ended — the
+ * start-up touch and the identity tick's, once a minute: `pending` until
+ * the first has, then its `reload` (`reloaded`, `not-running`,
+ * `unwatched`, `unconfirmed`), `failed` when it threw, `not-onboarded`
+ * before Authelia is configured. Once a touch has seen Authelia reload the
+ * file, `reloaded` stands against later `unconfirmed` or `failed` ones: the
+ * panel has proved it reads this Authelia's reload line, and one dropped
+ * into a cooldown or cut short by a restart proves nothing about that.
+ * `/api/health` carries it: create-lamaste's redeploy ends by requiring a
+ * reload line the panel read (waiting out an unconfirmed first touch until
+ * its deadline), so an Authelia whose log the panel cannot read (a newer
+ * release kept, its line changed) fails the update instead of leaving
+ * every change of a user unconfirmed.
+ */
+let usersReload = 'pending';
+
+/** @param {string} status see {@link usersReload} */
+export function recordUsersReload(status) {
+  if (usersReload === 'reloaded' && (status === 'unconfirmed' || status === 'failed')) return;
+  usersReload = status;
+}
+
+/** How the touches have ended ({@link recordUsersReload}). */
+export function usersReloadStatus() {
+  return usersReload;
+}
+
+/** The number of the last write of users.yml the panel made (0: none since it started). */
+export function usersWriteSeq() {
+  return writtenSeq;
+}
+
+/**
+ * Whether the writes of users.yml up to `seq` are in force: Authelia
+ * reloaded one of them or a later one (each carries the earlier ones), or
+ * restarted after them, or does not run (it reads the file as it starts).
+ *
+ * @param {number} seq
+ */
+export function usersWriteInForce(seq) {
+  return seq <= confirmedSeq;
+}
+
+/**
+ * Note that Authelia was restarted after the writes up to `seq`: it read
+ * users.yml as it started. A restart leaves no cooldown behind.
+ *
+ * @param {number} seq
+ */
+function noteAutheliaRestarted(seq) {
+  if (seq > confirmedSeq) confirmedSeq = seq;
+  lastReloadSeenAt = null;
+  // A late line of a write before the restart is before the next offset.
+  lateReloadPossible = false;
+}
+
+/**
+ * Wait until Authelia's log shows no reload for {@link USERS_RELOAD_WAIT_MS}
+ * — a late reload of an earlier write has come or will not — at most
+ * {@link USERS_WRITE_ATTEMPTS} windows. A line seen is that reload: its
+ * cooldown begins then. Returns whether the log went quiet (throws when it
+ * cannot be read).
+ *
+ * @returns {Promise<boolean>}
+ */
+async function awaitQuietLog() {
+  let mark = await reloadLog.offset();
+  for (let window = 1; window <= USERS_WRITE_ATTEMPTS; window++) {
+    const { outcome, offset } = await reloadLog.wait(mark, USERS_RELOAD_WAIT_MS);
+    if (outcome === 'timeout') {
+      lateReloadPossible = false;
+      return true;
+    }
+    lastReloadSeenAt = clock.now();
+    mark = offset;
+  }
+  return false;
 }
 
 /**
@@ -355,10 +614,13 @@ export function autheliaWatchesUsers() {
  * Refused when it would drop a user `deleting` does not name — a write
  * built from a read that missed users (a partial file) never removes them;
  * a user it deletes is forgotten by the owned groups as well, so whoever
- * takes the username next inherits none of them.
+ * takes the username next inherits none of them. Answers once Authelia
+ * reloaded the write, or when it could not be confirmed
+ * ({@link confirmUsersWriteLocked}).
  *
  * @param {import('@lamalibre/lamaste/server').UsersYamlFile} usersData
  * @param {{ deleting?: readonly string[] }} [opts]
+ * @returns {Promise<UsersWriteOutcome>}
  */
 export function writeUsers(usersData, { deleting = [] } = {}) {
   return usersFileMutex.run(async () => {
@@ -376,7 +638,7 @@ export function writeUsers(usersData, { deleting = [] } = {}) {
         ownedGroups.known.delete(u);
       }
     }
-    await writeUsersLocked(withOwnedGroups(usersData), current);
+    return writeUsersLocked(withOwnedGroups(usersData), current);
   });
 }
 
@@ -386,11 +648,11 @@ export function writeUsers(usersData, { deleting = [] } = {}) {
  * domain record and every retired one. Compares first: an unchanged file
  * is not written. From now on every write keeps these groups (and adds
  * them only to the users the file holds now). Returns whether the file
- * changed.
+ * changed, and how its write ended.
  *
  * @param {ReadonlyMap<string, readonly string[]>} desired
  * @param {readonly string[]} domains
- * @returns {Promise<{ changed: boolean }>}
+ * @returns {Promise<{ changed: boolean, written?: UsersWriteOutcome }>}
  */
 export function writeOwnedGroups(desired, domains) {
   return usersFileMutex.run(async () => {
@@ -403,8 +665,8 @@ export function writeOwnedGroups(desired, domains) {
     };
     const merged = mergeOwnedGroups(current.users ?? {}, desired, domains);
     if (!merged.changed) return { changed: false };
-    await writeUsersLocked({ ...current, users: merged.users }, current);
-    return { changed: true };
+    const written = await writeUsersLocked({ ...current, users: merged.users }, current);
+    return { changed: true, written };
   });
 }
 
@@ -491,8 +753,12 @@ export async function passwordMatches(hash, password) {
   return bcrypt.compare(password, hash);
 }
 
-export function startAuthelia() {
-  return startAutheliaCore(execa);
+/** Start Authelia: it reads users.yml as it starts, so every write landed before is in force. */
+export async function startAuthelia() {
+  const seq = landedSeq;
+  const started = await startAutheliaCore(execa);
+  noteAutheliaRestarted(seq);
+  return started;
 }
 
 /**
@@ -500,9 +766,19 @@ export function startAuthelia() {
  * (Authelia watches it); only configuration rewrites restart it, in core.
  */
 export async function reloadAuthelia() {
+  const seq = landedSeq;
   const restarted = await restartAuthelia();
   usersFileDirty = false;
+  noteAutheliaRestarted(seq);
   return restarted;
+}
+
+/** Run a rewrite of Authelia's configuration; when it changed, Authelia restarted after the writes before it. */
+async function restartsWhenChanged(rewrite) {
+  const seq = landedSeq;
+  const result = await rewrite();
+  if (result?.changed) noteAutheliaRestarted(seq);
+  return result;
 }
 
 export function isAutheliaRunning() {
@@ -518,7 +794,7 @@ export function isAutheliaRunning() {
  * @returns {Promise<{ changed: boolean }>}
  */
 export function updateDomainAccess(access) {
-  return domainAccessWriter(access);
+  return restartsWhenChanged(() => domainAccessWriter(access));
 }
 
 /**
@@ -529,7 +805,7 @@ export function updateDomainAccess(access) {
  * @param {import('@lamalibre/lamaste/server').OidcProviderOptions} [options]
  */
 export function updateOidcProvider(domains, clients, options = {}) {
-  return oidcProviderWriter(domains, clients, options);
+  return restartsWhenChanged(() => oidcProviderWriter(domains, clients, options));
 }
 
 /**

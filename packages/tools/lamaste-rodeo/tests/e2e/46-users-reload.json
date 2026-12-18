@@ -1,0 +1,537 @@
+{
+  "version": 1,
+  "meta": {
+    "number": 46,
+    "name": "Users: a change is answered once Authelia has loaded it",
+    "suite": "e2e",
+    "description": "46 — Users: a change is answered once Authelia has loaded it (Single-VM)",
+    "deps": [],
+    "requires": ["curl", "jq", "openssl"]
+  },
+  "env": {},
+  "constants": {},
+  "cleanup": [
+    {
+      "id": "cleanup-0",
+      "label": "DELETE users/${u}?erase=true",
+      "target": "host",
+      "continueOnError": true,
+      "op": {
+        "type": "api",
+        "method": "DELETE",
+        "path": "users/${u}?erase=true"
+      }
+    }
+  ],
+  "sections": [
+    {
+      "id": "pre-flight-check-onboarding-is-complete",
+      "label": "Pre-flight: check onboarding is complete",
+      "steps": [
+        {
+          "id": "step-0",
+          "label": "GET /api/onboarding/status",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "GET",
+            "path": "onboarding/status"
+          },
+          "capture": [
+            {
+              "variable": "ONBOARDING",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-1",
+          "label": "Extract DOMAIN",
+          "target": "local",
+          "op": {
+            "type": "set",
+            "variable": "DOMAIN",
+            "from": {
+              "kind": "jq",
+              "input": {
+                "kind": "var",
+                "name": "ONBOARDING"
+              },
+              "expression": ".domain // empty"
+            }
+          }
+        },
+        {
+          "id": "step-2",
+          "label": "Onboarding is complete: ${DOMAIN}",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "Onboarding is complete: ${DOMAIN}"
+          }
+        },
+        {
+          "id": "step-5",
+          "label": "Set RUN",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "openssl rand -hex 3"
+          },
+          "capture": [
+            {
+              "variable": "RUN",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-16",
+          "label": "POST /api/users",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "POST",
+            "path": "users",
+            "body": "$body",
+            "statusOnly": true
+          }
+        },
+        {
+          "id": "step-19",
+          "label": "GET /api/audit?action=authelia.reload.unconfirmed&limit=200",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "GET",
+            "path": "audit?action=authelia.reload.unconfirmed&limit=200"
+          }
+        },
+        {
+          "id": "step-21",
+          "label": "Set UNCONFIRMED_BEFORE",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "unconfirmed_count"
+          },
+          "capture": [
+            {
+              "variable": "UNCONFIRMED_BEFORE",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        }
+      ],
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"Pre-flight: check onboarding is complete\"\n# ---------------------------------------------------------------------------\n\nONBOARDING=$(api_get \"onboarding/status\" 2>/dev/null || echo '{}')\nif [ \"$(echo \"$ONBOARDING\" | jq -r '.status' 2>/dev/null || echo unknown)\" != \"COMPLETED\" ]; then\n  log_skip \"Onboarding not completed — skipping\"\n  end_test\n  exit $?\nfi\nDOMAIN=$(echo \"$ONBOARDING\" | jq -r '.domain // empty')\nlog_pass \"Onboarding is complete: ${DOMAIN}\"\n\nPRIV=/usr/local/sbin/lamaste-priv\nAUTH_RESOLVE=\"--resolve auth.${DOMAIN}:443:127.0.0.1\"\nRUN=$(openssl rand -hex 3)\n# Test credentials for this run only, never printed\nPASSWORD=\"E2e-$(openssl rand -hex 12)\"\nCREATED=()\n\ncleanup() {\n  log_info \"Cleaning up test resources...\"\n  local u\n  for u in \"${CREATED[@]}\"; do\n    api_delete \"users/${u}?erase=true\" > /dev/null 2>&1 || true\n  done\n}\ntrap cleanup EXIT\n\n# first_factor <username> — Authelia's first factor: OK, KO, or \"none\"\nfirst_factor() {\n  local body\n  body=$(jq -c -n --arg u \"$1\" --arg p \"$PASSWORD\" --arg t \"https://${DOMAIN}/\" '{username: $u, password: $p, keepMeLoggedIn: false, targetURL: $t}')\n  # shellcheck disable=SC2086 # AUTH_RESOLVE is two words on purpose\n  curl -sk --max-time 60 ${AUTH_RESOLVE} -X POST -H 'Content-Type: application/json' -d \"$body\" \\\n    \"https://auth.${DOMAIN}/api/firstfactor\" 2>/dev/null | jq -r '.status // \"none\"' 2>/dev/null || echo \"none\"\n}\n\n# create_user <username> — POST /api/users; prints the status. Runs in a\n# command substitution: the caller records the username for the cleanup.\ncreate_user() {\n  local body\n  body=$(jq -c -n --arg u \"$1\" --arg p \"$PASSWORD\" '{username: $u, displayname: $u, email: ($u + \"@example.com\"), password: $p, groups: []}')\n  api_post_status \"users\" \"$body\"\n}\n\nunconfirmed_count() {\n  api_get \"audit?action=authelia.reload.unconfirmed&limit=200\" 2>/dev/null | jq -r '.entries | length' 2>/dev/null || echo \"error\"\n}\nUNCONFIRMED_BEFORE=$(unconfirmed_count)"
+    },
+    {
+      "id": "1-the-root-helper-s-authelia-reload-verb",
+      "label": "1. The root helper's authelia-reload verb",
+      "steps": [
+        {
+          "id": "step-22",
+          "label": "Set OFFSET",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "\"$PRIV\" authelia-reload offset 2>/dev/null || echo \"error\""
+          },
+          "capture": [
+            {
+              "variable": "OFFSET",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-23",
+          "label": "offset answers the log's size (${OFFSET})",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "offset answers the log's size (${OFFSET})"
+          }
+        },
+        {
+          "id": "step-24",
+          "label": "offset did not answer a number (${OFFSET})",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "offset did not answer a number (${OFFSET})"
+          }
+        },
+        {
+          "id": "step-25",
+          "label": "Set NOW",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "\"$PRIV\" authelia-reload offset 2>/dev/null || echo \"error\""
+          },
+          "capture": [
+            {
+              "variable": "NOW",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-27",
+          "label": "Set WAITED",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "\"$PRIV\" authelia-reload wait \"$NOW\" 2000 2>/dev/null || echo \"error\""
+          },
+          "capture": [
+            {
+              "variable": "WAITED",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-28",
+          "label": "a wait answers one word and an offset (${WAITED%% *})",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "a wait answers one word and an offset (${WAITED%% *})"
+          }
+        },
+        {
+          "id": "step-29",
+          "label": "a wait answered something else than a word and an offset",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "a wait answered something else than a word and an offset"
+          }
+        },
+        {
+          "id": "step-30",
+          "label": "a wait with no reload after its offset times out at its bound",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$((SECONDS - START < 10))"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "1"
+              },
+              "message": "a wait with no reload after its offset times out at its bound"
+            }
+          }
+        },
+        {
+          "id": "step-32",
+          "label": "authelia-reload ${args} was accepted",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "authelia-reload ${args} was accepted"
+          }
+        },
+        {
+          "id": "step-33",
+          "label": "authelia-reload ${args} is refused",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "authelia-reload ${args} is refused"
+          }
+        }
+      ],
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"1. The root helper's authelia-reload verb\"\n# ---------------------------------------------------------------------------\n\nOFFSET=$(\"$PRIV\" authelia-reload offset 2>/dev/null || echo \"error\")\nif [[ \"$OFFSET\" =~ ^[0-9]+$ ]]; then\n  log_pass \"offset answers the log's size (${OFFSET})\"\nelse\n  log_fail \"offset did not answer a number (${OFFSET})\"\nfi\n\n# From the log's end. The identity tick may touch users.yml in between, so\n# a reload is a valid answer too; anything else is not.\nNOW=$(\"$PRIV\" authelia-reload offset 2>/dev/null || echo \"error\")\nSTART=$SECONDS\nWAITED=$(\"$PRIV\" authelia-reload wait \"$NOW\" 2000 2>/dev/null || echo \"error\")\nif [[ \"$WAITED\" =~ ^(timeout|reloaded)\\ [0-9]+$ ]]; then\n  log_pass \"a wait answers one word and an offset (${WAITED%% *})\"\nelse\n  log_fail \"a wait answered something else than a word and an offset\"\nfi\nif [ \"${WAITED%% *}\" = \"timeout\" ]; then\n  assert_eq \"$((SECONDS - START < 10))\" \"1\" \"a wait with no reload after its offset times out at its bound\" || true\nfi\n\nfor args in \"wait -1 100\" \"wait 0 0\" \"wait 0 10001\" \"wait 01 100\" \"wait 0 100 /etc/shadow\" \"offset /var/log/authelia/authelia.log\" \"tail 0 100\"; do\n  # shellcheck disable=SC2086 # the arguments are split on purpose\n  if \"$PRIV\" authelia-reload $args > /dev/null 2>&1; then\n    log_fail \"authelia-reload ${args} was accepted\"\n  else\n    log_pass \"authelia-reload ${args} is refused\"\n  fi\ndone"
+    },
+    {
+      "id": "2-two-users-created-back-to-back-the-second-signs-in-at-once",
+      "label": "2. Two users created back to back: the second signs in at once",
+      "steps": [
+        {
+          "id": "step-39",
+          "label": "Set S1",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "create_user \"$FIRST\""
+          },
+          "capture": [
+            {
+              "variable": "S1",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-40",
+          "label": "Set S2",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "create_user \"$SECOND\""
+          },
+          "capture": [
+            {
+              "variable": "S2",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-41",
+          "label": "Set R2",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "first_factor \"$SECOND\""
+          },
+          "capture": [
+            {
+              "variable": "R2",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-42",
+          "label": "Set R1",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "first_factor \"$FIRST\""
+          },
+          "capture": [
+            {
+              "variable": "R1",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-43",
+          "label": "round ${round}: both users created",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "${S1} ${S2}"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "201 201"
+              },
+              "message": "round ${round}: both users created"
+            }
+          }
+        },
+        {
+          "id": "step-44",
+          "label": "round ${round}: the second user signs in right after the answer",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "var",
+                "name": "R2"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "OK"
+              },
+              "message": "round ${round}: the second user signs in right after the answer"
+            }
+          }
+        },
+        {
+          "id": "step-45",
+          "label": "round ${round}: the first user signs in",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "var",
+                "name": "R1"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "OK"
+              },
+              "message": "round ${round}: the first user signs in"
+            }
+          }
+        }
+      ],
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"2. Two users created back to back: the second signs in at once\"\n# ---------------------------------------------------------------------------\n\nfor round in 1 2 3; do\n  FIRST=\"e2e46-${RUN}-a${round}\"\n  SECOND=\"e2e46-${RUN}-b${round}\"\n  CREATED+=(\"$FIRST\" \"$SECOND\")\n  S1=$(create_user \"$FIRST\")\n  S2=$(create_user \"$SECOND\")\n  R2=$(first_factor \"$SECOND\")\n  R1=$(first_factor \"$FIRST\")\n  assert_eq \"${S1} ${S2}\" \"201 201\" \"round ${round}: both users created\" || true\n  assert_eq \"$R2\" \"OK\" \"round ${round}: the second user signs in right after the answer\" || true\n  assert_eq \"$R1\" \"OK\" \"round ${round}: the first user signs in\" || true\ndone"
+    },
+    {
+      "id": "3-a-disable-is-in-force-when-answered",
+      "label": "3. A disable is in force when answered",
+      "steps": [
+        {
+          "id": "step-48",
+          "label": "PUT /api/users/${TARGET}",
+          "target": "host",
+          "op": {
+            "type": "api",
+            "method": "PUT",
+            "path": "users/${TARGET}",
+            "body": {
+              "disabled": true
+            }
+          },
+          "capture": [
+            {
+              "variable": "DISABLE",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-49",
+          "label": "the user is disabled",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(echo \"$DISABLE\" | jq -r '.user.disabled // empty')"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "true"
+              },
+              "message": "the user is disabled"
+            }
+          }
+        },
+        {
+          "id": "step-50",
+          "label": "the disable is answered without an unconfirmed reload",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(echo \"$DISABLE\" | jq -r '[.warnings[]? | select(.code == \"authelia_reload_unconfirmed\")] | length')"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "0"
+              },
+              "message": "the disable is answered without an unconfirmed reload"
+            }
+          }
+        },
+        {
+          "id": "step-51",
+          "label": "the disabled user's first factor, at once, is refused",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(first_factor \"$TARGET\")"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "OK"
+              },
+              "message": "the disabled user's first factor, at once, is refused"
+            }
+          }
+        }
+      ],
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"3. A disable is in force when answered\"\n# ---------------------------------------------------------------------------\n\nTARGET=\"e2e46-${RUN}-b3\"\nDISABLE=$(api_put \"users/${TARGET}\" '{\"disabled\": true}' 2>/dev/null || echo '{}')\nassert_eq \"$(echo \"$DISABLE\" | jq -r '.user.disabled // empty')\" \"true\" \"the user is disabled\" || true\nassert_eq \"$(echo \"$DISABLE\" | jq -r '[.warnings[]? | select(.code == \"authelia_reload_unconfirmed\")] | length')\" \"0\" \"the disable is answered without an unconfirmed reload\" || true\nassert_not_eq \"$(first_factor \"$TARGET\")\" \"OK\" \"the disabled user's first factor, at once, is refused\" || true"
+    },
+    {
+      "id": "4-nothing-of-this-run-was-left-unconfirmed",
+      "label": "4. Nothing of this run was left unconfirmed",
+      "steps": [
+        {
+          "id": "step-52",
+          "label": "no authelia.reload.unconfirmed audited during the run",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(unconfirmed_count)"
+              },
+              "expected": {
+                "kind": "var",
+                "name": "UNCONFIRMED_BEFORE"
+              },
+              "message": "no authelia.reload.unconfirmed audited during the run"
+            }
+          }
+        }
+      ],
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"4. Nothing of this run was left unconfirmed\"\n# ---------------------------------------------------------------------------\n\nassert_eq \"$(unconfirmed_count)\" \"$UNCONFIRMED_BEFORE\" \"no authelia.reload.unconfirmed audited during the run\" || true"
+    }
+  ],
+  "apiHelpers": [],
+  "headerRaw": "# ============================================================================\n# 46 — Users: a change is answered once Authelia has loaded it (Single-VM)\n# ============================================================================\n# Authelia 4.39.28 reloads users.yml when the file is replaced, but drops a\n# change that lands within half a second of its previous reload. The panel\n# answers a change of users only once Authelia's log shows the file\n# reloaded after its write (lamaste-priv authelia-reload), so a person told\n# \"created\" can sign in at once. Before 5.0.0 the second of two users\n# created back to back met \"user not found\" at an immediate sign-in.\n#\n# 1. The root helper's verb: an offset is a number; a wait answers one\n#    word and an offset — never a line of the log — and with nothing to wait\n#    for times out at its bound; anything but an offset and a bounded wait\n#    is refused, the log's path never an argument.\n# 2. Two users created back to back, the second signing in at once — three\n#    rounds: every first factor OK (Authelia is given a minute to answer:\n#    the claim is OK rather than \"user not found\", not how fast).\n# 3. Disabling a user is in force when answered: their first factor, at\n#    once, is refused.\n# 4. No change of this run was left unconfirmed (no\n#    authelia.reload.unconfirmed in the audit).\n# ============================================================================",
+  "preambleRaw": "\nset -euo pipefail\nSCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nsource \"${SCRIPT_DIR}/helpers.sh\"\n\nrequire_commands curl jq openssl\n\nbegin_test \"46 — Users: a change is answered once Authelia has loaded it\"\n",
+  "cleanupRaw": "",
+  "trailerRaw": "\nend_test\n"
+}

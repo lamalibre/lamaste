@@ -164,6 +164,7 @@ before(async () => {
     ...(await import('../src/lib/invitations.js')),
     ...(await import('../src/lib/plugins.js')),
     ...(await import('../src/lib/plugin-oidc.js')),
+    ...(await import('../src/lib/users-reload.js')),
   };
   await lib.loadConfig();
   lib.setAutheliaForTests({
@@ -692,64 +693,58 @@ function manualTimers() {
   };
 }
 
-test('every write of users.yml is touched once Authelia’s reload cooldown has passed — a hand edit gets the owned groups back', async () => {
-  const timers = manualTimers();
+test('a tunnel enabled with a grant for an external member renders now: 503 while Authelia has not loaded the host group, the scheduled render dropped', async (t) => {
+  const previous = await lib.readTunnels();
+  const disabled = {
+    id: 't-enable',
+    subdomain: 'enable',
+    fqdn: 'enable.samplepark.tr',
+    port: 20092,
+    type: 'app',
+    accessMode: 'restricted',
+    enabled: false,
+    agentLabel: 'corral',
+    createdAt: '2026-10-26T00:00:00.000Z',
+  };
+  await lib.writeTunnels([...previous, disabled]);
+  await lib.syncDomainAccess({ logger: quietLog });
+  const hostRender = manualTimers();
+  lib.setHostRenderTimersForTests(hostRender);
+  t.after(() => lib.setHostRenderTimersForTests(null));
+  const granted = await call('POST', '/api/gatekeeper/grants', {
+    principalType: 'user',
+    principalId: 'ext',
+    resourceType: 'tunnel',
+    resourceId: 't-enable',
+  });
+  assert.equal(granted.statusCode, 201, granted.body);
+  assert.doesNotMatch(await readFile(usersFile, 'utf-8'), /enable\.samplepark\.tr/);
   lib.setAutheliaForTests({
     usersFile,
-    touchDelayMs: lib.USERS_FILE_TOUCH_DELAY_MS,
-    touchTimers: timers,
     restart: async () => {
       restarts += 1;
     },
     domainAccess: async () => ({ changed: false }),
+    reloadLog: {
+      offset: async () => 0,
+      wait: async () => ({ outcome: 'timeout', offset: 0 }),
+    },
+    clock: { now: () => Date.now(), sleep: async () => {} },
+    running: async () => 'running',
   });
   try {
-    // A rendering that writes nothing schedules nothing …
-    await lib.syncDomainAccess({ logger: quietLog });
-    assert.equal(timers.pending, null, 'nothing written, nothing to touch');
-    // … one that gives a group back writes users.yml: touched later.
-    const stripped = { users: await usersNow() };
-    stripped.users.onur.groups = [];
-    await writeFile(usersFile, yaml.dump(stripped));
-    await lib.syncDomainAccess({ logger: quietLog });
-    assert.deepEqual(await groupsOf('onur'), [MEMBER]);
-    assert.equal(
-      timers.pending?.ms,
-      lib.USERS_FILE_TOUCH_DELAY_MS,
-      'the rendering’s write is touched',
+    // What PATCH /api/tunnels/:id {enabled: true} does: the state written
+    // (which schedules a render), then the hosts rendered in the request.
+    await lib.writeTunnels([...previous, { ...disabled, enabled: true }]);
+    assert.ok(hostRender.pending, 'the write scheduled a render');
+    const { warnings } = await lib.renderHostsNow({ logger: quietLog });
+    assert.equal(hostRender.pending, null, 'the scheduled render is dropped');
+    assert.match(await readFile(usersFile, 'utf-8'), /enable\.samplepark\.tr/);
+    assert.ok(warnings.some((w) => w.code === 'authelia_reload_unconfirmed' && w.widens));
+    assert.throws(
+      () => lib.assertNoUnconfirmedWidening(warnings),
+      (err) => err.statusCode === 503 && err.retryAfter === 60,
     );
-    await timers.fire();
-    const { ino: first } = await stat(usersFile);
-    await lib.writeUsers({ users: await usersNow() });
-    const { ino: written } = await stat(usersFile);
-    assert.notEqual(written, first, 'written by a rename');
-    assert.equal(timers.pending?.ms, lib.USERS_FILE_TOUCH_DELAY_MS, 'a touch after the cooldown');
-    // Another write before it fires: one touch, after the last write.
-    const firstTouch = timers.pending;
-    await lib.writeUsers({ users: await usersNow() });
-    const { ino: rewritten } = await stat(usersFile);
-    assert.notEqual(timers.pending, firstTouch, 'the earlier touch is replaced');
-    assert.equal((await stat(usersFile)).ino, rewritten, 'nothing touched before the timer fires');
-    await timers.fire();
-    const { ino: touched } = await stat(usersFile);
-    assert.notEqual(touched, rewritten, 'written again: Authelia reloads after its cooldown');
-    assert.equal(timers.pending, null, 'the touch schedules no other');
-    // Changed by something else meanwhile (a hand edit dropping a group of
-    // Lamaste's): touched all the same, the edit kept, the group back.
-    await lib.writeUsers({ users: await usersNow() });
-    const changed = { users: await usersNow() };
-    changed.users.onur.displayname = 'Onur V';
-    changed.users.onur.groups = [];
-    await writeFile(usersFile, yaml.dump(changed));
-    const { ino: theirs } = await stat(usersFile);
-    await timers.fire();
-    assert.notEqual((await stat(usersFile)).ino, theirs);
-    assert.equal((await usersNow()).onur.displayname, 'Onur V');
-    assert.deepEqual(await groupsOf('onur'), [MEMBER]);
-    // The touch the identity tick and the start do: the same, at once.
-    await writeFile(usersFile, yaml.dump(changed));
-    await lib.touchUsersFile();
-    assert.deepEqual(await groupsOf('onur'), [MEMBER]);
   } finally {
     lib.setAutheliaForTests({
       usersFile,
@@ -758,7 +753,36 @@ test('every write of users.yml is touched once Authelia’s reload cooldown has 
       },
       domainAccess: async () => ({ changed: false }),
     });
+    await call('DELETE', `/api/gatekeeper/grants/${granted.json().grant.grantId}`);
+    await lib.writeTunnels(previous);
+    lib.forgetUnconfirmedWideningsForTests();
+    await lib.syncDomainAccess({ logger: quietLog });
   }
+});
+
+test('the touch of the start and the identity tick: a hand edit gets the owned groups back, the edit kept', async () => {
+  await lib.syncDomainAccess({ logger: quietLog });
+  // A rendering that writes nothing writes nothing.
+  const { ino: first } = await stat(usersFile);
+  await lib.syncDomainAccess({ logger: quietLog });
+  assert.equal((await stat(usersFile)).ino, first, 'nothing written');
+  // Every write is a rename, confirmed before it returns.
+  const written = await lib.writeUsers({ users: await usersNow() });
+  assert.notEqual((await stat(usersFile)).ino, first, 'written by a rename');
+  assert.equal(written.reload, 'reloaded');
+  assert.ok(lib.usersWriteInForce(written.seq));
+  // Changed by something else (a hand edit dropping a group of Lamaste's):
+  // touched, the edit kept, the group back, the write confirmed.
+  const changed = { users: await usersNow() };
+  changed.users.onur.displayname = 'Onur V';
+  changed.users.onur.groups = [];
+  await writeFile(usersFile, yaml.dump(changed));
+  const { ino: theirs } = await stat(usersFile);
+  const touched = await lib.touchUsersFile();
+  assert.notEqual((await stat(usersFile)).ino, theirs);
+  assert.equal(touched.reload, 'reloaded');
+  assert.equal((await usersNow()).onur.displayname, 'Onur V');
+  assert.deepEqual(await groupsOf('onur'), [MEMBER]);
 });
 
 test('a write never drops a user it was not told to delete; a deleted username’s groups never reach whoever takes it next', async () => {
@@ -987,5 +1011,69 @@ test('a grant change Gatekeeper took whose rendering failed: answered with warni
       },
       domainAccess: async () => ({ changed: false }),
     });
+  }
+});
+
+test('a grant that gives a host group Authelia has not loaded is answered 503, and its revocation with a warning', async () => {
+  const previous = await lib.readTunnels();
+  await lib.writeTunnels([
+    ...previous,
+    {
+      id: 't-unloaded',
+      subdomain: 'unloaded',
+      fqdn: 'unloaded.samplepark.tr',
+      port: 20091,
+      type: 'app',
+      accessMode: 'restricted',
+      enabled: true,
+      agentLabel: 'corral',
+      createdAt: '2026-10-26T00:00:00.000Z',
+    },
+  ]);
+  // An Authelia whose log never shows a reload.
+  lib.setAutheliaForTests({
+    usersFile,
+    restart: async () => {
+      restarts += 1;
+    },
+    domainAccess: async () => ({ changed: false }),
+    reloadLog: {
+      offset: async () => 0,
+      wait: async () => ({ outcome: 'timeout', offset: 0 }),
+    },
+    clock: { now: () => Date.now(), sleep: async () => {} },
+    running: async () => 'running',
+  });
+  try {
+    const given = await call('POST', '/api/gatekeeper/grants', {
+      principalType: 'user',
+      principalId: 'ext',
+      resourceType: 'tunnel',
+      resourceId: 't-unloaded',
+    });
+    assert.equal(given.statusCode, 503, given.body);
+    assert.equal(given.headers['retry-after'], '60');
+    const body = given.json();
+    assert.equal(body.code, 'authelia_reload_unconfirmed');
+    assert.ok(body.grant?.grantId, 'Gatekeeper took the grant: it is named');
+    const held = await readFile(usersFile, 'utf-8');
+    assert.match(held, /unloaded\.samplepark\.tr/, 'users.yml holds the host group');
+
+    const revoked = await call('DELETE', `/api/gatekeeper/grants/${body.grant.grantId}`);
+    assert.equal(revoked.statusCode, 200, revoked.body);
+    assert.ok(
+      revoked.json().warnings.some((w) => w.code === 'authelia_reload_unconfirmed' && !w.widens),
+      'a revocation not loaded: the warning, no refusal',
+    );
+  } finally {
+    lib.setAutheliaForTests({
+      usersFile,
+      restart: async () => {
+        restarts += 1;
+      },
+      domainAccess: async () => ({ changed: false }),
+    });
+    await lib.writeTunnels(previous);
+    await lib.syncDomainAccess({ logger: quietLog });
   }
 });

@@ -141,5 +141,8 @@ test('the redeploy checks Gatekeeper last, after the panel has started', async (
   assert.ok(
     titles.indexOf('Reloading systemd and restarting panel') <
       titles.indexOf('Checking gatekeeper'),
-  );
+  ); // The panel's start-up touch of users.yml is read once it serves.
+  const usersCheck = titles.indexOf('Checking that the panel reads Authelia reloading users.yml');
+  assert.ok(titles.indexOf('Reloading systemd and restarting panel') < usersCheck);
+  assert.ok(usersCheck < titles.indexOf('Checking gatekeeper'));
 });

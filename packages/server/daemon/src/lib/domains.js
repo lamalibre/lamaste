@@ -80,14 +80,23 @@ import {
   readUsersRaw,
   reloadAuthelia,
   takeUsersFileDirty,
+  touchUsersFile,
+  usersWriteInForce,
+  usersWriteSeq,
   updateDomainAccess,
   writeOwnedGroups,
 } from './authelia.js';
 import { getConfig } from './config.js';
-import { deviceCodeClients, desiredOwnedGroups, narrowingSince } from './owned-groups.js';
+import {
+  deviceCodeClients,
+  desiredOwnedGroups,
+  narrowingSince,
+  widenedSince,
+} from './owned-groups.js';
 import { getStateDb } from './state-db.js';
 import { readSites, readTunnels, withSitesLock } from './state.js';
 import { withUsersLock } from './users-lock.js';
+import { reportReloadUnconfirmed } from './users-reload.js';
 
 const STATE_DIR = process.env.LAMALIBRE_LAMASTE_STATE_DIR || '/etc/lamalibre/lamaste';
 
@@ -924,6 +933,13 @@ let renderFailing = false;
  * is always attempted — one failing never keeps another at older, more
  * permissive members. Nothing before onboarding made a domain.
  *
+ * The write of users.yml in step 1 waits until Authelia reloaded it, as
+ * every write does (lib/authelia.js). When it is still not in force after
+ * the rendering (no reload seen, no restart since), users.yml is written
+ * once more; still not: the answer carries an `authelia_reload_unconfirmed`
+ * warning, reported as lib/users-reload.js says — unless `reportReload` is
+ * false (`changeUsers`, which reports it for the whole change).
+ *
  * Then, outside the rendering's lock, each enabled user who lost an owned
  * group is followed: audited (`directory.access.narrowed`, by id), and their
  * registry tokens revoked when they no longer reach the registry's sign-in
@@ -935,19 +951,101 @@ let renderFailing = false;
  * (`domain.render.failed`) and notified to the administrators, its end
  * audited (`domain.render.recovered`).
  *
- * @param {{ logger?: import('pino').Logger, sites?: readonly object[] }} [opts]
- * @returns {Promise<{ changed: boolean, groupsChanged: boolean, restarted: boolean, domains: number, warnings?: object[] }>}
+ * @param {{ logger?: import('pino').Logger, sites?: readonly object[], reportReload?: boolean, touched?: readonly string[] }} [opts] `touched`: the usernames the change names (see trackUnconfirmedWidenings)
+ * @returns {Promise<{ changed: boolean, groupsChanged: boolean, restarted: boolean, domains: number, inForce: boolean, warnings?: object[] }>}
  */
-export async function syncDomainAccess({ logger, sites } = {}) {
+/**
+ * Owned groups a rendering gave users in a write Authelia has not been seen
+ * to load: username → { groups, seq } (the write's number). The next
+ * rendering compares what it wants against the file, which already holds
+ * them — re-adding the same membership would look like no change and be
+ * answered as done while Authelia still refuses it. So they count as a
+ * widening until a write at or past `seq` is confirmed, or the user no
+ * longer is to hold them.
+ *
+ * @type {Map<string, { groups: Set<string>, seq: number }>}
+ */
+const unconfirmedWidenings = new Map();
+
+/**
+ * Keep the users `widened` gained groups in `written` (unconfirmed), drop
+ * what is confirmed or no longer wanted, and say whether any remain.
+ *
+ * @param {Map<string, string[]>} desired
+ * @param {Map<string, { active: boolean, groups: string[] }>} held what the file held before
+ * @param {string[]} widened
+ * @param {number} written
+ * @param {boolean} inForce
+ * @param {readonly string[]} touched the usernames the change that asked for
+ *   this rendering names (its route's subject), if it names any
+ * @returns {boolean} whether this rendering widened someone, or a user the
+ *   change touched still holds a widening not loaded — never another
+ *   user's pending one: an unrelated change is not answered 503 for it
+ */
+function trackUnconfirmedWidenings(desired, held, widened, written, inForce, touched) {
+  if (!inForce) {
+    for (const username of widened) {
+      const before = held.get(username)?.groups ?? [];
+      const gained = (desired.get(username) ?? []).filter((g) => !before.includes(g));
+      const entry = unconfirmedWidenings.get(username) ?? { groups: new Set(), seq: written };
+      for (const g of gained) entry.groups.add(g);
+      entry.seq = written;
+      unconfirmedWidenings.set(username, entry);
+    }
+  }
+  for (const [username, entry] of unconfirmedWidenings) {
+    const wanted = desired.get(username) ?? [];
+    for (const g of entry.groups) if (!wanted.includes(g)) entry.groups.delete(g);
+    if (entry.groups.size === 0 || usersWriteInForce(entry.seq)) {
+      unconfirmedWidenings.delete(username);
+    }
+  }
+  return widened.length > 0 || touched.some((u) => unconfirmedWidenings.has(u));
+}
+
+/**
+ * Whether `username` holds a widening Authelia has not been seen to load
+ * (see unconfirmedWidenings) — for a change that finds nothing to do
+ * because the file already says what it asks.
+ *
+ * @param {string | undefined} username
+ */
+export function hasUnconfirmedWidening(username) {
+  if (username === undefined) return false;
+  const entry = unconfirmedWidenings.get(username);
+  if (!entry) return false;
+  if (usersWriteInForce(entry.seq)) {
+    unconfirmedWidenings.delete(username);
+    return false;
+  }
+  return true;
+}
+
+/** Tests: forget the widenings tracked so far. */
+export function forgetUnconfirmedWideningsForTests() {
+  unconfirmedWidenings.clear();
+}
+
+export async function syncDomainAccess({ logger, sites, reportReload = true, touched = [] } = {}) {
   const outcome = await withDomainRendering(
     async (domains) => {
       if (domains.length === 0) {
-        return { changed: false, groupsChanged: false, restarted: false, domains: 0, failures: [] };
+        return {
+          changed: false,
+          groupsChanged: false,
+          restarted: false,
+          domains: 0,
+          failures: [],
+          inForce: true,
+        };
       }
       const siteList = sites ?? (await readSites());
       const failures = [];
       let groupsChanged = false;
       let narrowed = [];
+      let widened = [];
+      /** @type {{ desired: Map<string, string[]>, held: Map<string, object> } | null} */
+      let compared = null;
       try {
         const allDomains = await ownedGroupDomains();
         const owned = await desiredOwnedGroups({ domains, sites: siteList });
@@ -958,6 +1056,8 @@ export async function syncDomainAccess({ logger, sites } = {}) {
         const held = await heldOwnedGroups(allDomains);
         ({ changed: groupsChanged } = await writeOwnedGroups(owned.desired, allDomains));
         narrowed = narrowingSince(owned.desired, owned.complete, held);
+        widened = widenedSince(owned.desired, held);
+        compared = { desired: owned.desired, held };
         if (groupsChanged) logger?.info('Authelia users file groups updated');
       } catch (err) {
         narrowOwnedGroupsOnly();
@@ -995,13 +1095,53 @@ export async function syncDomainAccess({ logger, sites } = {}) {
         failures.push({ step: 'restart', message: err.message });
       }
       await recordRenderOutcome(failures, logger);
-      return { changed, groupsChanged, restarted, domains: domains.length, failures, narrowed };
+      // Whether Authelia holds users.yml as this rendering left it.
+      const written = usersWriteSeq();
+      let inForce = usersWriteInForce(written);
+      if (!inForce) {
+        try {
+          await touchUsersFile();
+        } catch (err) {
+          logger?.warn({ err: err.message }, 'Writing users.yml again failed');
+        }
+        inForce = usersWriteInForce(written);
+      }
+      // A widening an earlier write made that Authelia has still not been
+      // seen to load counts too (unconfirmedWidenings) — for the users the
+      // change names, not for anyone's.
+      const widening = compared
+        ? trackUnconfirmedWidenings(
+            compared.desired,
+            compared.held,
+            widened,
+            written,
+            inForce,
+            touched,
+          )
+        : widened.length > 0 || touched.some((u) => hasUnconfirmedWidening(u));
+      return {
+        changed,
+        groupsChanged,
+        restarted,
+        domains: domains.length,
+        failures,
+        narrowed,
+        widened: widening,
+        inForce,
+      };
     },
     { logger },
   );
 
   const { failures, narrowed = [], ...result } = outcome;
   const warnings = [];
+  if (!result.inForce && reportReload) {
+    // Marked when it lets someone reach more: Authelia's access control
+    // admits a host only to the groups users.yml gives, so the route that
+    // caused it answers 503 (assertNoUnconfirmedWidening), as for a user.
+    const warning = await reportReloadUnconfirmed({ actor: 'lamaste', logger });
+    warnings.push(result.widened ? { ...warning, widens: true } : warning);
+  }
   if (result.restarted) {
     const { bustGatekeeperSessions } = await import('./gatekeeper-client.js');
     const busted = await bustGatekeeperSessions();
@@ -1152,6 +1292,29 @@ export function scheduleHostRender() {
   }, HOST_RENDER_DELAY_MS);
 }
 
+/**
+ * Render the hosts now, in the request that changed a tunnel or site (a
+ * tunnel enabled or made restricted, a user surface moved to its site),
+ * instead of waiting for {@link scheduleHostRender}: a host group it gives
+ * an external member lets them in, so the route answers 503 while
+ * Authelia has not loaded it (assertNoUnconfirmedWidening), as for a
+ * membership. The scheduled render is dropped — this one reads the same
+ * state. Nothing to render while no domain has external members.
+ *
+ * @param {{ logger?: import('pino').Logger }} [opts]
+ * @returns {Promise<{ warnings: object[] }>}
+ */
+export async function renderHostsNow({ logger } = {}) {
+  if (hostRenderTimer) hostRenderTimers.clear(hostRenderTimer);
+  hostRenderTimer = null;
+  const db = await getStateDb();
+  if (!db.prepare("SELECT 1 FROM domain_members WHERE kind = 'external' LIMIT 1").get()) {
+    return { warnings: [] };
+  }
+  const result = await syncDomainAccess({ logger });
+  return { warnings: result.warnings ?? [] };
+}
+
 /** Audit and notify the start and the end of a failure streak (steps only, never members). */
 async function recordRenderOutcome(failures, logger) {
   const failing = failures.length > 0;
@@ -1184,10 +1347,10 @@ async function recordRenderOutcome(failures, logger) {
  * audiences (a plugin's audience is its domain's members). Returns the
  * warnings.
  */
-async function settleMembership(logger, { effective = true } = {}) {
+async function settleMembership(logger, { effective = true, touched = [] } = {}) {
   const warnings = [];
   try {
-    warnings.push(...((await syncDomainAccess({ logger })).warnings ?? []));
+    warnings.push(...((await syncDomainAccess({ logger, touched })).warnings ?? []));
   } catch (err) {
     logger?.error({ err: err.message }, 'Rendering domain access failed');
     warnings.push(...(err.warnings ?? []), {
@@ -1276,7 +1439,9 @@ export async function addDomainMember(name, user, { kind = 'member', actor, logg
       const current = db
         .prepare('SELECT kind FROM domain_members WHERE domain = ? AND user_id = ?')
         .get(name, userId)?.kind;
-      if (current === kind) return { userId, added: false, changed: false };
+      if (current === kind) {
+        return { userId, username: candidate.username, added: false, changed: false };
+      }
       await assertNoGroupsForExternal(candidate.username, [{ kind }]);
       const now = new Date().toISOString();
       const events =
@@ -1294,8 +1459,19 @@ export async function addDomainMember(name, user, { kind = 'member', actor, logg
       };
     }),
   );
-  if (!change.added && !change.changed) return { added: false, changed: false };
-  const warnings = await settleMembership(logger, { effective: change.effective });
+  if (!change.added && !change.changed) {
+    // Already so in the file — but a write that gave it may not be loaded
+    // yet: asking again is not answered as done until it is.
+    if (hasUnconfirmedWidening(change.username)) {
+      const warning = await reportReloadUnconfirmed({ actor, logger });
+      return { added: false, changed: false, warnings: [{ ...warning, widens: true }] };
+    }
+    return { added: false, changed: false };
+  }
+  const warnings = await settleMembership(logger, {
+    effective: change.effective,
+    touched: [change.username],
+  });
   return { added: change.added, changed: change.changed, ...withWarnings(warnings) };
 }
 
@@ -1352,7 +1528,10 @@ export async function removeDomainMember(name, user, { actor, logger }) {
     };
   });
   if (!removed) return { removed: false };
-  const warnings = await settleMembership(logger, { effective: removed.effective });
+  const warnings = await settleMembership(logger, {
+    effective: removed.effective,
+    touched: [removed.username],
+  });
   return { removed: true, ...withWarnings(warnings) };
 }
 
@@ -1423,7 +1602,10 @@ export async function setUserDomains(userId, memberships, { actor, logger }) {
     }),
   );
   if (!change.changed) return { domains: wanted, changed: false };
-  const warnings = await settleMembership(logger, { effective: change.effective });
+  const warnings = await settleMembership(logger, {
+    effective: change.effective,
+    touched: [change.username],
+  });
   return { domains: wanted, changed: true, ...withWarnings(warnings) };
 }
 

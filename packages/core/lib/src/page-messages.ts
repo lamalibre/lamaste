@@ -191,6 +191,8 @@ export const PAGE_MESSAGES_EN = {
   'error.grant_reserve': 'No more people can be added by invitation right now.',
   'error.gatekeeper_unavailable': 'The service is not answering — try again shortly.',
   'error.authelia_storage_unavailable': 'The service is not answering — try again shortly.',
+  'error.authelia_reload_unconfirmed':
+    'Your new password is set. Signing in accepts it within a minute — until then your old password still works. Sign in with the new one in a minute; do not send this form again.',
   'error.not_found': 'Invitation not found.',
   // `not_found` answering a new invitation: the application, not an invitation
   'error.not_found.create': 'Application not found.',
@@ -491,6 +493,8 @@ export const PAGE_MESSAGES_TR: Readonly<Record<PageMessageKey, string>> = Object
     'Hizmet şu anda yanıt vermiyor. Lütfen biraz sonra yeniden deneyin.',
   'error.authelia_storage_unavailable':
     'Hizmet şu anda yanıt vermiyor. Lütfen biraz sonra yeniden deneyin.',
+  'error.authelia_reload_unconfirmed':
+    'Yeni şifreniz ayarlandı. Giriş onu bir dakika içinde kabul eder — o zamana kadar eski şifreniz çalışmaya devam eder. Bir dakika sonra yeni şifrenizle giriş yapın; bu formu yeniden göndermeyin.',
   'error.not_found': 'Davet bulunamadı.',
   'error.not_found.create': 'Uygulama bulunamadı.',
   'error.tooManyRequests': 'Çok fazla istek gönderildi. Lütfen biraz bekleyip yeniden deneyin.',
@@ -764,6 +768,7 @@ export const RESET_PAGE_KEYS: readonly PageMessageKey[] = Object.freeze([
   'error.no_totp',
   'error.invalid_request.password',
   'error.invalid_request',
+  'error.authelia_reload_unconfirmed',
   'error.tooManyRequests',
   'error.generic',
 ]);
@@ -776,6 +781,7 @@ export const ACCOUNT_PASSWORD_PAGE_KEYS: readonly PageMessageKey[] = Object.free
   'error.password_unchanged',
   'error.invalid_request.password',
   'error.invalid_request',
+  'error.authelia_reload_unconfirmed',
   'error.tooManyRequests',
   'error.generic',
 ]);

@@ -84,6 +84,7 @@ import {
 import { activeDomainNames, domainsOfUser } from './domains.js';
 import { canSendMailFor, sendMail } from './mail.js';
 import { getStateDb } from './state-db.js';
+import { passwordReloadUnconfirmedError } from './users-reload.js';
 
 const MINUTE_MS = 60_000;
 
@@ -228,7 +229,13 @@ async function eligibleUser(users, known, domain, { forReset = false } = {}) {
 /**
  * Write `passwordHash` as `username`'s password through `changeUsers`,
  * checked again under the users lock (the user may have gone or been
- * disabled since): 410 `reset_invalid` / 403 when not.
+ * disabled since): 410 `reset_invalid` / 403 when not. Returns whether
+ * Authelia has loaded the new password (`changeUsers` reported it to the
+ * administrators when not): the caller finishes what follows a password
+ * set, then answers 503 (`passwordReloadUnconfirmedError`) — the new
+ * password is a widening, the only way in for whoever forgot the old one.
+ *
+ * @returns {Promise<boolean>}
  */
 async function writePassword(username, passwordHash, { actor, refusal, forReset = false, logger }) {
   const outcome = await changeUsers(
@@ -252,6 +259,7 @@ async function writePassword(username, passwordHash, { actor, refusal, forReset 
   for (const warning of outcome.warnings) {
     logger?.warn({ step: warning.step }, 'A password change left a warning');
   }
+  return outcome.inForce;
 }
 
 /**
@@ -496,7 +504,7 @@ export async function finishPasswordReset(body, { host, logger }) {
     if (!verdict.ok || !acceptTotpStep(db, user.userId, verdict.step, new Date())) throw failed();
 
     const passwordHash = await hashPassword(body.password);
-    await writePassword(user.username, passwordHash, {
+    const inForce = await writePassword(user.username, passwordHash, {
       actor: `user:${user.userId}`,
       refusal: resetInvalid,
       forReset: true,
@@ -513,6 +521,9 @@ export async function finishPasswordReset(body, { host, logger }) {
       logger,
     );
     noticeAfterAnswer(user, domain, logger);
+    // The link is spent and the password saved: not loaded, the answer says
+    // when it works, and that nothing is to be repeated.
+    if (!inForce) throw passwordReloadUnconfirmedError();
     return { ok: true };
   });
 }
@@ -575,7 +586,7 @@ export async function changeOwnPassword(body, { host, caller, logger }) {
       });
     }
     const passwordHash = await hashPassword(body.newPassword);
-    await writePassword(user.username, passwordHash, {
+    const inForce = await writePassword(user.username, passwordHash, {
       actor: `user:${user.userId}`,
       refusal: forbidden,
       logger,
@@ -591,6 +602,7 @@ export async function changeOwnPassword(body, { host, caller, logger }) {
     await endSessionsAfterPassword(user.userId, logger);
     // Mailed when the domain sends mail; nothing otherwise (§7).
     noticeAfterAnswer(user, domain, logger);
+    if (!inForce) throw passwordReloadUnconfirmedError();
     return { ok: true };
   });
 }

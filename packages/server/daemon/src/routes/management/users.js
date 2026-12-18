@@ -16,6 +16,11 @@ import {
 } from '../../lib/authelia.js';
 import { revokeUserRegistryTokens } from '../../lib/registry-credential.js';
 import { httpError, sendFailure } from '../../lib/app-error.js';
+import {
+  assertNoUnconfirmedWidening,
+  passwordReloadUnconfirmedError,
+  reloadUnconfirmedError,
+} from '../../lib/users-reload.js';
 import { actorFromRequest } from '../../lib/actor.js';
 import { recordAuditBestEffort } from '../../lib/audit.js';
 import {
@@ -218,8 +223,9 @@ export default async function usersRoutes(fastify, _opts) {
 
       let warnings;
       let persisted;
+      let inForce;
       try {
-        ({ warnings, persisted } = await changeUsers(
+        ({ warnings, persisted, inForce } = await changeUsers(
           async () => {
             const usersData = await readUsersOrFail();
             if (usersData.users[body.username]) throw httpError('Username already exists', 409);
@@ -244,6 +250,8 @@ export default async function usersRoutes(fastify, _opts) {
       } catch (err) {
         return sendFailure(request, reply, err, 'Failed to update user database');
       }
+      // Saved, but Authelia cannot sign the user in yet: not "created".
+      if (!inForce) return sendFailure(request, reply, reloadUnconfirmedError(), 'Refused');
 
       const created = await findDirectoryUser(body.username);
       return reply.code(persisted ? 201 : 200).send({
@@ -362,7 +370,7 @@ export default async function usersRoutes(fastify, _opts) {
           const user = usersData.users[username];
           if (!user) throw httpError('User not found', 404);
           before = { groups: groupsOf(user, domains), disabled: user.disabled === true };
-          outcome = { result: user, warnings: [], persisted: true };
+          outcome = { result: user, warnings: [], persisted: true, inForce: true };
         } else
           outcome = await changeUsers(
             async () => {
@@ -462,6 +470,25 @@ export default async function usersRoutes(fastify, _opts) {
           added: groupsAfter.filter((g) => !before.groups.includes(g)),
           removed: before.groups.filter((g) => !groupsAfter.includes(g)),
         });
+      }
+
+      // A change Authelia has not loaded: one that lets the user do more (enabled,
+      // a group given) is not answered as done; one that only narrows is, with
+      // the warning `changeUsers` added.
+      const widened =
+        (before.disabled && !disabled) || groupsAfter.some((g) => !before.groups.includes(g));
+      if (!outcome.inForce && widened) {
+        return sendFailure(request, reply, reloadUnconfirmedError(), 'Refused');
+      }
+      // A password set is one too: the new one does not sign in until then.
+      if (!outcome.inForce && passwordHash !== undefined) {
+        return sendFailure(request, reply, passwordReloadUnconfirmedError(), 'Refused');
+      }
+      // So is a membership given whose groups Authelia has not loaded.
+      try {
+        assertNoUnconfirmedWidening(warnings);
+      } catch (err) {
+        return sendFailure(request, reply, err, 'Refused');
       }
 
       return {

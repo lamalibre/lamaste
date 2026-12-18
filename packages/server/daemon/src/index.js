@@ -69,7 +69,7 @@ import {
   writeResetPage,
   writeUnavailablePage,
 } from './lib/invite-page.js';
-import { touchUsersFile } from './lib/authelia.js';
+import { recordUsersReload, touchUsersFile } from './lib/authelia.js';
 import { reconcileWebSurfaces } from './lib/web-surface.js';
 import { startMailHealthMonitor, stopMailHealthMonitor, syncMail } from './lib/mail.js';
 import { stopSubmissionListener } from './lib/mail-submission.js';
@@ -272,6 +272,7 @@ async function start() {
   // missing. Best effort, in the background: a failure is logged and the
   // identity tick tries again within a minute. Only once onboarding has
   // written Authelia's configuration.
+  if (config.onboarding.status !== 'COMPLETED') recordUsersReload('not-onboarded');
   if (config.onboarding.status === 'COMPLETED') {
     void (async () => {
       // The stock invitation page (what an unbranded domain's /invite/
@@ -308,6 +309,7 @@ async function start() {
       await syncDomainAccess({ logger: server.log }).catch((err) => {
         server.log.warn({ err: err.message }, 'Startup domain access rendering failed');
       });
+      // Its outcome, and each later touch's, is on /api/health (usersReload).
       await touchUsersFile().catch((err) => {
         server.log.warn({ err: err.message }, 'Startup touch of users.yml failed');
       });

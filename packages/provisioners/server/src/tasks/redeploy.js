@@ -33,6 +33,7 @@ import { GATEKEEPER_SERVICE, checkGatekeeper, startGatekeeper } from '../lib/gat
 import { deployServerdPackage } from './panel.js';
 import { lamalibreNpmEnv, lamalibreRegistry } from '../lib/registry.js';
 import { autheliaReady } from '@lamalibre/lamaste/server';
+import { checkUsersReload } from '../lib/users-reload-check.js';
 
 const GATEKEEPER_UNIT = `/etc/systemd/system/${GATEKEEPER_SERVICE}.service`;
 
@@ -95,6 +96,22 @@ async function getVendorVersion(vendorDir) {
  * @param {object} task Parent Listr2 task reference.
  * @returns {import('listr2').ListrTask[]}
  */
+/**
+ * The panel's health over loopback HTTP (no certificate: serverd's own
+ * listener on 127.0.0.1:3100), parsed.
+ *
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function panelHealth() {
+  const { stdout } = await execa('curl', [
+    '-s',
+    '--max-time',
+    '5',
+    'http://127.0.0.1:3100/api/health',
+  ]);
+  return JSON.parse(stdout);
+}
+
 export function redeployTasks(ctx, task) {
   const installDir = ctx.installDir;
   const configDir = ctx.configDir;
@@ -518,13 +535,8 @@ export function redeployTasks(ctx, task) {
 
         subtask.output = 'Running health check...';
         try {
-          const { stdout: healthResponse } = await execa('curl', [
-            '-s',
-            '--max-time',
-            '5',
-            'http://127.0.0.1:3100/api/health',
-          ]);
-          subtask.output = `Panel running. Health: ${healthResponse}`;
+          const health = await panelHealth();
+          subtask.output = `Panel running. Health: ${JSON.stringify(health)}`;
         } catch (error) {
           const { stdout: logs } = await execa('journalctl', [
             '-u',
@@ -545,6 +557,18 @@ export function redeployTasks(ctx, task) {
         // coreutils rm: does not follow symlinks the old (lamaste-owned) tree holds.
         await removeTree(ctx.previousInstallDir);
         subtask.output = `Removed ${ctx.previousInstallDir}`;
+      },
+      rendererOptions: { persistentOutput: true },
+    },
+    {
+      title: 'Checking that the panel reads Authelia reloading users.yml',
+      task: async (_ctx, subtask) => {
+        // With the panel serving (before Gatekeeper's check, the last): it wrote users.yml at start and waited
+        // for Authelia's reload line (lib/users-reload-check.js) — an Authelia
+        // kept newer than the pin is checked here, line format and all.
+        const report = await checkUsersReload({ fetchHealth: panelHealth });
+        if (!report.ok) throw new Error(report.message);
+        subtask.output = report.message;
       },
       rendererOptions: { persistentOutput: true },
     },

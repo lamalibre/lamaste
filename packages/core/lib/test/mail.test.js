@@ -373,6 +373,7 @@ test('the account contract: reset URLs per auth host, the consent’s redirect, 
 
 function baseConfig(domains = ['codelama.com.tr', 'b.test']) {
   return {
+    log: { level: 'info', file_path: '/var/log/authelia/authelia.log' },
     authentication_backend: {
       file: { path: '/etc/authelia/users.yml', watch: true },
       refresh_interval: 'always',
@@ -677,6 +678,39 @@ test('each account page carries its own keys; its script never shows the server�
   assert.ok(RESET_PAGE_SCRIPT.includes('window.location.hash.slice(1)'));
   assert.ok(RESET_PAGE_SCRIPT.includes("window.history.replaceState(null, '', '/reset')"));
   assert.doesNotMatch(RESET_PAGE_SCRIPT, /location\.(search|pathname)/);
+});
+
+test('a password Authelia has not loaded (503): both pages say it is set and to sign in in a minute, never to send the form again', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { AUTH_PAGE_SCRIPT_WORDS } = await import('../dist/server/auth-pages.js');
+  const { pageMessagesFor } = await import('../dist/page-messages.js');
+  for (const keys of [RESET_PAGE_KEYS, ACCOUNT_PASSWORD_PAGE_KEYS]) {
+    assert.ok(keys.includes('error.authelia_reload_unconfirmed'));
+    for (const lang of ['en', 'tr']) {
+      const block = JSON.stringify({ lang, messages: pageMessagesFor(lang, keys) });
+      const context = { document: { getElementById: () => ({ textContent: block }) } };
+      // The pages' own words code: `refusal` picks the text a refusal shows.
+      runInNewContext(
+        AUTH_PAGE_SCRIPT_WORDS.replace(/\$\{[^}]+\}/g, 'x') + '\nthis.refusal = refusal;',
+        context,
+      );
+      const shown = context.refusal(
+        503,
+        { error: 'ignored', code: 'authelia_reload_unconfirmed' },
+        { 429: 'error.tooManyRequests' },
+      );
+      assert.equal(shown, pageMessagesFor(lang, keys)['error.authelia_reload_unconfirmed']);
+      assert.match(
+        shown,
+        lang === 'en'
+          ? /is set.*in a minute.*do not send this form again/s
+          : /ayarlandı.*bir dakika.*yeniden göndermeyin/is,
+      );
+    }
+  }
+  // An acceptance no longer answers it: the invitation page does not carry it.
+  const { INVITE_PAGE_KEYS } = await import('../dist/page-messages.js');
+  assert.equal(INVITE_PAGE_KEYS.includes('error.authelia_reload_unconfirmed'), false);
 });
 
 // --- the mails ----------------------------------------------------------------------------
