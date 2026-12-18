@@ -194,7 +194,9 @@ fi
 printf '@lamalibre:registry=%s/\n//127.0.0.1:%s/:_authToken=%s\n' "${STUB_URL}" "${STUB_PORT}" "${STUB_ADMIN_TOKEN}" > "${WORK_DIR}/npmrc"
 install -o lamaste -g lamaste -m 0600 "${WORK_DIR}/npmrc" "${STATE_DIR}/.npmrc"
 
-INSTALL_RESPONSE=$(api_post "plugins/install" "{\"packageName\":\"${PLUGIN_PACKAGE}\"}")
+# npm on a loaded host can take longer than the default 30 s; a call that
+# gives up must fail the assertions below, not end the spec under set -e.
+INSTALL_RESPONSE=$(CURL_TIMEOUT=180 api_post "plugins/install" "{\"packageName\":\"${PLUGIN_PACKAGE}\"}" || echo "")
 assert_json_field "$INSTALL_RESPONSE" '.ok' 'true' "App plugin fixture installed" || true
 assert_json_field "$INSTALL_RESPONSE" '.plugin.hosting' 'agent' "Install records hosting agent" || true
 assert_json_field "$INSTALL_RESPONSE" '.plugin.agent.requires.node' '>=22' "Install records the agent block" || true
