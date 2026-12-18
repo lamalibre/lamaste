@@ -189,12 +189,12 @@ For each consumer — installed, its approved version consuming a scope, hosted,
 
 A stream on the channel: `:method`, `:path` = the provider-relative path and query, and
 
-| Header                     | Meaning                                                                                                      |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `x-lamalibre-peer-scope`   | The scope called (it names the provider)                                                                     |
-| `x-lamalibre-delegation`   | On behalf of a person: the delegation the half received with their request ([below](#on-behalf-of-a-person)) |
-| `x-lamalibre-peer-hops`    | The hop count of the request being served (`0` without one); a call goes at most 4 hops                      |
-| `x-lamalibre-peer-timeout` | How long to wait for the provider's headers, in ms (default 30 000, at most 120 000)                         |
+| Header                     | Meaning                                                                                                                                                                                   |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `x-lamalibre-peer-scope`   | The scope called (it names the provider)                                                                                                                                                  |
+| `x-lamalibre-delegation`   | On behalf of a person: the delegation the half received with their request ([below](#on-behalf-of-a-person))                                                                              |
+| `x-lamalibre-peer-hops`    | The hop count of the request being served (`0` without one); a call goes at most 4 hops                                                                                                   |
+| `x-lamalibre-peer-timeout` | How long to wait for the provider's headers once the whole body was sent — handed to the connection to the provider, not necessarily read by it — in ms (default 30 000, at most 120 000) |
 
 The relay decides in this order; each refusal is JSON with `peer: { code }` (and `x-lamalibre-peer-relay`), so the SDK tells the relay's refusals from the provider's own answers:
 
@@ -212,7 +212,8 @@ The relay decides in this order; each refusal is JSON with `peer: { code }` (and
 | 413    | `too_large`                                                         | The body exceeds the provider's [request body limit](agent-hosted-plugins.md#request-body-limit)                                                                                                  |
 | 409    | `version_mismatch`                                                  | Only the race of an update between the edge check and the forward                                                                                                                                 |
 | 502    | `provider_unreachable` / `provider_unauthenticated` / `hook_failed` | The provider's tunnel or answer failed; an answer without a valid responder signature                                                                                                             |
-| 504    | `timeout`                                                           | No headers in time                                                                                                                                                                                |
+| 504    | `timeout`                                                           | No headers in time after the whole body was sent (handed to the connection), or the connection to the provider took none of the body for as long — a provider that reads slowly is not cut off    |
+| 408    | `bad_request`                                                       | The call's body stalled: no byte for 45 s (`requestBodyIdleTimeoutMs`)                                                                                                                            |
 
 Then the call is forwarded — through the provider's approved [request hooks](lifecycle-hooks.md) (route patterns may name the `/peer` surface) — to `127.0.0.1:<provider port>/peer<path>` with a caller assertion naming a `peer` caller, streaming both ways (SSE unbuffered, bodies counted against the limit), the headers filtered as the [forwarded admin API](agent-hosted-plugins.md#the-forwarded-admin-api) filters them, HTTP/2 pseudo-headers never passed on, nor a provider's `host` or `http2-settings`. One log line per call: consumer, provider, scope, method, the endpoint pattern, status, duration. Refusals are audited `peer.call.denied` (consumer, scope, code; once a minute per triple; a scope that was not granted is recorded as none, so made-up scopes cannot buy rows), within an allowance of 20 per consumer refilled at 20 a minute: past it a refusal is answered but neither audited nor logged, and the next audited one carries `suppressed` — how many were not.
 

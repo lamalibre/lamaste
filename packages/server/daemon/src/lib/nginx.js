@@ -14,6 +14,8 @@ import {
   REQUEST_PATH_VARIABLE,
   SITE_UPLOAD_MAX_REQUEST_MIB,
   USER_SURFACE_MAX_RESPONSE_SECONDS,
+  USER_SURFACE_RETRY_AFTER_SECONDS,
+  USER_SURFACE_BODY_IDLE_SECONDS,
   isUserSurfaceRoute,
   labelUnder,
   userSurfaceApiPath,
@@ -1518,7 +1520,17 @@ function gatekeeperSubrequest(check, fqdn) {
  * exactly as the browser sent it — the target the assertion is bound to.
  * The body limit is the plugin's (`agent.maxBodySizeMb`, `agentHalfMaxBodyMb`),
  * and the internal locations a request may enter on its way check none
- * ({@link BODY_NOT_READ}); the timeouts are
+ * ({@link BODY_NOT_READ}). The request is not buffered
+ * (`proxy_request_buffering off`): Gatekeeper signs the assertion when the
+ * headers arrive (`auth_request` runs before the body is read, and passes
+ * none), and the panel checks it as soon as nginx passes the headers on —
+ * so an upload slower than the assertion's 65 s life is not refused for it,
+ * as it was while nginx waited for the whole body first. nginx still applies
+ * the limit: a `Content-Length` over it is 413 before anything is sent on,
+ * and a chunked body that grows past it is cut off; the panel's forwarder
+ * counts the body against the same limit (`maxBodyBytes`) too. A bound route
+ * not served for now is answered here, 503 with `Retry-After`
+ * (`USER_SURFACE_RETRY_AFTER_SECONDS`, as the panel's 503s). The timeouts are
  * the longest a user-surface response lives (`USER_SURFACE_MAX_RESPONSE_SECONDS`,
  * one hour — the panel ends one still open then, and ends it at once when
  * its user loses access), long enough for server-sent events, which the
@@ -1551,6 +1563,7 @@ function userSurfaceLocations(fqdn, userSurface, native = null) {
         default_type application/json;
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
+        add_header Retry-After "${USER_SURFACE_RETRY_AFTER_SECONDS}" always;
         return 503 '{"error":"The plugin is not available right now"}';
     }`;
     return `
@@ -1577,6 +1590,13 @@ ${USER_SURFACE_PROXY_HEADERS}
         proxy_http_version 1.1;
 
         client_max_body_size ${maxBodySizeMb}m;
+        # The request reaches the panel as it arrives, its body streamed:
+        # the panel checks Gatekeeper's assertion when the headers come, so
+        # an upload slower than the assertion lives is never refused for it
+        proxy_request_buffering off;
+        # A client silent this long between two reads of its body gets 408:
+        # a stalled upload holds no connection to the panel
+        client_body_timeout ${USER_SURFACE_BODY_IDLE_SECONDS}s;
         # No response lives longer (the panel ends one then)
         proxy_read_timeout ${USER_SURFACE_MAX_RESPONSE_SECONDS}s;
         proxy_send_timeout ${USER_SURFACE_MAX_RESPONSE_SECONDS}s;

@@ -80,6 +80,26 @@ export const USER_SURFACE_MAX_ROUTES_PER_HOST = 16;
 export const USER_SURFACE_MAX_RESPONSE_SECONDS = 3600;
 
 /**
+ * The `Retry-After`, in seconds, of every user-surface 503 "The plugin is
+ * not available right now" — the panel's (the plugin not available, the
+ * directory not ready for its users, the relay unable to check requests)
+ * and nginx's for a bound route not served for now: long enough that an
+ * app does not hammer the relay, short enough for a hosting move or a key
+ * repair.
+ */
+export const USER_SURFACE_RETRY_AFTER_SECONDS = 30;
+
+/**
+ * How long, in seconds, nginx waits between two reads of a user-surface
+ * request's body (`client_body_timeout`): a client silent for longer gets
+ * `408` and the request goes no further. The request is streamed to the
+ * panel, so this — with the forwarder's own `requestBodyIdleTimeoutMs`
+ * (45 s, past this one) — is what keeps a stalled upload from holding the
+ * panel's and the agent half's connections.
+ */
+export const USER_SURFACE_BODY_IDLE_SECONDS = 30;
+
+/**
  * The longest route a user surface is bound for: what a relay assertion's
  * target may carry.
  */

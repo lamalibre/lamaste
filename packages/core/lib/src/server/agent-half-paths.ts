@@ -142,9 +142,19 @@ export type UserSurfaceRelayVerification =
        */
       readonly nativeHost?: string | null | undefined;
       /**
+       * Not the caller's fault, and lasting until the relay changes:
+       * answered 503 with `Retry-After`, so an app keeps its token rather
+       * than refreshing in a loop, and a browser is not sent to sign in.
        * A live bearer token for a route or a client not served for now (a
-       * hosting moving, a host disabled): answered 503, so the app keeps
-       * its token rather than refreshing in a loop.
+       * hosting moving, a host disabled), or the relay unable to check any
+       * request (its signing key missing or unusable, an assertion under a
+       * key the panel does not hold). Any other assertion fault is 401
+       * `unauthenticated`, without a challenge: nginx streams a user-surface
+       * request to the panel (`proxy_request_buffering off`), so the panel
+       * checks the assertion moments after Gatekeeper signed it, however
+       * slow the upload — such a request did not come the way the relay
+       * sends one, and its credential was Gatekeeper's to check, not the
+       * panel's.
        */
       readonly unavailable?: boolean | undefined;
     };

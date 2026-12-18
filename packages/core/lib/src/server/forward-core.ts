@@ -21,8 +21,9 @@ import type {
   OutgoingHttpHeaders,
   ServerResponse,
 } from 'node:http';
+import { constants as http2Constants } from 'node:http2';
 import type { Http2ServerResponse } from 'node:http2';
-import { Readable, Transform } from 'node:stream';
+import { PassThrough, Readable, Transform } from 'node:stream';
 import type { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
@@ -46,6 +47,8 @@ import { PEER_RELAY_HEADER } from '../peers.js';
 import type { PeerRelayCode } from '../peers.js';
 import { isHookEditableHeader, METHOD_URL_OVERRIDE_HEADERS } from './hook-decisions.js';
 import type { ValidatedDecision } from './hook-decisions.js';
+import { watchUploadProgress } from './upload-progress.js';
+import type { UploadProgressWatch } from './upload-progress.js';
 
 /** The request a forward reads: its method, headers and body stream. */
 export interface ForwardRequest {
@@ -62,10 +65,26 @@ export type ForwardResponse = ServerResponse | Http2ServerResponse;
 export const AGENT_HALF_ADMIN_PREFIX = '/admin';
 
 export const AGENT_FORWARD_DEFAULTS = Object.freeze({
-  /** Waiting for the agent half's response headers. */
+  /**
+   * Waiting for the agent half's response headers, from the moment the
+   * whole request body was sent to it — handed to the connection to it
+   * (the socket's `bytesWritten` less what it still buffers), not
+   * necessarily read by it — so an upload as slow as its client never
+   * counts against it. While the body waits on the agent half (the
+   * connection full), the same time in which the connection takes none of
+   * it is `504`; a half that reads slowly is not cut off.
+   */
   headersTimeoutMs: 30_000,
   /** Silence on a response body (not server-sent events). */
   bodyIdleTimeoutMs: 300_000,
+  /**
+   * Silence on a request body from its client: no byte arrives for this
+   * long → `408`, the request ended. Longer than nginx's
+   * `client_body_timeout` on the user surface (`USER_SURFACE_BODY_IDLE_SECONDS`,
+   * 30 s), which cuts such a client first; this holds for every entry,
+   * nginx or not.
+   */
+  requestBodyIdleTimeoutMs: 45_000,
   /** Connecting to the relay-loopback port. */
   connectTimeoutMs: 5_000,
 });
@@ -113,6 +132,8 @@ export type AdminSurfaceCaller = Extract<CallerIdentity, { readonly type: 'admin
 export interface AgentForwardTimeouts {
   readonly headersTimeoutMs?: number | undefined;
   readonly bodyIdleTimeoutMs?: number | undefined;
+  /** Silence on a request body from its client (default 45 s). */
+  readonly requestBodyIdleTimeoutMs?: number | undefined;
   readonly connectTimeoutMs?: number | undefined;
   /** Where the agent half is reached. Default 127.0.0.1 — the relay loopback. */
   readonly host?: string | undefined;
@@ -391,6 +412,7 @@ const USER_SURFACE_ERROR_TEXTS: Readonly<Record<number, string>> = Object.freeze
   401: 'unauthenticated',
   403: 'Forbidden',
   404: 'Not found',
+  408: 'The request body stalled',
   413: 'Request body too large',
   499: 'Request cancelled',
   500: 'Internal error',
@@ -411,11 +433,13 @@ export function userSurfaceErrorText(status: number): string {
 class BodyLimit extends Transform {
   #seen = 0;
   readonly limit: number;
+  readonly #onChunk: () => void;
   exceeded = false;
 
-  constructor(limit: number) {
+  constructor(limit: number, onChunk: () => void = () => {}) {
     super();
     this.limit = limit;
+    this.#onChunk = onChunk;
   }
 
   override _transform(
@@ -424,6 +448,7 @@ class BodyLimit extends Transform {
     callback: (error?: Error | null, data?: Buffer) => void,
   ): void {
     this.#seen += chunk.length;
+    this.#onChunk();
     if (this.#seen > this.limit) {
       this.exceeded = true;
       callback(new Error("Request body exceeds the plugin's body limit"));
@@ -464,15 +489,19 @@ export function hasRequestBody(method: string): boolean {
   return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
 }
 
-async function* prefixed(prefix: Buffer, rest: Readable): AsyncGenerator<Buffer> {
-  if (prefix.length > 0) yield prefix;
-  for await (const chunk of rest) yield chunk as Buffer;
-}
-
 /**
  * Send the request to the agent half and wait for its response headers.
- * Failures before the headers are outcomes (502/504/413), never throws. The
- * client going away destroys the upstream request.
+ * Failures before the headers are outcomes (502/504/413/408), never throws.
+ * The client going away destroys the upstream request.
+ *
+ * Three timers, each for what the relay waits on:
+ * - the client's body: `requestBodyIdleTimeoutMs` of silence from the
+ *   client → `408` (not counted while the agent half is not reading);
+ * - the agent half reading it: `headersTimeoutMs` with the body waiting on
+ *   it (the upstream socket full) and no byte of it handed over → `504`;
+ * - the agent half answering: `headersTimeoutMs` from the moment the whole
+ *   body was handed to the connection → `504`. A body as slow as its client — an upload
+ *   through nginx's streamed user surface — never counts against it.
  */
 function openUpstream(params: {
   readonly method: string;
@@ -485,20 +514,33 @@ function openUpstream(params: {
 }): Promise<UpstreamResult> {
   const { method, targetPath, headers, body, target, timeouts, clientRes } = params;
   const headersTimeoutMs = timeouts.headersTimeoutMs ?? AGENT_FORWARD_DEFAULTS.headersTimeoutMs;
+  const requestBodyIdleTimeoutMs =
+    timeouts.requestBodyIdleTimeoutMs ?? AGENT_FORWARD_DEFAULTS.requestBodyIdleTimeoutMs;
   const connectTimeoutMs = timeouts.connectTimeoutMs ?? AGENT_FORWARD_DEFAULTS.connectTimeoutMs;
   const host = timeouts.host ?? '127.0.0.1';
 
   return new Promise<UpstreamResult>((resolve) => {
     let settled = false;
     let response: IncomingMessage | null = null;
+    let headersTimer: NodeJS.Timeout | undefined;
+    let idleTimer: NodeJS.Timeout | undefined;
+    let progress: UploadProgressWatch | undefined;
+    const stopTimers = (): void => {
+      clearTimeout(headersTimer);
+      clearTimeout(idleTimer);
+      progress?.stop();
+      headersTimer = idleTimer = undefined;
+    };
     const settle = (result: UpstreamResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(headersTimer);
+      stopTimers();
       resolve(result);
     };
+    let onFailure = (): void => {};
     const fail = (status: number, error: string, extra: Record<string, unknown> = {}): void => {
       if (settled) return;
+      onFailure();
       upstream.destroy();
       settle({ ok: false, status, error, extra });
     };
@@ -511,9 +553,16 @@ function openUpstream(params: {
       headers,
       timeout: connectTimeoutMs,
     });
-    const headersTimer = setTimeout(() => {
-      fail(504, 'The hosting agent did not answer in time', { timeoutMs: headersTimeoutMs });
-    }, headersTimeoutMs);
+    // The whole body is with the agent half: from now on it owes an answer.
+    const awaitHeaders = (): void => {
+      if (settled) return;
+      clearTimeout(idleTimer);
+      progress?.stop();
+      idleTimer = undefined;
+      headersTimer = setTimeout(() => {
+        fail(504, 'The hosting agent did not answer in time', { timeoutMs: headersTimeoutMs });
+      }, headersTimeoutMs);
+    };
 
     upstream.once('timeout', () => {
       // Only the connect phase arms Node's socket timeout here; once the
@@ -551,18 +600,78 @@ function openUpstream(params: {
       settle({ ok: true, res });
     });
 
-    if (body.kind === 'none') {
-      upstream.end();
+    if (body.kind === 'none' || body.kind === 'buffer') {
+      upstream.end(body.kind === 'buffer' ? body.bytes : undefined, awaitHeaders);
       return;
     }
-    if (body.kind === 'buffer') {
-      upstream.end(body.bytes);
-      return;
-    }
-    const source =
-      body.kind === 'stream' ? body.stream : Readable.from(prefixed(body.prefix, body.rest));
-    const limit = new BodyLimit(target.maxBodyBytes);
-    pipeline(source, limit, upstream).catch((err: Error) => {
+    // The client's request feeds the upstream through `feed`: a forward that
+    // fails stops reading it but never destroys it — a destroyed request
+    // takes its connection down before the relay's answer (408, 413, 504) is
+    // written. It is released once that answer is out (releaseClient).
+    const client = body.kind === 'stream' ? body.stream : body.rest;
+    const feed = new PassThrough();
+    if (body.kind === 'prefixed' && body.prefix.length > 0) feed.write(body.prefix);
+    client.pipe(feed);
+    client.once('error', (err) => feed.destroy(err));
+    const releaseClient = (): void => {
+      client.unpipe(feed);
+      if (client.readableEnded) return;
+      if ('stream' in clientRes) {
+        // HTTP/2: the answer ends the relay's side of the stream, but the
+        // stream stays open while the client's side is, and a client still
+        // uploading would wait on it. Once the answer is handed to the
+        // session, the stream is closed with NO_ERROR (RFC 9113 §8.1: a
+        // server that answers before the request is complete may reset it
+        // so): the client stops sending, the session keeps no half-open
+        // stream. Node destroys the stream only once its readable side has
+        // ended, so what the client sent and the relay never read is
+        // discarded (resume) — else the stream stays open with it.
+        // (Http2ServerResponse's own 'finish' waits for the stream to close,
+        // so the stream's is watched.)
+        const stream = clientRes.stream;
+        const close = (): void => {
+          if (!stream.closed && !stream.destroyed) stream.close(http2Constants.NGHTTP2_NO_ERROR);
+          client.resume();
+        };
+        if (stream.writableFinished) close();
+        else stream.once('finish', close);
+      } else if (!clientRes.headersSent) {
+        // HTTP/1: the rest of the body is never read, so the connection
+        // cannot carry another request — closed once the answer is sent.
+        clientRes.setHeader('connection', 'close');
+      }
+    };
+    const source = feed;
+    onFailure = releaseClient;
+    // The agent half not reading what it is sent: the wait is its own, never
+    // the client's silence, and bounded like its answer — by progress, not
+    // by 'drain' (upload-progress.ts): only `headersTimeoutMs` in which the
+    // connection took nothing is 504.
+    progress = watchUploadProgress(upstream, headersTimeoutMs, () => {
+      fail(504, 'The hosting agent did not read the request in time', {
+        timeoutMs: headersTimeoutMs,
+      });
+    });
+    const watchProgress = progress;
+    const armIdle = (): void => {
+      if (settled) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (upstream.writableNeedDrain) {
+          // Waiting on the agent half, not the client (the progress watch bounds it).
+          armIdle();
+          return;
+        }
+        if (settled) return;
+        fail(408, 'The request body stalled', { idleMs: requestBodyIdleTimeoutMs });
+      }, requestBodyIdleTimeoutMs);
+    };
+    armIdle();
+    const limit = new BodyLimit(target.maxBodyBytes, () => {
+      armIdle();
+      setImmediate(() => watchProgress.check());
+    });
+    pipeline(source, limit, upstream).then(awaitHeaders, (err: Error) => {
       if (limit.exceeded) {
         fail(413, "Request body exceeds the plugin's body limit", {
           maxBodyBytes: target.maxBodyBytes,
@@ -661,7 +770,7 @@ function peerRelayCodeFor(status: number, body: Readonly<Record<string, unknown>
   if (status === 502) {
     return body['reason'] === 'tunnel' ? 'provider_unreachable' : 'provider_unauthenticated';
   }
-  if (status === 400 || status === 403) return 'bad_request';
+  if (status === 400 || status === 403 || status === 408) return 'bad_request';
   return 'relay_error';
 }
 
@@ -944,6 +1053,8 @@ export async function forwardRequest(
 ): Promise<ForwardOutcome> {
   const method = request.method.toUpperCase();
   const bodyIdleTimeoutMs = opts.bodyIdleTimeoutMs ?? AGENT_FORWARD_DEFAULTS.bodyIdleTimeoutMs;
+  const requestBodyIdleTimeoutMs =
+    opts.requestBodyIdleTimeoutMs ?? AGENT_FORWARD_DEFAULTS.requestBodyIdleTimeoutMs;
   // A plugin's `tunnel:down` fallback answers its own clients, never a peer
   // (the peer gateway refuses a provider known to be down before this).
   const fallback = surface === 'peer' ? null : (plan?.runtime.fallbackFor(target.plugin) ?? null);
@@ -987,11 +1098,16 @@ export async function forwardRequest(
         read = await readUpTo(
           request.body,
           Math.min(wanted, target.maxBodyBytes),
-          bodyIdleTimeoutMs,
+          requestBodyIdleTimeoutMs,
         );
       } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message === 'body idle timeout') {
+          writeError(res, surface, 408, { error: 'The request body stalled' });
+          return { status: 408, error: message };
+        }
         writeError(res, surface, 400, { error: 'The request body could not be read' });
-        return { status: 400, error: err instanceof Error ? err.message : String(err) };
+        return { status: 400, error: message };
       }
       seen = { bytes: read.bytes, complete: read.complete };
       body = read.complete
