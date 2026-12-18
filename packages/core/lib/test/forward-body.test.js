@@ -1,11 +1,11 @@
 /**
  * The forwarder and a request body it cannot finish, over HTTP/2 as the
- * peer gateway serves: a client that stalls (408) and an agent half that
- * never reads (504) — the client's stream closed after the relay's answer,
- * its session still carrying requests — and an agent half that reads
- * slowly (200). That progress rather than 'drain' keeps the slow half
- * waiting is pinned in upload-progress.test.js: over loopback the two come
- * together.
+ * peer gateway serves: a client that stalls (408), a body over the limit
+ * (413) and an agent half that never reads (504) — the client's stream
+ * closed after the relay's answer, its session still carrying requests —
+ * and an agent half that reads slowly (200). That progress rather than
+ * 'drain' keeps the slow half waiting is pinned in upload-progress.test.js:
+ * over loopback the two come together.
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,6 +34,10 @@ let relay;
 let relayUrl;
 let slowRelay;
 let slowRelayUrl;
+let smallRelay;
+let smallRelayUrl;
+/** The small relay's body limit. */
+const SMALL_LIMIT = MIB;
 let dir;
 const PLUGIN = 'fx';
 const SECRET = 'a'.repeat(64);
@@ -107,12 +111,12 @@ before(async () => {
   });
   halfPort = await listen(half);
 
-  const relayWith = (headersTimeoutMs) =>
+  const relayWith = (headersTimeoutMs, maxBodyBytes = 64 * MIB) =>
     http2.createServer((req, res) => {
       void forwardRequest(
         { method: req.method, headers: req.headers, body: req },
         res,
-        { plugin: PLUGIN, port: halfPort, secret: SECRET, maxBodyBytes: 64 * MIB },
+        { plugin: PLUGIN, port: halfPort, secret: SECRET, maxBodyBytes },
         { type: 'admin' },
         req.url,
         { headersTimeoutMs, requestBodyIdleTimeoutMs: IDLE_MS },
@@ -124,11 +128,14 @@ before(async () => {
   relayUrl = `http://127.0.0.1:${await listen(relay)}`;
   slowRelay = relayWith(SLOW_HEADERS_MS);
   slowRelayUrl = `http://127.0.0.1:${await listen(slowRelay)}`;
+  smallRelay = relayWith(HEADERS_MS, SMALL_LIMIT);
+  smallRelayUrl = `http://127.0.0.1:${await listen(smallRelay)}`;
 });
 
 after(async () => {
   relay.close();
   slowRelay.close();
+  smallRelay.close();
   half.closeAllConnections();
   half.close();
   await rm(dir, { recursive: true, force: true });
@@ -187,6 +194,23 @@ async function pour(stream, total, chunkSize = 256 * 1024) {
   if (!stream.closed && !stream.destroyed) stream.end();
 }
 
+/**
+ * Write until the stream closes, and never end it: a client still sending
+ * when it is answered, so only the relay can close its stream. Stops after
+ * `cap` bytes (left unended) so a relay that never answers fails the test
+ * on its timeout, not the machine's memory.
+ */
+async function pourUntilClosed(stream, cap = 256 * MIB, chunkSize = 256 * 1024) {
+  for (let sent = 0; sent < cap && !stream.closed && !stream.destroyed; sent += chunkSize) {
+    if (!stream.write(Buffer.alloc(chunkSize, 'c'))) {
+      await new Promise((r) => {
+        stream.once('drain', r);
+        stream.once('close', r);
+      });
+    }
+  }
+}
+
 /** A plain request on the same session: it goes through. */
 async function stillCarries(session) {
   const next = await call(session, '/admin/echo', async (stream) => {
@@ -212,10 +236,28 @@ test('HTTP/2: a stalled body is answered 408, its stream closed, and the session
   }
 });
 
+test('HTTP/2: a body over the limit, still being sent, is answered 413, its stream closed, and the session carries the next request', async () => {
+  const session = http2.connect(smallRelayUrl);
+  try {
+    // No declared length: the forwarder counts what streams through and
+    // stops at the limit, while the client is still sending — it never
+    // ends the body, so the stream closes only if the relay closes it.
+    const large = await call(session, '/admin/echo', (stream) => pourUntilClosed(stream));
+    assert.equal(large.status, 413, large.body);
+    assert.match(large.body, /body limit/);
+    assert.equal(large.closed, true, 'the stream is closed after the answer');
+    await stillCarries(session);
+  } finally {
+    session.close();
+  }
+});
+
 test('HTTP/2: a half that never reads is answered 504, the stream closed, and the session carries the next request', async () => {
   const session = http2.connect(relayUrl);
   try {
-    const deaf = await call(session, '/admin/deaf', (stream) => pour(stream, 48 * MIB));
+    // The client is still sending when answered: only the relay can close
+    // its stream.
+    const deaf = await call(session, '/admin/deaf', (stream) => pourUntilClosed(stream));
     assert.equal(deaf.status, 504, deaf.body);
     assert.match(deaf.body, /did not read/);
     assert.equal(deaf.closed, true, 'the stream is closed after the answer');
