@@ -42,6 +42,7 @@
           "target": "host",
           "op": {
             "type": "exec",
+            "timeoutSeconds": 1800,
             "command": "npm install -g /tmp/create-lamaste.tgz"
           }
         },
@@ -51,6 +52,7 @@
           "target": "host",
           "op": {
             "type": "exec",
+            "timeoutSeconds": 1800,
             "command": "create-lamaste --dev --skip-harden --yes"
           }
         },
