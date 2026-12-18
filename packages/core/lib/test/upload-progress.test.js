@@ -113,6 +113,11 @@ test('a real socket: what the connection took rises while it stays full', async 
   // the client's body with backpressure, an HTTP/2 frame at a time — so it
   // sees progress long before the half has read everything buffered. Here
   // the first write is sent on its own, the second a tick later.
+  //
+  // How much the kernel takes before the half reads depends on the host's
+  // socket buffers (Node cannot set them on a TCP socket), so the first
+  // write is sized from the host: one more than the kernel takes unread,
+  // found by doubling.
   const net = await import('node:net');
   const http = await import('node:http');
   const MIB = 1024 * 1024;
@@ -125,13 +130,14 @@ test('a real socket: what the connection took rises while it stays full', async 
     accepted();
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  /** The half reads one more MiB, then stops again. */
+  /** The half reads one more bite (4 MiB), then stops again. */
+  const BITE = 4 * MIB;
   const readBite = () =>
     new Promise((resolve) => {
       let read = 0;
       const onData = (chunk) => {
         read += chunk.length;
-        if (read >= MIB) {
+        if (read >= BITE) {
           conn.pause();
           conn.off('data', onData);
           resolve();
@@ -156,30 +162,44 @@ test('a real socket: what the connection took rises while it stays full', async 
       req.socket.connecting ? req.socket.once('connect', resolve) : resolve(),
     );
     await pause(50);
-    const before = bytesTaken(req);
-    // One write in flight (16 MiB), then 64 MiB queued behind it — each
-    // more than the kernel's buffers take on loopback (Linux's defaults
-    // allow some 10 MiB between sender and receiver), so neither is taken
-    // before the half reads.
-    req.write(Buffer.alloc(16 * MIB, 'a'));
-    await pause(50);
-    req.write(Buffer.alloc(64 * MIB, 'b'));
+    // Blocks written in one tick go out as one socket write; they are all
+    // the same buffer, so a large write costs no memory.
+    const block = Buffer.alloc(16 * MIB, 'a');
+    const writeBlocks = (n) => {
+      for (let i = 0; i < n; i += 1) req.write(block);
+    };
+    let before = bytesTaken(req);
+    let blocks = 1;
+    for (;;) {
+      writeBlocks(blocks);
+      await pause(200);
+      if (bytesTaken(req) === before) break; // in flight: more than the kernel takes unread
+      // The kernel took all of it before the half read a byte: twice as large.
+      assert.ok(blocks < 32, `the kernel took ${blocks * 16} MiB unread`);
+      before = bytesTaken(req);
+      blocks *= 2;
+    }
+    // The first write in flight; queued behind it, one the kernel cannot
+    // take within the bite that completes the first (more than what it
+    // holds unread, plus two bites).
+    writeBlocks(2 * blocks + Math.ceil((2 * BITE) / block.length));
     await pause(50);
     assert.equal(req.writableNeedDrain, true, 'the connection is full');
     assert.equal(bytesTaken(req), before, 'nothing taken while the first write is in flight');
     // The half reads until the first write has all gone.
+    const size = blocks * 16 * MIB;
     let bites = 0;
     while (bytesTaken(req) === before) {
-      assert.ok(bites < 64, 'the first write never completed');
+      assert.ok(bites < size / BITE + 16, 'the first write never completed');
       await readBite();
       bites += 1;
       await pause(20);
     }
     // It rose by the whole first write — and the connection is still full:
     // no 'drain', which is why the watch goes by progress.
-    // (16 MiB and its chunked-encoding framing.)
+    // (The write and its chunked-encoding framing.)
     const taken = bytesTaken(req) - before;
-    assert.ok(taken >= 16 * MIB && taken < 16 * MIB + 64, `took ${taken}`);
+    assert.ok(taken >= size && taken < size + 64 * blocks, `took ${taken} of ${size}`);
     assert.equal(req.writableNeedDrain, true, 'still full after the half read');
   } finally {
     req.destroy();

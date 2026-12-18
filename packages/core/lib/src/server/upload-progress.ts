@@ -14,6 +14,13 @@
  * window in bursts larger than what is buffered); elsewhere — a tunnel
  * client's own channel window, other kernels' window updates — the
  * connection can take less than all of it.
+ *
+ * Progress shows in whole socket writes: a socket counts a write as taken
+ * only once all of it is, and the writes made in one tick (or queued
+ * behind one in flight) go out together as one. The forwarder pipes the
+ * body with backpressure, so its writes stay small; a change that buffered
+ * the upstream writes into large ones would hide a slow half's progress
+ * until each had all gone, and the watch would cut it off.
  */
 
 import type { EventEmitter } from 'node:events';
