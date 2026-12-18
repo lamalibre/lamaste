@@ -42,7 +42,7 @@
       "level": 2,
       "description": "Lamaste installed (create-lamaste completed)",
       "coordinated": false,
-      "sectionTimeoutSeconds": 3600
+      "sectionTimeoutSeconds": 5400
     },
     "installed-previous": {
       "level": 2,
