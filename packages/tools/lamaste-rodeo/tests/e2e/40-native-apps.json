@@ -1336,7 +1336,7 @@
         },
         {
           "id": "step-183",
-          "label": "The files in ${NATIVE_DIR}",
+          "label": "The files in ${NATIVE_DIR}: the association files, the redirect page, the discovery document and the host's record",
           "target": "local",
           "continueOnError": true,
           "op": {
@@ -1349,14 +1349,94 @@
               },
               "expected": {
                 "kind": "literal",
-                "value": "apple-app-site-association,assetlinks.json,redirect.html"
+                "value": "apple-app-site-association,assetlinks.json,native-host.json,oauth-protected-resource.json,redirect.html"
               },
-              "message": "The files in ${NATIVE_DIR}"
+              "message": "The files in ${NATIVE_DIR}: the association files, the redirect page, the discovery document and the host's record"
             }
           }
         },
         {
           "id": "step-184",
+          "label": "The host's vhost serves the discovery document",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "contains",
+              "actual": {
+                "kind": "var",
+                "name": "VHOST"
+              },
+              "substring": {
+                "kind": "literal",
+                "value": "location = /.well-known/oauth-protected-resource"
+              },
+              "message": "The host's vhost serves the discovery document"
+            }
+          }
+        },
+        {
+          "id": "step-185",
+          "label": "Set RESP",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "curl -sk --max-time 15 --resolve \"${FQDN}:443:127.0.0.1\" -o /dev/null -w '%{http_code}' \"https://${FQDN}/.well-known/oauth-protected-resource\" 2>/dev/null || echo \"000\""
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-186",
+          "label": "…without a session",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "var",
+                "name": "RESP"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "200"
+              },
+              "message": "…without a session"
+            }
+          }
+        },
+        {
+          "id": "step-187",
+          "label": "The host's record is named by no location: it is never served",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_contains",
+              "actual": {
+                "kind": "var",
+                "name": "VHOST"
+              },
+              "substring": {
+                "kind": "literal",
+                "value": "native-host.json"
+              },
+              "message": "The host's record is named by no location: it is never served"
+            }
+          }
+        },
+        {
+          "id": "step-188",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -1373,7 +1453,7 @@
           ]
         },
         {
-          "id": "step-185",
+          "id": "step-189",
           "label": "Apple's file served without a session",
           "target": "local",
           "continueOnError": true,
@@ -1394,7 +1474,7 @@
           }
         },
         {
-          "id": "step-186",
+          "id": "step-190",
           "label": "…the app, claiming the redirect path only",
           "target": "local",
           "continueOnError": true,
@@ -1416,7 +1496,7 @@
           }
         },
         {
-          "id": "step-187",
+          "id": "step-191",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -1433,7 +1513,7 @@
           ]
         },
         {
-          "id": "step-188",
+          "id": "step-192",
           "label": "The redirect page served without a session",
           "target": "local",
           "continueOnError": true,
@@ -1454,7 +1534,7 @@
           }
         },
         {
-          "id": "step-189",
+          "id": "step-193",
           "label": "…its query in no nginx log",
           "target": "local",
           "continueOnError": true,
@@ -1475,14 +1555,14 @@
           }
         }
       ],
-      "bash": "log_section \"Authelia's client, Gatekeeper's projection, the vhosts and the files\"\n\nif wait_for 90 client_rendered; then\n  log_pass \"Authelia's configuration holds ${CLIENT}\"\nelse\n  log_fail \"Authelia's configuration does not hold ${CLIENT}\"\nfi\nlocal_wait_authelia \"${DOMAIN}\"\nRENDERED=$(rendered_client)\nassert_json_field \"$RENDERED\" '\"\\(.public) \\(.token_endpoint_auth_method) \\(.require_pkce) \\(.pkce_challenge_method)\"' \"true none true S256\" \"Public, no client authentication, PKCE required, S256 only\" || true\nassert_json_field \"$RENDERED\" '\"\\(.grant_types | sort | join(\",\")) \\(.response_types | join(\",\")) \\(.scopes | sort | join(\",\"))\"' \"authorization_code,refresh_token code offline_access,openid,profile\" \"authorization_code + refresh_token, code, offline_access\" || true\nassert_json_field \"$RENDERED\" '\"\\(.audience | join(\",\")) \\(.requested_audience_mode) \\(.access_token_signed_response_alg) \\(.consent_mode)\"' \"https://${FQDN} implicit RS256 explicit\" \"The host's audience granted implicitly, RS256 JWTs, consent asked\" || true\nCONFIG=$(bash -c \"${AUTHELIA_CONFIG_JSON}\" 2>/dev/null || echo '{}')\nassert_json_field \"$CONFIG\" \".identity_providers.oidc.lifespans.custom[\\\"$(json_get \"$RENDERED\" '.lifespan')\\\"] | \\\"\\(.access_token) \\(.refresh_token)\\\"\" \"15 minutes 20 days\" \"Its lifespans: access tokens 15 minutes, refresh tokens the idle lifetime (20 days)\" || true\nassert_json_field \"$CONFIG\" \".identity_providers.oidc.claims_policies[\\\"$(json_get \"$RENDERED\" '.claims_policy')\\\"].access_token | join(\\\",\\\")\" \"preferred_username\" \"Its claims policy puts preferred_username in the access token\" || true\nassert_json_field \"$CONFIG\" \".identity_providers.oidc.authorization_policies[\\\"$(json_get \"$RENDERED\" '.authorization_policy')\\\"] | \\\"\\(.default_policy) \\([.rules[].policy] | unique | join(\\\",\\\"))\\\"\" \"deny two_factor\" \"Its authorization policy: two factors, everyone else denied\" || true\nDISCOVERY=$(curl -sk --max-time 15 --resolve \"auth.${DOMAIN}:443:127.0.0.1\" \"https://auth.${DOMAIN}/.well-known/openid-configuration\" 2>/dev/null || echo '{}')\nassert_json_field \"$DISCOVERY\" '\"\\(.code_challenge_methods_supported | join(\",\")) \\(.token_endpoint)\"' \"S256 https://auth.${DOMAIN}/api/oidc/token\" \"Discovery: S256 only, the standard token endpoint\" || true\n\nassert_json_field \"$(cat \"${STATE_DIR}/native-apps.json\" 2>/dev/null || echo '{}')\" \"[.clients[]? | select(.clientId == \\\"${CLIENT}\\\") | .fqdn] | join(\\\",\\\")\" \"${FQDN}\" \"Gatekeeper's projection native-apps.json names the client and its host\" || true\nassert_eq \"$(stat -c '%a' \"${STATE_DIR}/native-apps.json\" 2>/dev/null || echo \"-\")\" \"600\" \"…0600\" || true\n\nAUTH_VHOST=$(vhost_available auth \"${DOMAIN}\")\nassert_contains \"$(cat \"${AUTH_VHOST}\" 2>/dev/null)\" \"location = /api/oidc/token\" \"The auth vhost sends /api/oidc/token to the broker\" || true\nassert_contains \"$(cat \"${AUTH_VHOST}\" 2>/dev/null)\" \"proxy_pass http://127.0.0.1:3100/api/native-apps/oauth/revocation\" \"…and /api/oidc/revocation\" || true\nHOST_VHOST=$(vhost_available app \"${FQDN}\")\nhost_vhost_native() { grep -qF \"location = ${REDIRECT}\" \"${HOST_VHOST}\" 2>/dev/null; }\nif wait_for 60 host_vhost_native; then\n  log_pass \"The host's vhost was rewritten for the client\"\nelse\n  log_fail \"The host's vhost (${HOST_VHOST}) has no native locations\"\nfi\nVHOST=$(cat \"${HOST_VHOST}\" 2>/dev/null || echo \"\")\nassert_contains \"$VHOST\" \"location = /.well-known/apple-app-site-association\" \"The host's vhost serves Apple's association file\" || true\nassert_contains \"$VHOST\" \"location = /.well-known/assetlinks.json\" \"…and Android's\" || true\nassert_contains \"$VHOST\" \"location = ${REDIRECT}\" \"…and the redirect path\" || true\nassert_contains \"$VHOST\" \"access_log off\" \"…kept out of the access log\" || true\nassert_contains \"$VHOST\" 'proxy_set_header Authorization \"\";' \"…and never passes Authorization to the tunnel's backend\" || true\nassert_eq \"$(nginx -t > /dev/null 2>&1 && echo ok || echo failed)\" \"ok\" \"nginx -t accepts the vhosts lamaste-priv wrote\" || true\nassert_eq \"$(find \"${NATIVE_DIR}\" -mindepth 1 -maxdepth 1 -printf '%f\\n' 2>/dev/null | sort | paste -sd, -)\" \"apple-app-site-association,assetlinks.json,redirect.html\" \"The files in ${NATIVE_DIR}\" || true\n\nRESP=$(curl -sk --max-time 15 --resolve \"${FQDN}:443:127.0.0.1\" -D - -w '\\n%{http_code}' \"https://${FQDN}/.well-known/apple-app-site-association\" 2>/dev/null || echo \"000\")\nassert_eq \"$(status_of \"$RESP\")\" \"200\" \"Apple's file served without a session\" || true\nassert_json_field \"$(printf '%s\\n' \"$RESP\" | sed '$d' | tr -d '\\r' | awk 'f; /^$/ {f = 1}')\" '\"\\(.applinks.details[0].appIDs | join(\",\")) \\([.applinks.details[0].components[].\"/\"] | join(\",\"))\"' \"${IOS_TEAM}.${IOS_BUNDLE} ${REDIRECT}\" \"…the app, claiming the redirect path only\" || true\nRESP=$(curl -sk --max-time 15 --resolve \"${FQDN}:443:127.0.0.1\" -o /dev/null -w '%{http_code}' \"https://${FQDN}${REDIRECT}?code=${MARK}\" 2>/dev/null || echo \"000\")\nassert_eq \"$RESP\" \"200\" \"The redirect page served without a session\" || true\nassert_eq \"$(grep -rcF \"${MARK}\" /var/log/nginx/ 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}')\" \"0\" \"…its query in no nginx log\" || true\n\n# ===========================================================================\n# 4. The broker\n# ==========================================================================="
+      "bash": "log_section \"Authelia's client, Gatekeeper's projection, the vhosts and the files\"\n\nif wait_for 90 client_rendered; then\n  log_pass \"Authelia's configuration holds ${CLIENT}\"\nelse\n  log_fail \"Authelia's configuration does not hold ${CLIENT}\"\nfi\nlocal_wait_authelia \"${DOMAIN}\"\nRENDERED=$(rendered_client)\nassert_json_field \"$RENDERED\" '\"\\(.public) \\(.token_endpoint_auth_method) \\(.require_pkce) \\(.pkce_challenge_method)\"' \"true none true S256\" \"Public, no client authentication, PKCE required, S256 only\" || true\nassert_json_field \"$RENDERED\" '\"\\(.grant_types | sort | join(\",\")) \\(.response_types | join(\",\")) \\(.scopes | sort | join(\",\"))\"' \"authorization_code,refresh_token code offline_access,openid,profile\" \"authorization_code + refresh_token, code, offline_access\" || true\nassert_json_field \"$RENDERED\" '\"\\(.audience | join(\",\")) \\(.requested_audience_mode) \\(.access_token_signed_response_alg) \\(.consent_mode)\"' \"https://${FQDN} implicit RS256 explicit\" \"The host's audience granted implicitly, RS256 JWTs, consent asked\" || true\nCONFIG=$(bash -c \"${AUTHELIA_CONFIG_JSON}\" 2>/dev/null || echo '{}')\nassert_json_field \"$CONFIG\" \".identity_providers.oidc.lifespans.custom[\\\"$(json_get \"$RENDERED\" '.lifespan')\\\"] | \\\"\\(.access_token) \\(.refresh_token)\\\"\" \"15 minutes 20 days\" \"Its lifespans: access tokens 15 minutes, refresh tokens the idle lifetime (20 days)\" || true\nassert_json_field \"$CONFIG\" \".identity_providers.oidc.claims_policies[\\\"$(json_get \"$RENDERED\" '.claims_policy')\\\"].access_token | join(\\\",\\\")\" \"preferred_username\" \"Its claims policy puts preferred_username in the access token\" || true\nassert_json_field \"$CONFIG\" \".identity_providers.oidc.authorization_policies[\\\"$(json_get \"$RENDERED\" '.authorization_policy')\\\"] | \\\"\\(.default_policy) \\([.rules[].policy] | unique | join(\\\",\\\"))\\\"\" \"deny two_factor\" \"Its authorization policy: two factors, everyone else denied\" || true\nDISCOVERY=$(curl -sk --max-time 15 --resolve \"auth.${DOMAIN}:443:127.0.0.1\" \"https://auth.${DOMAIN}/.well-known/openid-configuration\" 2>/dev/null || echo '{}')\nassert_json_field \"$DISCOVERY\" '\"\\(.code_challenge_methods_supported | join(\",\")) \\(.token_endpoint)\"' \"S256 https://auth.${DOMAIN}/api/oidc/token\" \"Discovery: S256 only, the standard token endpoint\" || true\n\nassert_json_field \"$(cat \"${STATE_DIR}/native-apps.json\" 2>/dev/null || echo '{}')\" \"[.clients[]? | select(.clientId == \\\"${CLIENT}\\\") | .fqdn] | join(\\\",\\\")\" \"${FQDN}\" \"Gatekeeper's projection native-apps.json names the client and its host\" || true\nassert_eq \"$(stat -c '%a' \"${STATE_DIR}/native-apps.json\" 2>/dev/null || echo \"-\")\" \"600\" \"…0600\" || true\n\nAUTH_VHOST=$(vhost_available auth \"${DOMAIN}\")\nassert_contains \"$(cat \"${AUTH_VHOST}\" 2>/dev/null)\" \"location = /api/oidc/token\" \"The auth vhost sends /api/oidc/token to the broker\" || true\nassert_contains \"$(cat \"${AUTH_VHOST}\" 2>/dev/null)\" \"proxy_pass http://127.0.0.1:3100/api/native-apps/oauth/revocation\" \"…and /api/oidc/revocation\" || true\nHOST_VHOST=$(vhost_available app \"${FQDN}\")\nhost_vhost_native() { grep -qF \"location = ${REDIRECT}\" \"${HOST_VHOST}\" 2>/dev/null; }\nif wait_for 60 host_vhost_native; then\n  log_pass \"The host's vhost was rewritten for the client\"\nelse\n  log_fail \"The host's vhost (${HOST_VHOST}) has no native locations\"\nfi\nVHOST=$(cat \"${HOST_VHOST}\" 2>/dev/null || echo \"\")\nassert_contains \"$VHOST\" \"location = /.well-known/apple-app-site-association\" \"The host's vhost serves Apple's association file\" || true\nassert_contains \"$VHOST\" \"location = /.well-known/assetlinks.json\" \"…and Android's\" || true\nassert_contains \"$VHOST\" \"location = ${REDIRECT}\" \"…and the redirect path\" || true\nassert_contains \"$VHOST\" \"access_log off\" \"…kept out of the access log\" || true\nassert_contains \"$VHOST\" 'proxy_set_header Authorization \"\";' \"…and never passes Authorization to the tunnel's backend\" || true\nassert_eq \"$(nginx -t > /dev/null 2>&1 && echo ok || echo failed)\" \"ok\" \"nginx -t accepts the vhosts lamaste-priv wrote\" || true\nassert_eq \"$(find \"${NATIVE_DIR}\" -mindepth 1 -maxdepth 1 -printf '%f\\n' 2>/dev/null | sort | paste -sd, -)\" \"apple-app-site-association,assetlinks.json,native-host.json,oauth-protected-resource.json,redirect.html\" \"The files in ${NATIVE_DIR}: the association files, the redirect page, the discovery document and the host's record\" || true\nassert_contains \"$VHOST\" \"location = /.well-known/oauth-protected-resource\" \"The host's vhost serves the discovery document\" || true\nRESP=$(curl -sk --max-time 15 --resolve \"${FQDN}:443:127.0.0.1\" -o /dev/null -w '%{http_code}' \"https://${FQDN}/.well-known/oauth-protected-resource\" 2>/dev/null || echo \"000\")\nassert_eq \"$RESP\" \"200\" \"…without a session\" || true\nassert_not_contains \"$VHOST\" \"native-host.json\" \"The host's record is named by no location: it is never served\" || true\n\nRESP=$(curl -sk --max-time 15 --resolve \"${FQDN}:443:127.0.0.1\" -D - -w '\\n%{http_code}' \"https://${FQDN}/.well-known/apple-app-site-association\" 2>/dev/null || echo \"000\")\nassert_eq \"$(status_of \"$RESP\")\" \"200\" \"Apple's file served without a session\" || true\nassert_json_field \"$(printf '%s\\n' \"$RESP\" | sed '$d' | tr -d '\\r' | awk 'f; /^$/ {f = 1}')\" '\"\\(.applinks.details[0].appIDs | join(\",\")) \\([.applinks.details[0].components[].\"/\"] | join(\",\"))\"' \"${IOS_TEAM}.${IOS_BUNDLE} ${REDIRECT}\" \"…the app, claiming the redirect path only\" || true\nRESP=$(curl -sk --max-time 15 --resolve \"${FQDN}:443:127.0.0.1\" -o /dev/null -w '%{http_code}' \"https://${FQDN}${REDIRECT}?code=${MARK}\" 2>/dev/null || echo \"000\")\nassert_eq \"$RESP\" \"200\" \"The redirect page served without a session\" || true\nassert_eq \"$(grep -rcF \"${MARK}\" /var/log/nginx/ 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}')\" \"0\" \"…its query in no nginx log\" || true\n\n# ===========================================================================\n# 4. The broker\n# ==========================================================================="
     },
     {
       "id": "the-token-broker",
       "label": "The token broker",
       "steps": [
         {
-          "id": "step-190",
+          "id": "step-194",
           "label": "Basic client authentication naming the native client: 401 invalid_client",
           "target": "local",
           "continueOnError": true,
@@ -1503,7 +1583,7 @@
           }
         },
         {
-          "id": "step-191",
+          "id": "step-195",
           "label": "A code for a native id that is not registered: 401 invalid_client, never forwarded",
           "target": "local",
           "continueOnError": true,
@@ -1524,7 +1604,7 @@
           }
         },
         {
-          "id": "step-192",
+          "id": "step-196",
           "label": "An unknown refresh token: 400 invalid_grant",
           "target": "local",
           "continueOnError": true,
@@ -1545,7 +1625,7 @@
           }
         },
         {
-          "id": "step-193",
+          "id": "step-197",
           "label": "A grant a native client never uses: 400 unsupported_grant_type",
           "target": "local",
           "continueOnError": true,
@@ -1566,7 +1646,7 @@
           }
         },
         {
-          "id": "step-194",
+          "id": "step-198",
           "label": "Revoking an unknown token: 200 (RFC 7009)",
           "target": "local",
           "continueOnError": true,
@@ -1587,7 +1667,7 @@
           }
         },
         {
-          "id": "step-195",
+          "id": "step-199",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -1604,7 +1684,7 @@
           ]
         },
         {
-          "id": "step-196",
+          "id": "step-200",
           "label": "A confidential client with a wrong secret: 401 invalid_client…",
           "target": "local",
           "continueOnError": true,
@@ -1625,7 +1705,7 @@
           }
         },
         {
-          "id": "step-197",
+          "id": "step-201",
           "label": "…Authelia's own answer, passed through",
           "target": "local",
           "continueOnError": true,
@@ -1646,7 +1726,7 @@
           }
         },
         {
-          "id": "step-198",
+          "id": "step-202",
           "label": "A multipart refresh for the native client: 400 invalid_request, never forwarded",
           "target": "local",
           "continueOnError": true,
@@ -1667,7 +1747,7 @@
           }
         },
         {
-          "id": "step-199",
+          "id": "step-203",
           "label": "A multipart request of another client: 400 invalid_request too",
           "target": "local",
           "continueOnError": true,
@@ -1688,7 +1768,7 @@
           }
         },
         {
-          "id": "step-200",
+          "id": "step-204",
           "label": "A text/plain body: 400 invalid_request",
           "target": "local",
           "continueOnError": true,
@@ -1705,82 +1785,6 @@
                 "value": "400 invalid_request"
               },
               "message": "A text/plain body: 400 invalid_request"
-            }
-          }
-        },
-        {
-          "id": "step-201",
-          "label": "Set RESP",
-          "target": "local",
-          "op": {
-            "type": "exec",
-            "command": "call PATCH \"tunnels/${TUNNEL_ID}\" '{\"accessMode\":\"public\"}'"
-          },
-          "capture": [
-            {
-              "variable": "RESP",
-              "from": {
-                "kind": "body"
-              }
-            }
-          ]
-        },
-        {
-          "id": "step-202",
-          "label": "Making the bound host's tunnel public: 409 user_surface_conflict",
-          "target": "local",
-          "continueOnError": true,
-          "op": {
-            "type": "assert",
-            "check": {
-              "kind": "eq",
-              "actual": {
-                "kind": "expr",
-                "template": "$(status_of \"$RESP\") $(json_get \"$(body_of \"$RESP\")\" '.code')"
-              },
-              "expected": {
-                "kind": "literal",
-                "value": "409 user_surface_conflict"
-              },
-              "message": "Making the bound host's tunnel public: 409 user_surface_conflict"
-            }
-          }
-        },
-        {
-          "id": "step-203",
-          "label": "Set RESP",
-          "target": "local",
-          "op": {
-            "type": "exec",
-            "command": "call DELETE \"tunnels/${TUNNEL_ID}/user-surface/${PLUGIN}\""
-          },
-          "capture": [
-            {
-              "variable": "RESP",
-              "from": {
-                "kind": "body"
-              }
-            }
-          ]
-        },
-        {
-          "id": "step-204",
-          "label": "${PLUGIN}'s user surface unbound from it",
-          "target": "local",
-          "continueOnError": true,
-          "op": {
-            "type": "assert",
-            "check": {
-              "kind": "eq",
-              "actual": {
-                "kind": "expr",
-                "template": "$(status_of \"$RESP\")"
-              },
-              "expected": {
-                "kind": "literal",
-                "value": "200"
-              },
-              "message": "${PLUGIN}'s user surface unbound from it"
             }
           }
         },
@@ -1803,6 +1807,82 @@
         },
         {
           "id": "step-206",
+          "label": "Making the bound host's tunnel public: 409 user_surface_conflict",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(status_of \"$RESP\") $(json_get \"$(body_of \"$RESP\")\" '.code')"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "409 user_surface_conflict"
+              },
+              "message": "Making the bound host's tunnel public: 409 user_surface_conflict"
+            }
+          }
+        },
+        {
+          "id": "step-207",
+          "label": "Set RESP",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "call DELETE \"tunnels/${TUNNEL_ID}/user-surface/${PLUGIN}\""
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-208",
+          "label": "${PLUGIN}'s user surface unbound from it",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(status_of \"$RESP\")"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "200"
+              },
+              "message": "${PLUGIN}'s user surface unbound from it"
+            }
+          }
+        },
+        {
+          "id": "step-209",
+          "label": "Set RESP",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "call PATCH \"tunnels/${TUNNEL_ID}\" '{\"accessMode\":\"public\"}'"
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-210",
           "label": "…unbound, while it has a native client: 409 native_client_conflict",
           "target": "local",
           "continueOnError": true,
@@ -1823,7 +1903,7 @@
           }
         },
         {
-          "id": "step-207",
+          "id": "step-211",
           "label": "…the tunnel stays authenticated",
           "target": "local",
           "continueOnError": true,
@@ -1844,7 +1924,7 @@
           }
         },
         {
-          "id": "step-208",
+          "id": "step-212",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -1861,7 +1941,7 @@
           ]
         },
         {
-          "id": "step-209",
+          "id": "step-213",
           "label": "${PLUGIN}'s user surface bound again",
           "target": "local",
           "continueOnError": true,
@@ -1889,7 +1969,7 @@
       "label": "lamaste-server native-apps",
       "steps": [
         {
-          "id": "step-210",
+          "id": "step-214",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -1906,7 +1986,7 @@
           ]
         },
         {
-          "id": "step-212",
+          "id": "step-216",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -1923,7 +2003,7 @@
           ]
         },
         {
-          "id": "step-213",
+          "id": "step-217",
           "label": "native-apps update --access-minutes 10",
           "target": "local",
           "continueOnError": true,
@@ -1945,7 +2025,7 @@
           }
         },
         {
-          "id": "step-214",
+          "id": "step-218",
           "label": "…Authelia's lifespan follows: 10 minutes",
           "target": "local",
           "op": {
@@ -1955,7 +2035,7 @@
           }
         },
         {
-          "id": "step-215",
+          "id": "step-219",
           "label": "Authelia's lifespan did not follow the update",
           "target": "local",
           "op": {
@@ -1965,7 +2045,7 @@
           }
         },
         {
-          "id": "step-216",
+          "id": "step-220",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -1982,7 +2062,7 @@
           ]
         },
         {
-          "id": "step-217",
+          "id": "step-221",
           "label": "native-apps grants --json: none yet",
           "target": "local",
           "continueOnError": true,
@@ -2004,7 +2084,7 @@
           }
         },
         {
-          "id": "step-218",
+          "id": "step-222",
           "label": "GET /api/users",
           "target": "host",
           "op": {
@@ -2023,7 +2103,7 @@
           ]
         },
         {
-          "id": "step-219",
+          "id": "step-223",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2040,7 +2120,7 @@
           ]
         },
         {
-          "id": "step-220",
+          "id": "step-224",
           "label": "users native-grants ${FIRST_USER} --json: a list",
           "target": "local",
           "continueOnError": true,
@@ -2062,7 +2142,7 @@
           }
         },
         {
-          "id": "step-221",
+          "id": "step-225",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2079,7 +2159,7 @@
           ]
         },
         {
-          "id": "step-222",
+          "id": "step-226",
           "label": "native-apps disable",
           "target": "local",
           "continueOnError": true,
@@ -2101,7 +2181,7 @@
           }
         },
         {
-          "id": "step-223",
+          "id": "step-227",
           "label": "…Authelia's configuration no longer holds it",
           "target": "local",
           "op": {
@@ -2111,7 +2191,7 @@
           }
         },
         {
-          "id": "step-224",
+          "id": "step-228",
           "label": "A disabled client is still in Authelia's configuration",
           "target": "local",
           "op": {
@@ -2121,7 +2201,7 @@
           }
         },
         {
-          "id": "step-225",
+          "id": "step-229",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2138,7 +2218,7 @@
           ]
         },
         {
-          "id": "step-226",
+          "id": "step-230",
           "label": "native-apps enable",
           "target": "local",
           "continueOnError": true,
@@ -2160,7 +2240,7 @@
           }
         },
         {
-          "id": "step-227",
+          "id": "step-231",
           "label": "…rendered again",
           "target": "local",
           "op": {
@@ -2170,7 +2250,7 @@
           }
         },
         {
-          "id": "step-228",
+          "id": "step-232",
           "label": "The enabled client is not rendered",
           "target": "local",
           "op": {
@@ -2180,7 +2260,7 @@
           }
         },
         {
-          "id": "step-229",
+          "id": "step-233",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2197,7 +2277,7 @@
           ]
         },
         {
-          "id": "step-230",
+          "id": "step-234",
           "label": "native-apps delete --yes",
           "target": "local",
           "continueOnError": true,
@@ -2219,7 +2299,7 @@
           }
         },
         {
-          "id": "step-231",
+          "id": "step-235",
           "label": "…gone from Authelia's configuration",
           "target": "local",
           "op": {
@@ -2229,7 +2309,7 @@
           }
         },
         {
-          "id": "step-232",
+          "id": "step-236",
           "label": "A deleted client is still in Authelia's configuration",
           "target": "local",
           "op": {
@@ -2239,7 +2319,7 @@
           }
         },
         {
-          "id": "step-233",
+          "id": "step-237",
           "label": "…its files are gone",
           "target": "local",
           "continueOnError": true,
@@ -2260,7 +2340,7 @@
           }
         },
         {
-          "id": "step-235",
+          "id": "step-239",
           "label": "…the host's vhost no longer serves its redirect path",
           "target": "local",
           "op": {
@@ -2270,7 +2350,7 @@
           }
         },
         {
-          "id": "step-236",
+          "id": "step-240",
           "label": "The host's vhost still serves the deleted client's redirect path",
           "target": "local",
           "op": {
