@@ -688,6 +688,9 @@ export function createPeerGateway(
           ...(opts.bodyIdleTimeoutMs !== undefined
             ? { bodyIdleTimeoutMs: opts.bodyIdleTimeoutMs }
             : {}),
+          ...(opts.requestBodyIdleTimeoutMs !== undefined
+            ? { requestBodyIdleTimeoutMs: opts.requestBodyIdleTimeoutMs }
+            : {}),
           ...(opts.connectTimeoutMs !== undefined
             ? { connectTimeoutMs: opts.connectTimeoutMs }
             : {}),

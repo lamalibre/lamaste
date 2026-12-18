@@ -447,6 +447,21 @@ RESP=$(visit "${JAR_VIEWER}" -X POST -H "Origin: ${ORIGIN}" -H 'Content-Type: ap
 assert_eq "$(visit_status "$RESP")" "200" "POST from the bound host's Origin: forwarded" || true
 assert_json_field "$(visit_body "$RESP")" '"\(.method) \(.origin) \(.bytes)"' "POST ${ORIGIN} ${#BODY}" "…the agent half got the POST, its Origin and all ${#BODY} bytes" || true
 
+# An upload slower than the relay assertion lives (60 s + 5 s skew): nginx
+# streams the request to the panel (proxy_request_buffering off), which
+# checks the assertion when the headers arrive — the body follows as it
+# comes. 1 MiB at 12 KiB/s takes about 85 s; while nginx buffered the body
+# first, the panel saw an expired assertion and answered 401.
+SLOW_BYTES=1048576
+visitor_exec "head -c ${SLOW_BYTES} /dev/zero > /tmp/e2e-40-slow.bin" > /dev/null 2>&1 || true
+SLOW_START=$(date +%s)
+RESP=$(visitor_exec "curl -sk --max-time 180 --limit-rate 12k -D - -w '\n%{http_code}' -b $(printf %q "${JAR_VIEWER}") $(q -X POST -H "Origin: ${ORIGIN}" -H 'Content-Type: application/octet-stream' --data-binary @/tmp/e2e-40-slow.bin "https://${FQDN}${APP}/echo") || true" 2>/dev/null || echo "000")
+SLOW_SECONDS=$(( $(date +%s) - SLOW_START ))
+visitor_exec "rm -f /tmp/e2e-40-slow.bin" > /dev/null 2>&1 || true
+assert_eq "$([ "${SLOW_SECONDS}" -gt 65 ] && echo slower || echo "faster (${SLOW_SECONDS} s)")" "slower" "The slow upload took longer than the assertion lives (${SLOW_SECONDS} s > 65 s)" || true
+assert_eq "$(visit_status "$RESP")" "200" "An upload slower than the assertion lives is forwarded: 200, not 401" || true
+assert_json_field "$(visit_body "$RESP")" '.bytes' "${SLOW_BYTES}" "…the agent half got all ${SLOW_BYTES} bytes" || true
+
 RESP=$(visit "${JAR_VIEWER}" -H 'X-Lamalibre-Relay-Assertion: e2e.forged' -H 'Remote-User: admin' -H 'X-Lamalibre-Caller: e2e.forged' -H 'X-E2E-Marker: e2e-40-marker' "https://${FQDN}${APP}/echo")
 assert_eq "$(visit_status "$RESP")" "200" "Sent with its own X-Lamalibre-Relay-Assertion, Remote-User and X-Lamalibre-Caller: 200" || true
 ECHO=$(visit_body "$RESP")

@@ -594,13 +594,25 @@ const relayNonces = new NonceStore();
 /** The verification key of the relay signing key, by key id (the current key only). */
 const verifyKeys = new Map();
 
+/** @type {{ current(): Promise<{ kid: string, privateKey: import('node:crypto').KeyObject } | null> } | null} */
+let relaySignerForTests = null;
+/**
+ * Tests only: the signer whose key the panel verifies relay assertions with
+ * (null restores the relay's own). The relay's own signer creates a missing
+ * key, so only a stand-in can answer none.
+ */
+export function setRelaySignerForTests(signer) {
+  relaySignerForTests = signer;
+  verifyKeys.clear();
+}
+
 /**
  * The keys a relay assertion for the panel verifies with: the public half of
  * the relay signing key — the file Gatekeeper signs with — re-read when it
  * changes. Null when there is none; throws when it is unusable.
  */
 async function panelVerifyKeys() {
-  const key = await relaySigner.current();
+  const key = await (relaySignerForTests ?? relaySigner).current();
   if (!key) return null;
   if (!verifyKeys.has(key.kid)) {
     verifyKeys.clear();
@@ -634,9 +646,12 @@ export async function verifyUserSurfaceRelay(request) {
       { err: err instanceof Error ? err.message : String(err) },
       'Relay signing key unusable — user-surface requests are refused',
     );
-    return { ok: false, reason: 'relay_key_unusable' };
+    return { ok: false, reason: 'relay_key_unusable', unavailable: true };
   }
-  if (!keys) return { ok: false, reason: 'relay_key_missing' };
+  if (!keys) {
+    request.log.error('Relay signing key missing — user-surface requests are refused');
+    return { ok: false, reason: 'relay_key_missing', unavailable: true };
+  }
   const header = request.headers[RELAY_ASSERTION_HEADER];
   const result = verifyRelayAssertion(typeof header === 'string' ? header : undefined, {
     keys,
@@ -647,6 +662,25 @@ export async function verifyUserSurfaceRelay(request) {
     nonces: relayNonces,
   });
   if (!result.ok) {
+    // An assertion signed with a key the panel does not hold: Gatekeeper and
+    // the panel read the relay's key out of step (a key file replaced) — the
+    // relay's fault, which lasts until it is fixed, never the caller's.
+    if (result.reason === 'unknown_key') {
+      request.log.warn(
+        { reason: result.reason },
+        'User-surface assertion signed with a key the panel does not hold',
+      );
+      return { ok: false, reason: result.reason, unavailable: true };
+    }
+    // Every other fault (missing, malformed, bad signature, another
+    // request's, expired, replayed): Gatekeeper signs the assertion when
+    // nginx has the request's headers, and nginx passes them on at once
+    // (`proxy_request_buffering off` — the body follows as it arrives), so
+    // the panel checks it within moments of its signing however slow an
+    // upload is; nginx never sends a request twice. Such a request did not
+    // come the way the relay sends one. 401 `unauthenticated`, no
+    // challenge: its credential (session or bearer token) was Gatekeeper's
+    // to check and is not passed here — nothing this listener could ask for.
     request.log.info({ reason: result.reason }, 'User-surface request without a valid assertion');
     return { ok: false, reason: result.reason };
   }

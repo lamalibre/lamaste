@@ -107,6 +107,7 @@ import {
   USER_SURFACE_MAX_RESPONSE_SECONDS,
   USER_SURFACE_MAX_IN_FLIGHT,
   USER_SURFACE_IN_FLIGHT_RETRY_AFTER_SECONDS,
+  USER_SURFACE_RETRY_AFTER_SECONDS,
   isUserSurfaceUrl,
   routerSegment,
   userSurfaceApiPath,
@@ -509,10 +510,16 @@ export interface UserSurfaceOptions extends AgentForwardTimeouts {
  *    a script or style source' }`;
  * 2. the relay assertion must verify and be bound to the URL's route —
  *    else 401 `{ error: 'unauthenticated' }`, JSON (no redirect for an
- *    XHR), before anything is looked up;
+ *    XHR), without `WWW-Authenticate` (no credential this listener could
+ *    challenge), before anything is looked up — unless the relay itself
+ *    cannot check it (`unavailable`: its key missing or unusable, an
+ *    assertion under a key the panel does not hold), which is 503 `{
+ *    error: 'The plugin is not available right now' }` with `Retry-After`
+ *    ({@link USER_SURFACE_RETRY_AFTER_SECONDS}): the relay's fault, so
+ *    neither an app's token nor a browser's session is given up;
  * 3. the route must have a user surface (`resolveTarget`) — else 404 — and
  *    its plugin be available (enabled, hosted, its hosting not down) —
- *    else 503;
+ *    else 503 with `Retry-After`;
  * 4. a request that may change something must carry `Origin` equal to the
  *    bound host's origin — else 403 `{ error: 'cross-origin request
  *    refused' }` (CSRF: the session cookie travels with any cross-site
@@ -522,9 +529,10 @@ export interface UserSurfaceOptions extends AgentForwardTimeouts {
  *    'invalid_token' }` with `WWW-Authenticate` (core
  *    `nativeBearerChallenge`: the host's metadata when it serves a native
  *    client, as nginx's own 401 names it), one whose route or client
- *    is not served for now 503;
+ *    is not served for now 503 with `Retry-After`;
  * 5. the directory must know the user for this plugin
- *    (`resolveUserCaller`) — else its 403, 404 or 503;
+ *    (`resolveUserCaller`) — else its 403, 404 or 503 (the plugin not yet
+ *    ready for its users; with `Retry-After`);
  * 6. the request is forwarded to `/app/<rest>` with the `user` caller,
  *    through the plugin's request hooks — the admin forwarder's pipeline:
  *    credentials, Lamaste's headers and method/URL overrides stripped (the
@@ -582,7 +590,10 @@ export async function userSurfacePlugin(
     }
     const relay = await opts.verifyRelay(request);
     if (!relay.ok && relay.unavailable === true) {
-      return reply.code(503).send({ error: 'The plugin is not available right now' });
+      return reply
+        .code(503)
+        .header('retry-after', String(USER_SURFACE_RETRY_AFTER_SECONDS))
+        .send({ error: 'The plugin is not available right now' });
     }
     if (!relay.ok && relay.invalidToken === true) {
       let challenge: string;
@@ -610,7 +621,10 @@ export async function userSurfacePlugin(
       return reply.code(404).send({ error: 'Not found' });
     }
     if ('kind' in target) {
-      return reply.code(503).send({ error: 'The plugin is not available right now' });
+      return reply
+        .code(503)
+        .header('retry-after', String(USER_SURFACE_RETRY_AFTER_SECONDS))
+        .send({ error: 'The plugin is not available right now' });
     }
 
     const method = request.method.toUpperCase();
@@ -626,6 +640,9 @@ export async function userSurfacePlugin(
 
     const resolution = await opts.resolveUserCaller(route, relay.username);
     if (!resolution.ok) {
+      if (resolution.status === 503) {
+        reply.header('retry-after', String(USER_SURFACE_RETRY_AFTER_SECONDS));
+      }
       return reply.code(resolution.status).send({ error: resolution.error });
     }
     // The assertion carries exactly what is checked here: a valid user

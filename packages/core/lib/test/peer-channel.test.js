@@ -320,6 +320,7 @@ before(async () => {
     },
     maxInFlightPerProvider: 3,
     sweepMs: 100,
+    requestBodyIdleTimeoutMs: 1_000,
     subscription: (from, scope) =>
       from === 'leave' && scope === 'directory:read' && state.granted
         ? {
@@ -694,6 +695,34 @@ test('a body over the provider limit is refused by the relay (413 too_large)', a
   } finally {
     state.maxBodyBytes = 100 * 1024 * 1024;
   }
+});
+
+test('a stalled upload is refused by the relay (408); the SDK lets go of the body, the channel carries on', async () => {
+  // One KiB, then nothing: the body never ends.
+  const body = new Readable({ read() {} });
+  body.push(Buffer.alloc(1024, 's'));
+  // pipe() reads the body through a 'data' listener; unpiping removes it.
+  const unpiped = () => body.listenerCount('data') === 0;
+  await assert.rejects(
+    consumer.peers.call('directory:read', 'POST', '/upload', {
+      body,
+      headers: { 'content-type': 'application/octet-stream' },
+    }),
+    { code: 'bad_request', status: 408 },
+  );
+  // The relay closed the stream (RST_STREAM NO_ERROR); the SDK, reading the
+  // relay's answer to its end, destroys its side — so the body is no longer
+  // piped into a stream that will never take it.
+  for (let waited = 0; !unpiped() && waited < 1_000; waited += 10) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(unpiped(), true, 'the body was let go');
+  body.destroy();
+  const next = await consumer.peers.json('directory:read', 'POST', '/upload', {
+    body: Buffer.alloc(2048, 'n'),
+    headers: { 'content-type': 'application/octet-stream' },
+  });
+  assert.equal(next.bytes, 2048);
 });
 
 test('HEAD reaches a GET endpoint, signed', async () => {

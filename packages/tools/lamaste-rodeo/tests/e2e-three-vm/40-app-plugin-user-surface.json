@@ -2306,7 +2306,107 @@
           }
         },
         {
-          "id": "step-140",
+          "id": "step-142",
+          "label": "Set SLOW_START",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "date +%s"
+          },
+          "capture": [
+            {
+              "variable": "SLOW_START",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-143",
+          "label": "HTTP request on visitor",
+          "target": "visitor",
+          "op": {
+            "type": "http",
+            "method": "GET",
+            "url": "",
+            "tlsVerify": false,
+            "timeout": 180,
+            "cookies": {
+              "load": "$(printf"
+            }
+          },
+          "capture": [
+            {
+              "variable": "RESP",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-144",
+          "label": "Set SLOW_SECONDS",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "( $(date +%s) - SLOW_START )"
+          },
+          "capture": [
+            {
+              "variable": "SLOW_SECONDS",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-147",
+          "label": "An upload slower than the assertion lives is forwarded: 200, not 401",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(visit_status \"$RESP\")"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "200"
+              },
+              "message": "An upload slower than the assertion lives is forwarded: 200, not 401"
+            }
+          }
+        },
+        {
+          "id": "step-148",
+          "label": "…the agent half got all ${SLOW_BYTES} bytes",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "json_field",
+              "source": {
+                "kind": "expr",
+                "template": "$(visit_body \"$RESP\")"
+              },
+              "path": ".bytes",
+              "expected": {
+                "kind": "var",
+                "name": "SLOW_BYTES"
+              },
+              "message": "…the agent half got all ${SLOW_BYTES} bytes"
+            }
+          }
+        },
+        {
+          "id": "step-149",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -2323,7 +2423,7 @@
           ]
         },
         {
-          "id": "step-141",
+          "id": "step-150",
           "label": "Sent with its own X-Lamalibre-Relay-Assertion, Remote-User and X-Lamalibre-Caller: 200",
           "target": "local",
           "continueOnError": true,
@@ -2344,7 +2444,7 @@
           }
         },
         {
-          "id": "step-142",
+          "id": "step-151",
           "label": "Set ECHO",
           "target": "local",
           "op": {
@@ -2361,7 +2461,7 @@
           ]
         },
         {
-          "id": "step-143",
+          "id": "step-152",
           "label": "…the caller is still the one Gatekeeper vouched for",
           "target": "local",
           "continueOnError": true,
@@ -2383,7 +2483,7 @@
           }
         },
         {
-          "id": "step-144",
+          "id": "step-153",
           "label": "…no Remote-User or relay assertion reached the agent half",
           "target": "local",
           "continueOnError": true,
@@ -2405,7 +2505,7 @@
           }
         },
         {
-          "id": "step-145",
+          "id": "step-154",
           "label": "…while an ordinary header did",
           "target": "local",
           "continueOnError": true,
@@ -2427,7 +2527,7 @@
           }
         },
         {
-          "id": "step-146",
+          "id": "step-155",
           "label": "Set COOKIE",
           "target": "local",
           "op": {
@@ -2444,7 +2544,7 @@
           ]
         },
         {
-          "id": "step-147",
+          "id": "step-156",
           "label": "The viewer's session cookie, read from the visitor's jar",
           "target": "local",
           "continueOnError": true,
@@ -2465,7 +2565,7 @@
           }
         },
         {
-          "id": "step-148",
+          "id": "step-157",
           "label": "That cookie alone, sent as a header: 200",
           "target": "local",
           "continueOnError": true,
@@ -2486,7 +2586,7 @@
           }
         },
         {
-          "id": "step-155",
+          "id": "step-164",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -2503,7 +2603,7 @@
           ]
         },
         {
-          "id": "step-156",
+          "id": "step-165",
           "label": "authelia_session presented twice (${planted}): 401 — Gatekeeper does not guess which one Authelia would read",
           "target": "local",
           "continueOnError": true,
@@ -2524,7 +2624,7 @@
           }
         },
         {
-          "id": "step-157",
+          "id": "step-166",
           "label": "…unauthenticated",
           "target": "local",
           "continueOnError": true,
@@ -2546,7 +2646,7 @@
           }
         },
         {
-          "id": "step-160",
+          "id": "step-169",
           "label": "Set ASSERTION",
           "target": "local",
           "op": {
@@ -2563,7 +2663,7 @@
           ]
         },
         {
-          "id": "step-161",
+          "id": "step-170",
           "label": "On the host VM, Gatekeeper vouches for that session (/authz/user-surface/${FQDN})",
           "target": "local",
           "continueOnError": true,
@@ -2584,7 +2684,7 @@
           }
         },
         {
-          "id": "step-162",
+          "id": "step-171",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -2601,7 +2701,7 @@
           ]
         },
         {
-          "id": "step-163",
+          "id": "step-172",
           "label": "Its assertion, sent to the panel's listener: 200",
           "target": "local",
           "continueOnError": true,
@@ -2622,7 +2722,7 @@
           }
         },
         {
-          "id": "step-164",
+          "id": "step-173",
           "label": "…as ${VIEWER}",
           "target": "local",
           "continueOnError": true,
@@ -2644,7 +2744,7 @@
           }
         },
         {
-          "id": "step-165",
+          "id": "step-174",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -2661,7 +2761,7 @@
           ]
         },
         {
-          "id": "step-166",
+          "id": "step-175",
           "label": "The same assertion again: 401 — replay refused",
           "target": "local",
           "continueOnError": true,
@@ -2682,7 +2782,7 @@
           }
         },
         {
-          "id": "step-167",
+          "id": "step-176",
           "label": "…unauthenticated",
           "target": "local",
           "continueOnError": true,
@@ -2704,7 +2804,7 @@
           }
         },
         {
-          "id": "step-168",
+          "id": "step-177",
           "label": "An assertion for GET does not carry a POST (401)",
           "target": "local",
           "continueOnError": true,
@@ -2725,7 +2825,7 @@
           }
         },
         {
-          "id": "step-169",
+          "id": "step-178",
           "label": "Set PATHS_BEFORE",
           "target": "local",
           "op": {
@@ -2742,7 +2842,7 @@
           ]
         },
         {
-          "id": "step-171",
+          "id": "step-180",
           "label": "Set STATUS",
           "target": "local",
           "op": {
@@ -2759,7 +2859,7 @@
           ]
         },
         {
-          "id": "step-172",
+          "id": "step-181",
           "label": "${path}: refused (${STATUS})",
           "target": "local",
           "op": {
@@ -2784,7 +2884,7 @@
           }
         },
         {
-          "id": "step-173",
+          "id": "step-182",
           "label": "${path}: expected 403 or 400, got ${STATUS}",
           "target": "local",
           "op": {
@@ -2809,7 +2909,7 @@
           }
         },
         {
-          "id": "step-175",
+          "id": "step-184",
           "label": "The agent half saw none of them (its request log)",
           "target": "local",
           "continueOnError": true,
@@ -2830,14 +2930,14 @@
           }
         }
       ],
-      "bash": "log_section \"What a browser cannot do\"\n\nRESP=$(visit \"${JAR_VIEWER}\" -H 'Sec-Fetch-Site: cross-site' \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"403\" \"A request another site started (Sec-Fetch-Site: cross-site), even a GET: 403\" || true\nassert_json_field \"$(visit_body \"$RESP\")\" '.error' 'cross-site request refused' \"…cross-site request refused\" || true\n\nBODY='{\"note\":\"e2e 40\"}'\nRESP=$(visit \"${JAR_VIEWER}\" -X POST -H 'Content-Type: application/json' -d \"$BODY\" \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"403\" \"POST without an Origin: 403\" || true\nassert_json_field \"$(visit_body \"$RESP\")\" '.error' 'cross-origin request refused' \"…cross-origin request refused\" || true\nassert_eq \"$(visit_status \"$(visit \"${JAR_VIEWER}\" -X POST -H 'Origin: https://evil.example.test' -H 'Content-Type: application/json' -d \"$BODY\" \"https://${FQDN}${APP}/echo\")\")\" \"403\" \"POST from a foreign Origin: 403\" || true\nRESP=$(visit \"${JAR_VIEWER}\" -X POST -H \"Origin: ${ORIGIN}\" -H 'Content-Type: application/json' -d \"$BODY\" \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"200\" \"POST from the bound host's Origin: forwarded\" || true\nassert_json_field \"$(visit_body \"$RESP\")\" '\"\\(.method) \\(.origin) \\(.bytes)\"' \"POST ${ORIGIN} ${#BODY}\" \"…the agent half got the POST, its Origin and all ${#BODY} bytes\" || true\n\nRESP=$(visit \"${JAR_VIEWER}\" -H 'X-Lamalibre-Relay-Assertion: e2e.forged' -H 'Remote-User: admin' -H 'X-Lamalibre-Caller: e2e.forged' -H 'X-E2E-Marker: e2e-40-marker' \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"200\" \"Sent with its own X-Lamalibre-Relay-Assertion, Remote-User and X-Lamalibre-Caller: 200\" || true\nECHO=$(visit_body \"$RESP\")\nassert_json_field \"$ECHO\" '\"\\(.caller.username) \\(.caller.userId)\"' \"${VIEWER} ${VIEWER_ID}\" \"…the caller is still the one Gatekeeper vouched for\" || true\nassert_json_field \"$ECHO\" '\"\\(.headers.remoteUser) \\(.headers.relayAssertion)\"' 'null null' \"…no Remote-User or relay assertion reached the agent half\" || true\nassert_json_field \"$ECHO\" '.headers.marker' 'e2e-40-marker' \"…while an ordinary header did\" || true\n\nCOOKIE=$(session_cookie \"${JAR_VIEWER}\")\nassert_not_eq \"${COOKIE}\" \"\" \"The viewer's session cookie, read from the visitor's jar\" || true\nassert_eq \"$(visit_status \"$(visit - -H \"Cookie: authelia_session=${COOKIE}\" \"https://${FQDN}${APP}/echo\")\")\" \"200\" \"That cookie alone, sent as a header: 200\" || true\nfor planted in twice empty-first planted-after; do\n  case \"$planted\" in\n    twice) HEADER=\"authelia_session=${COOKIE}; authelia_session=${COOKIE}\" ;;\n    empty-first) HEADER=\"authelia_session=; authelia_session=${COOKIE}\" ;;\n    *) HEADER=\"authelia_session=${COOKIE}; authelia_session=e2e40planted\" ;;\n  esac\n  RESP=$(visit - -H \"Cookie: ${HEADER}\" \"https://${FQDN}${APP}/echo\")\n  assert_eq \"$(visit_status \"$RESP\")\" \"401\" \"authelia_session presented twice (${planted}): 401 — Gatekeeper does not guess which one Authelia would read\" || true\n  assert_json_field \"$(visit_body \"$RESP\")\" '.error' 'unauthenticated' \"…unauthenticated\" || true\ndone\nHEADER=\"\"\nASSERTION=$(gatekeeper_assertion GET \"${APP}/echo\" \"${COOKIE}\")\nassert_eq \"$(echo \"${ASSERTION}\" | grep -cE '^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$' || true)\" \"1\" \"On the host VM, Gatekeeper vouches for that session (/authz/user-surface/${FQDN})\" || true\nRESP=$(panel_direct GET \"${APP}/echo\" \"${ASSERTION}\")\nassert_eq \"$(status_of \"$RESP\")\" \"200\" \"Its assertion, sent to the panel's listener: 200\" || true\nassert_json_field \"$(body_of \"$RESP\")\" '.caller.userId' \"${VIEWER_ID}\" \"…as ${VIEWER}\" || true\nRESP=$(panel_direct GET \"${APP}/echo\" \"${ASSERTION}\")\nassert_eq \"$(status_of \"$RESP\")\" \"401\" \"The same assertion again: 401 — replay refused\" || true\nassert_json_field \"$(body_of \"$RESP\")\" '.error' 'unauthenticated' \"…unauthenticated\" || true\nassert_eq \"$(status_of \"$(panel_direct POST \"${APP}/echo\" \"$(gatekeeper_assertion GET \"${APP}/echo\" \"${COOKIE}\")\")\")\" \"401\" \"An assertion for GET does not carry a POST (401)\" || true\n\n# Each resolves (by nginx's reading) under the user surface; Gatekeeper\n# checks the raw target, which may not hold a dot segment, an encoded\n# separator or an encoded % (a router decoding twice would read `..`).\nPATHS_BEFORE=$(half_requests \"${PLUGIN}\" '(%2[fFeE5]|%5[cC]|/\\.\\.?(/|$))')\nfor path in \"${APP}/../app/echo\" \"${APP}/./echo\" \"${APP}/%2e/echo\" \"${APP}/a%2fb\" \"${APP}/a%5cb\" \"${APP}/%252e%252e/echo\"; do\n  STATUS=$(visit_status \"$(visit \"${JAR_VIEWER}\" --path-as-is \"https://${FQDN}${path}\")\")\n  if [ \"$STATUS\" = \"403\" ] || [ \"$STATUS\" = \"400\" ]; then\n    log_pass \"${path}: refused (${STATUS})\"\n  else\n    log_fail \"${path}: expected 403 or 400, got ${STATUS}\"\n  fi\ndone\nassert_eq \"$(half_requests \"${PLUGIN}\" '(%2[fFeE5]|%5[cC]|/\\.\\.?(/|$))')\" \"${PATHS_BEFORE}\" \"The agent half saw none of them (its request log)\" || true\n\n# ===========================================================================\n# 6. A restricted tunnel\n# ==========================================================================="
+      "bash": "log_section \"What a browser cannot do\"\n\nRESP=$(visit \"${JAR_VIEWER}\" -H 'Sec-Fetch-Site: cross-site' \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"403\" \"A request another site started (Sec-Fetch-Site: cross-site), even a GET: 403\" || true\nassert_json_field \"$(visit_body \"$RESP\")\" '.error' 'cross-site request refused' \"…cross-site request refused\" || true\n\nBODY='{\"note\":\"e2e 40\"}'\nRESP=$(visit \"${JAR_VIEWER}\" -X POST -H 'Content-Type: application/json' -d \"$BODY\" \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"403\" \"POST without an Origin: 403\" || true\nassert_json_field \"$(visit_body \"$RESP\")\" '.error' 'cross-origin request refused' \"…cross-origin request refused\" || true\nassert_eq \"$(visit_status \"$(visit \"${JAR_VIEWER}\" -X POST -H 'Origin: https://evil.example.test' -H 'Content-Type: application/json' -d \"$BODY\" \"https://${FQDN}${APP}/echo\")\")\" \"403\" \"POST from a foreign Origin: 403\" || true\nRESP=$(visit \"${JAR_VIEWER}\" -X POST -H \"Origin: ${ORIGIN}\" -H 'Content-Type: application/json' -d \"$BODY\" \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"200\" \"POST from the bound host's Origin: forwarded\" || true\nassert_json_field \"$(visit_body \"$RESP\")\" '\"\\(.method) \\(.origin) \\(.bytes)\"' \"POST ${ORIGIN} ${#BODY}\" \"…the agent half got the POST, its Origin and all ${#BODY} bytes\" || true\n\n# An upload slower than the relay assertion lives (60 s + 5 s skew): nginx\n# streams the request to the panel (proxy_request_buffering off), which\n# checks the assertion when the headers arrive — the body follows as it\n# comes. 1 MiB at 12 KiB/s takes about 85 s; while nginx buffered the body\n# first, the panel saw an expired assertion and answered 401.\nSLOW_BYTES=1048576\nvisitor_exec \"head -c ${SLOW_BYTES} /dev/zero > /tmp/e2e-40-slow.bin\" > /dev/null 2>&1 || true\nSLOW_START=$(date +%s)\nRESP=$(visitor_exec \"curl -sk --max-time 180 --limit-rate 12k -D - -w '\\n%{http_code}' -b $(printf %q \"${JAR_VIEWER}\") $(q -X POST -H \"Origin: ${ORIGIN}\" -H 'Content-Type: application/octet-stream' --data-binary @/tmp/e2e-40-slow.bin \"https://${FQDN}${APP}/echo\") || true\" 2>/dev/null || echo \"000\")\nSLOW_SECONDS=$(( $(date +%s) - SLOW_START ))\nvisitor_exec \"rm -f /tmp/e2e-40-slow.bin\" > /dev/null 2>&1 || true\nassert_eq \"$([ \"${SLOW_SECONDS}\" -gt 65 ] && echo slower || echo \"faster (${SLOW_SECONDS} s)\")\" \"slower\" \"The slow upload took longer than the assertion lives (${SLOW_SECONDS} s > 65 s)\" || true\nassert_eq \"$(visit_status \"$RESP\")\" \"200\" \"An upload slower than the assertion lives is forwarded: 200, not 401\" || true\nassert_json_field \"$(visit_body \"$RESP\")\" '.bytes' \"${SLOW_BYTES}\" \"…the agent half got all ${SLOW_BYTES} bytes\" || true\n\nRESP=$(visit \"${JAR_VIEWER}\" -H 'X-Lamalibre-Relay-Assertion: e2e.forged' -H 'Remote-User: admin' -H 'X-Lamalibre-Caller: e2e.forged' -H 'X-E2E-Marker: e2e-40-marker' \"https://${FQDN}${APP}/echo\")\nassert_eq \"$(visit_status \"$RESP\")\" \"200\" \"Sent with its own X-Lamalibre-Relay-Assertion, Remote-User and X-Lamalibre-Caller: 200\" || true\nECHO=$(visit_body \"$RESP\")\nassert_json_field \"$ECHO\" '\"\\(.caller.username) \\(.caller.userId)\"' \"${VIEWER} ${VIEWER_ID}\" \"…the caller is still the one Gatekeeper vouched for\" || true\nassert_json_field \"$ECHO\" '\"\\(.headers.remoteUser) \\(.headers.relayAssertion)\"' 'null null' \"…no Remote-User or relay assertion reached the agent half\" || true\nassert_json_field \"$ECHO\" '.headers.marker' 'e2e-40-marker' \"…while an ordinary header did\" || true\n\nCOOKIE=$(session_cookie \"${JAR_VIEWER}\")\nassert_not_eq \"${COOKIE}\" \"\" \"The viewer's session cookie, read from the visitor's jar\" || true\nassert_eq \"$(visit_status \"$(visit - -H \"Cookie: authelia_session=${COOKIE}\" \"https://${FQDN}${APP}/echo\")\")\" \"200\" \"That cookie alone, sent as a header: 200\" || true\nfor planted in twice empty-first planted-after; do\n  case \"$planted\" in\n    twice) HEADER=\"authelia_session=${COOKIE}; authelia_session=${COOKIE}\" ;;\n    empty-first) HEADER=\"authelia_session=; authelia_session=${COOKIE}\" ;;\n    *) HEADER=\"authelia_session=${COOKIE}; authelia_session=e2e40planted\" ;;\n  esac\n  RESP=$(visit - -H \"Cookie: ${HEADER}\" \"https://${FQDN}${APP}/echo\")\n  assert_eq \"$(visit_status \"$RESP\")\" \"401\" \"authelia_session presented twice (${planted}): 401 — Gatekeeper does not guess which one Authelia would read\" || true\n  assert_json_field \"$(visit_body \"$RESP\")\" '.error' 'unauthenticated' \"…unauthenticated\" || true\ndone\nHEADER=\"\"\nASSERTION=$(gatekeeper_assertion GET \"${APP}/echo\" \"${COOKIE}\")\nassert_eq \"$(echo \"${ASSERTION}\" | grep -cE '^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$' || true)\" \"1\" \"On the host VM, Gatekeeper vouches for that session (/authz/user-surface/${FQDN})\" || true\nRESP=$(panel_direct GET \"${APP}/echo\" \"${ASSERTION}\")\nassert_eq \"$(status_of \"$RESP\")\" \"200\" \"Its assertion, sent to the panel's listener: 200\" || true\nassert_json_field \"$(body_of \"$RESP\")\" '.caller.userId' \"${VIEWER_ID}\" \"…as ${VIEWER}\" || true\nRESP=$(panel_direct GET \"${APP}/echo\" \"${ASSERTION}\")\nassert_eq \"$(status_of \"$RESP\")\" \"401\" \"The same assertion again: 401 — replay refused\" || true\nassert_json_field \"$(body_of \"$RESP\")\" '.error' 'unauthenticated' \"…unauthenticated\" || true\nassert_eq \"$(status_of \"$(panel_direct POST \"${APP}/echo\" \"$(gatekeeper_assertion GET \"${APP}/echo\" \"${COOKIE}\")\")\")\" \"401\" \"An assertion for GET does not carry a POST (401)\" || true\n\n# Each resolves (by nginx's reading) under the user surface; Gatekeeper\n# checks the raw target, which may not hold a dot segment, an encoded\n# separator or an encoded % (a router decoding twice would read `..`).\nPATHS_BEFORE=$(half_requests \"${PLUGIN}\" '(%2[fFeE5]|%5[cC]|/\\.\\.?(/|$))')\nfor path in \"${APP}/../app/echo\" \"${APP}/./echo\" \"${APP}/%2e/echo\" \"${APP}/a%2fb\" \"${APP}/a%5cb\" \"${APP}/%252e%252e/echo\"; do\n  STATUS=$(visit_status \"$(visit \"${JAR_VIEWER}\" --path-as-is \"https://${FQDN}${path}\")\")\n  if [ \"$STATUS\" = \"403\" ] || [ \"$STATUS\" = \"400\" ]; then\n    log_pass \"${path}: refused (${STATUS})\"\n  else\n    log_fail \"${path}: expected 403 or 400, got ${STATUS}\"\n  fi\ndone\nassert_eq \"$(half_requests \"${PLUGIN}\" '(%2[fFeE5]|%5[cC]|/\\.\\.?(/|$))')\" \"${PATHS_BEFORE}\" \"The agent half saw none of them (its request log)\" || true\n\n# ===========================================================================\n# 6. A restricted tunnel\n# ==========================================================================="
     },
     {
       "id": "restricted-a-grant-for-the-tunnel-is-needed-too",
       "label": "Restricted: a grant for the tunnel is needed too",
       "steps": [
         {
-          "id": "step-176",
+          "id": "step-185",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -2854,7 +2954,7 @@
           ]
         },
         {
-          "id": "step-177",
+          "id": "step-186",
           "label": "The bound tunnel made restricted",
           "target": "local",
           "continueOnError": true,
@@ -2875,7 +2975,7 @@
           }
         },
         {
-          "id": "step-178",
+          "id": "step-187",
           "label": "${VIEWER}, entitled to the plugin but without a grant for the tunnel: 403",
           "target": "local",
           "op": {
@@ -2885,7 +2985,7 @@
           }
         },
         {
-          "id": "step-179",
+          "id": "step-188",
           "label": "${VIEWER} on the restricted tunnel: $(viewer_echo_status)",
           "target": "local",
           "op": {
@@ -2895,7 +2995,7 @@
           }
         },
         {
-          "id": "step-180",
+          "id": "step-189",
           "label": "POST /api/gatekeeper/grants",
           "target": "host",
           "op": {
@@ -2914,7 +3014,7 @@
           ]
         },
         {
-          "id": "step-181",
+          "id": "step-190",
           "label": "Set TUNNEL_GRANT_ID",
           "target": "local",
           "op": {
@@ -2931,7 +3031,7 @@
           ]
         },
         {
-          "id": "step-182",
+          "id": "step-191",
           "label": "${VIEWER} granted the tunnel",
           "target": "local",
           "continueOnError": true,
@@ -2949,7 +3049,7 @@
           }
         },
         {
-          "id": "step-183",
+          "id": "step-192",
           "label": "POST /api/gatekeeper/cache/bust",
           "target": "host",
           "op": {
@@ -2961,7 +3061,7 @@
           "continueOnError": true
         },
         {
-          "id": "step-184",
+          "id": "step-193",
           "label": "…200 with the grant",
           "target": "local",
           "op": {
@@ -2971,7 +3071,7 @@
           }
         },
         {
-          "id": "step-185",
+          "id": "step-194",
           "label": "${VIEWER} with the grant: $(viewer_echo_status)",
           "target": "local",
           "op": {
@@ -2981,7 +3081,7 @@
           }
         },
         {
-          "id": "step-186",
+          "id": "step-195",
           "label": "DELETE /api/gatekeeper/grants/${TUNNEL_GRANT_ID}",
           "target": "host",
           "op": {
@@ -2992,7 +3092,7 @@
           "continueOnError": true
         },
         {
-          "id": "step-188",
+          "id": "step-197",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -3009,7 +3109,7 @@
           ]
         },
         {
-          "id": "step-189",
+          "id": "step-198",
           "label": "The grant revoked, the tunnel authenticated again",
           "target": "local",
           "continueOnError": true,
@@ -3030,7 +3130,7 @@
           }
         },
         {
-          "id": "step-190",
+          "id": "step-199",
           "label": "${VIEWER}: 200 again",
           "target": "local",
           "op": {
@@ -3040,7 +3140,7 @@
           }
         },
         {
-          "id": "step-191",
+          "id": "step-200",
           "label": "${VIEWER}: $(viewer_echo_status)",
           "target": "local",
           "op": {
@@ -3057,7 +3157,7 @@
       "label": "Unbound: the location is gone; bound again: served",
       "steps": [
         {
-          "id": "step-192",
+          "id": "step-201",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -3074,7 +3174,7 @@
           ]
         },
         {
-          "id": "step-193",
+          "id": "step-202",
           "label": "DELETE /api/tunnels/${TUNNEL_A}/user-surface/${PLUGIN}",
           "target": "local",
           "continueOnError": true,
@@ -3095,7 +3195,7 @@
           }
         },
         {
-          "id": "step-194",
+          "id": "step-203",
           "label": "…the tunnel carries no binding",
           "target": "local",
           "continueOnError": true,
@@ -3117,7 +3217,7 @@
           }
         },
         {
-          "id": "step-196",
+          "id": "step-205",
           "label": "Signed in, ${APP}/echo reaches the tunnel's own backend again",
           "target": "local",
           "op": {
@@ -3127,7 +3227,7 @@
           }
         },
         {
-          "id": "step-197",
+          "id": "step-206",
           "label": "${APP}/echo after unbinding: $(viewer_echo_status)",
           "target": "local",
           "op": {
@@ -3137,7 +3237,7 @@
           }
         },
         {
-          "id": "step-198",
+          "id": "step-207",
           "label": "…and without a session Authelia redirects, as for any page of it",
           "target": "local",
           "continueOnError": true,
@@ -3158,7 +3258,7 @@
           }
         },
         {
-          "id": "step-199",
+          "id": "step-208",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -3175,7 +3275,7 @@
           ]
         },
         {
-          "id": "step-200",
+          "id": "step-209",
           "label": "Bound again: served at once (approved, hosted)",
           "target": "local",
           "continueOnError": true,
@@ -3197,7 +3297,7 @@
           }
         },
         {
-          "id": "step-201",
+          "id": "step-210",
           "label": "${VIEWER}: the agent half answers again",
           "target": "local",
           "op": {
@@ -3207,7 +3307,7 @@
           }
         },
         {
-          "id": "step-202",
+          "id": "step-211",
           "label": "${VIEWER} after binding again: $(viewer_echo_status)",
           "target": "local",
           "op": {
@@ -3224,7 +3324,7 @@
       "label": "Disabled: refused at once",
       "steps": [
         {
-          "id": "step-203",
+          "id": "step-212",
           "label": "Set COOKIE",
           "target": "local",
           "op": {
@@ -3241,7 +3341,7 @@
           ]
         },
         {
-          "id": "step-204",
+          "id": "step-213",
           "label": "Set ASSERTION",
           "target": "local",
           "op": {
@@ -3258,7 +3358,7 @@
           ]
         },
         {
-          "id": "step-205",
+          "id": "step-214",
           "label": "Gatekeeper vouches for ${VIEWER}'s session once more",
           "target": "local",
           "continueOnError": true,
@@ -3279,7 +3379,7 @@
           }
         },
         {
-          "id": "step-206",
+          "id": "step-215",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -3296,7 +3396,7 @@
           ]
         },
         {
-          "id": "step-207",
+          "id": "step-216",
           "label": "${VIEWER} disabled",
           "target": "local",
           "continueOnError": true,
@@ -3318,7 +3418,7 @@
           }
         },
         {
-          "id": "step-208",
+          "id": "step-217",
           "label": "Set RESP",
           "target": "local",
           "op": {
@@ -3335,7 +3435,7 @@
           ]
         },
         {
-          "id": "step-209",
+          "id": "step-218",
           "label": "That assertion, still valid, sent to the panel: 403",
           "target": "local",
           "continueOnError": true,
@@ -3356,7 +3456,7 @@
           }
         },
         {
-          "id": "step-210",
+          "id": "step-219",
           "label": "…This user is disabled",
           "target": "local",
           "continueOnError": true,
@@ -3378,7 +3478,7 @@
           }
         },
         {
-          "id": "step-211",
+          "id": "step-220",
           "label": "Set STATUS",
           "target": "local",
           "op": {
@@ -3395,7 +3495,7 @@
           ]
         },
         {
-          "id": "step-212",
+          "id": "step-221",
           "label": "From the visitor VM: ${STATUS} — Authelia ended the disabled user's session, or the panel refuses it",
           "target": "local",
           "op": {
@@ -3420,7 +3520,7 @@
           }
         },
         {
-          "id": "step-213",
+          "id": "step-222",
           "label": "From the visitor VM, disabled: ${STATUS}",
           "target": "local",
           "op": {
