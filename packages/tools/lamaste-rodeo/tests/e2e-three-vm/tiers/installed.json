@@ -49,7 +49,7 @@
           "id": "run-create-lamaste",
           "label": "Run create-lamaste --dev --skip-harden --yes",
           "target": "host",
-          "op": { "type": "exec", "command": "# inlined bash" },
+          "op": { "type": "exec", "timeoutSeconds": 1800, "command": "# inlined bash" },
           "bash": "create-lamaste --dev --skip-harden --yes\n"
         },
         {

@@ -51,6 +51,7 @@
           "target": "host",
           "op": {
             "type": "exec",
+            "timeoutSeconds": 1800,
             "command": "create-lamaste --dev --skip-harden --yes"
           }
         },
