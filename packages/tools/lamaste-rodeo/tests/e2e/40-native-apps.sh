@@ -334,7 +334,11 @@ assert_contains "$VHOST" "location = ${REDIRECT}" "…and the redirect path" || 
 assert_contains "$VHOST" "access_log off" "…kept out of the access log" || true
 assert_contains "$VHOST" 'proxy_set_header Authorization "";' "…and never passes Authorization to the tunnel's backend" || true
 assert_eq "$(nginx -t > /dev/null 2>&1 && echo ok || echo failed)" "ok" "nginx -t accepts the vhosts lamaste-priv wrote" || true
-assert_eq "$(find "${NATIVE_DIR}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort | paste -sd, -)" "apple-app-site-association,assetlinks.json,redirect.html" "The files in ${NATIVE_DIR}" || true
+assert_eq "$(find "${NATIVE_DIR}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort | paste -sd, -)" "apple-app-site-association,assetlinks.json,native-host.json,oauth-protected-resource.json,redirect.html" "The files in ${NATIVE_DIR}: the association files, the redirect page, the discovery document and the host's record" || true
+assert_contains "$VHOST" "location = /.well-known/oauth-protected-resource" "The host's vhost serves the discovery document" || true
+RESP=$(curl -sk --max-time 15 --resolve "${FQDN}:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://${FQDN}/.well-known/oauth-protected-resource" 2>/dev/null || echo "000")
+assert_eq "$RESP" "200" "…without a session" || true
+assert_not_contains "$VHOST" "native-host.json" "The host's record is named by no location: it is never served" || true
 
 RESP=$(curl -sk --max-time 15 --resolve "${FQDN}:443:127.0.0.1" -D - -w '\n%{http_code}' "https://${FQDN}/.well-known/apple-app-site-association" 2>/dev/null || echo "000")
 assert_eq "$(status_of "$RESP")" "200" "Apple's file served without a session" || true

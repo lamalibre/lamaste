@@ -221,7 +221,13 @@ if version_before "${BEFORE_VERSION}" "4.9.0"; then
 else
   assert_eq "$(sudo jq -r '.pagesDigest // "none" | test("^[0-9a-f]{64}$")' "${WEB_ROOT}/${DOMAIN_2}/rendered.json" 2>/dev/null || echo "false")" "true" "${BEFORE_VERSION}'s rendering records its pages digest" || true
 fi
-BRANDED_PAGE_BEFORE=$(sudo sha256sum "${WEB_ROOT}/${DOMAIN_2}/invite/index.html" | cut -d' ' -f1)
+# Every page the rendering holds (the pages its digest covers: invite,
+# invitations, unavailable, reset, account/password — those of them the
+# release before had), as one hash.
+rendered_pages_sha() {
+  sudo bash -c "cd '${WEB_ROOT}/${DOMAIN_2}/' && find . -name index.html -type f | LC_ALL=C sort | xargs sha256sum" | sha256sum | cut -d' ' -f1
+}
+BRANDED_PAGES_BEFORE=$(rendered_pages_sha)
 # The pages the release before rendered ("none" before 4.9): the candidate
 # renders them again only when its own pages differ.
 PAGES_BEFORE=$(sudo jq -r '.pagesDigest // "none"' "${WEB_ROOT}/${DOMAIN_2}/rendered.json" 2>/dev/null || echo "none")
@@ -497,11 +503,13 @@ assert_page_runs "auth.${DOMAIN_2}" "/invitations/e2e" "The new inviter's page o
 # The candidate's own pages digest, from the core library its panel runs.
 CANDIDATE_PAGES=$(sudo bash -c 'cd /opt/lamalibre/lamaste/serverd && node --input-type=module -e "const m = await import(\"@lamalibre/lamaste/server\"); process.stdout.write(m.authPagesDigest());"' 2>/dev/null || echo "unknown")
 assert_eq "$(sudo jq -r '.pagesDigest // "none"' "${WEB_ROOT}/${DOMAIN_2}/rendered.json" 2>/dev/null || echo "missing")" "${CANDIDATE_PAGES}" "The branded rendering holds the candidate's pages (rendered.json's pagesDigest is ${CANDIDATE}'s)" || true
-BRANDED_PAGE_AFTER=$(sudo sha256sum "${WEB_ROOT}/${DOMAIN_2}/invite/index.html" | cut -d' ' -f1)
+# A digest that moved means some page changed, not every one: the pages
+# are compared as a set.
+BRANDED_PAGES_AFTER=$(rendered_pages_sha)
 if [ "${PAGES_BEFORE}" != "${CANDIDATE_PAGES}" ]; then
-  assert_not_eq "${BRANDED_PAGE_AFTER}" "${BRANDED_PAGE_BEFORE}" "…rendered again: ${BEFORE_VERSION}'s pages are not the candidate's" || true
+  assert_not_eq "${BRANDED_PAGES_AFTER}" "${BRANDED_PAGES_BEFORE}" "…rendered again: ${BEFORE_VERSION}'s pages are not the candidate's" || true
 else
-  assert_eq "${BRANDED_PAGE_AFTER}" "${BRANDED_PAGE_BEFORE}" "…the page as it was: ${BEFORE_VERSION}'s pages are the candidate's" || true
+  assert_eq "${BRANDED_PAGES_AFTER}" "${BRANDED_PAGES_BEFORE}" "…the pages as they were: ${BEFORE_VERSION}'s pages are the candidate's" || true
 fi
 assert_eq "$(sudo jq -r '.pagesDigest // "none" | test("^[0-9a-f]{64}$")' "${WEB_ROOT}/${DOMAIN_2}/rendered.json" 2>/dev/null || echo "false")" "true" "rendered.json holds the pages' digest" || true
 assert_eq "$(sudo jq -r '.brandSha256 // "none"' "${WEB_ROOT}/${DOMAIN_2}/rendered.json" 2>/dev/null)" "$(sudo sha256sum "${WEB_ROOT}/${DOMAIN_2}/brand.json" | cut -d' ' -f1)" "…and names the brand it holds by brand.json's digest" || true

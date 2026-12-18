@@ -1846,13 +1846,12 @@
           ]
         },
         {
-          "id": "step-100",
-          "label": "GET /api/audit?action=mail.submission.refused&limit=10",
-          "target": "host",
+          "id": "step-103",
+          "label": "Set REFUSED",
+          "target": "local",
           "op": {
-            "type": "api",
-            "method": "GET",
-            "path": "audit?action=mail.submission.refused&limit=10"
+            "type": "exec",
+            "command": "refused_since_hold"
           },
           "capture": [
             {
@@ -1864,7 +1863,7 @@
           ]
         },
         {
-          "id": "step-101",
+          "id": "step-104",
           "label": "Audited: mail.submission.refused {reason: tunnel}",
           "target": "local",
           "continueOnError": true,
@@ -1886,7 +1885,7 @@
           }
         },
         {
-          "id": "step-102",
+          "id": "step-105",
           "label": "The administrators are told",
           "target": "local",
           "continueOnError": true,
@@ -1907,7 +1906,7 @@
           }
         },
         {
-          "id": "step-103",
+          "id": "step-106",
           "label": "The tunnel is left where it is",
           "target": "local",
           "continueOnError": true,
@@ -1928,7 +1927,7 @@
           }
         },
         {
-          "id": "step-107",
+          "id": "step-110",
           "label": "GET /api/audit?action=mail.submission.recovered&limit=10",
           "target": "host",
           "op": {
@@ -1946,7 +1945,7 @@
           ]
         },
         {
-          "id": "step-108",
+          "id": "step-111",
           "label": "Audited: mail.submission.recovered {previous: tunnel}",
           "target": "local",
           "continueOnError": true,
@@ -1968,7 +1967,7 @@
           }
         },
         {
-          "id": "step-109",
+          "id": "step-112",
           "label": "DELETE /api/tunnels/${HOLD_ID}",
           "target": "host",
           "op": {
@@ -1979,14 +1978,14 @@
           "continueOnError": true
         }
       ],
-      "bash": "log_section \"Port 9295 reserved; a tunnel left there by an older relay\"\n\nassert_eq \"$(api_post_status \"tunnels\" \"{\\\"subdomain\\\":\\\"e2e40res\\\",\\\"port\\\":9295,\\\"description\\\":\\\"e2e40 reserved\\\",\\\"agentLabel\\\":\\\"${OWNER_LABEL}\\\"}\")\" \"400\" \"A new tunnel on 9295: 400 (reserved)\" || true\nRESP=$(api_post \"tunnels\" \"{\\\"subdomain\\\":\\\"${HOLD_SUB}\\\",\\\"port\\\":${HOLD_PORT},\\\"description\\\":\\\"e2e40 holder\\\",\\\"agentLabel\\\":\\\"${OWNER_LABEL}\\\"}\")\nHOLD_ID=$(json_get \"$RESP\" '.tunnel.id // empty')\nAUDIT_HOLD=$(api_get \"audit?limit=1\" | jq '.entries[0].id // 0' 2>/dev/null || echo \"0\")\nsudo systemctl stop lamalibre-lamaste-serverd\nsudo bash -c \"jq 'map(if .id == \\\"${HOLD_ID}\\\" then .port = 9295 else . end)' ${STATE_DIR}/tunnels.json > ${WORK_DIR}/tunnels.json && cat ${WORK_DIR}/tunnels.json > ${STATE_DIR}/tunnels.json\"\nrestart_panel\nif wait_for 60 not_listening; then log_pass \"The listener does not run while a tunnel holds 9295\"; else log_fail \"The listener runs beside a tunnel on 9295\"; fi\nREFUSED=$(api_get \"audit?action=mail.submission.refused&limit=10\" | jq -c --argjson base \"${AUDIT_HOLD}\" '[.entries[]? | select(.id > $base)]' 2>/dev/null || echo \"[]\")\nassert_json_field \"$REFUSED\" '.[0].details.reason' 'tunnel' \"Audited: mail.submission.refused {reason: tunnel}\" || true\nassert_contains \"$(api_get \"notifications?limit=20\")\" \"A tunnel uses port 9295\" \"The administrators are told\" || true\nif wait_for 60 notifier_is filesystem; then log_pass \"Authelia's mail goes to a file meanwhile\"; else log_fail \"Authelia's notifier: $(notifier_kind)\"; fi\nassert_eq \"$(api_get \"tunnels\" | jq -r --arg i \"${HOLD_ID}\" '.tunnels[]? | select(.id == $i) | .port' 2>/dev/null)\" \"9295\" \"The tunnel is left where it is\" || true\nsudo systemctl stop lamalibre-lamaste-serverd\nsudo bash -c \"jq 'map(if .id == \\\"${HOLD_ID}\\\" then .port = ${HOLD_PORT} else . end)' ${STATE_DIR}/tunnels.json > ${WORK_DIR}/tunnels.json && cat ${WORK_DIR}/tunnels.json > ${STATE_DIR}/tunnels.json\"\nrestart_panel\nif wait_for 60 listening; then log_pass \"The tunnel moved: the listener runs again\"; else log_fail \"The listener did not come back\"; fi\nRECOVERED=$(api_get \"audit?action=mail.submission.recovered&limit=10\" | jq -c --argjson base \"${AUDIT_HOLD}\" '[.entries[]? | select(.id > $base)]' 2>/dev/null || echo \"[]\")\nassert_json_field \"$RECOVERED\" '.[0].details.previous' 'tunnel' \"Audited: mail.submission.recovered {previous: tunnel}\" || true\nif wait_for 60 notifier_is smtp; then log_pass \"…Authelia submits to it again\"; else log_fail \"Authelia's notifier: $(notifier_kind)\"; fi\napi_delete \"tunnels/${HOLD_ID}\" > /dev/null 2>&1 || true\nlocal_wait_authelia \"${DOMAIN}\"\n\n# ===========================================================================\n# 6. A domain's own sender\n# ==========================================================================="
+      "bash": "log_section \"Port 9295 reserved; a tunnel left there by an older relay\"\n\nassert_eq \"$(api_post_status \"tunnels\" \"{\\\"subdomain\\\":\\\"e2e40res\\\",\\\"port\\\":9295,\\\"description\\\":\\\"e2e40 reserved\\\",\\\"agentLabel\\\":\\\"${OWNER_LABEL}\\\"}\")\" \"400\" \"A new tunnel on 9295: 400 (reserved)\" || true\nRESP=$(api_post \"tunnels\" \"{\\\"subdomain\\\":\\\"${HOLD_SUB}\\\",\\\"port\\\":${HOLD_PORT},\\\"description\\\":\\\"e2e40 holder\\\",\\\"agentLabel\\\":\\\"${OWNER_LABEL}\\\"}\")\nHOLD_ID=$(json_get \"$RESP\" '.tunnel.id // empty')\nAUDIT_HOLD=$(api_get \"audit?limit=1\" | jq '.entries[0].id // 0' 2>/dev/null || echo \"0\")\nsudo systemctl stop lamalibre-lamaste-serverd\nsudo bash -c \"jq 'map(if .id == \\\"${HOLD_ID}\\\" then .port = 9295 else . end)' ${STATE_DIR}/tunnels.json > ${WORK_DIR}/tunnels.json && cat ${WORK_DIR}/tunnels.json > ${STATE_DIR}/tunnels.json\"\nrestart_panel\n# Nothing listens on 9295 right after a restart whatever the panel decides:\n# its start-up mail sync decides it, and records the refusal when it does.\nrefused_since_hold() { api_get \"audit?action=mail.submission.refused&limit=10\" | jq -c --argjson base \"${AUDIT_HOLD}\" '[.entries[]? | select(.id > $base)]' 2>/dev/null || echo \"[]\"; }\nrefusal_audited() { [ \"$(refused_since_hold | jq 'length' 2>/dev/null || echo 0)\" -gt 0 ]; }\nwait_for 60 refusal_audited || true\nREFUSED=$(refused_since_hold)\nassert_json_field \"$REFUSED\" '.[0].details.reason' 'tunnel' \"Audited: mail.submission.refused {reason: tunnel}\" || true\nif wait_for 60 not_listening; then log_pass \"The listener does not run while a tunnel holds 9295\"; else log_fail \"The listener runs beside a tunnel on 9295\"; fi\nassert_contains \"$(api_get \"notifications?limit=20\")\" \"A tunnel uses port 9295\" \"The administrators are told\" || true\nif wait_for 60 notifier_is filesystem; then log_pass \"Authelia's mail goes to a file meanwhile\"; else log_fail \"Authelia's notifier: $(notifier_kind)\"; fi\nassert_eq \"$(api_get \"tunnels\" | jq -r --arg i \"${HOLD_ID}\" '.tunnels[]? | select(.id == $i) | .port' 2>/dev/null)\" \"9295\" \"The tunnel is left where it is\" || true\nsudo systemctl stop lamalibre-lamaste-serverd\nsudo bash -c \"jq 'map(if .id == \\\"${HOLD_ID}\\\" then .port = ${HOLD_PORT} else . end)' ${STATE_DIR}/tunnels.json > ${WORK_DIR}/tunnels.json && cat ${WORK_DIR}/tunnels.json > ${STATE_DIR}/tunnels.json\"\nrestart_panel\nif wait_for 60 listening; then log_pass \"The tunnel moved: the listener runs again\"; else log_fail \"The listener did not come back\"; fi\nRECOVERED=$(api_get \"audit?action=mail.submission.recovered&limit=10\" | jq -c --argjson base \"${AUDIT_HOLD}\" '[.entries[]? | select(.id > $base)]' 2>/dev/null || echo \"[]\")\nassert_json_field \"$RECOVERED\" '.[0].details.previous' 'tunnel' \"Audited: mail.submission.recovered {previous: tunnel}\" || true\nif wait_for 60 notifier_is smtp; then log_pass \"…Authelia submits to it again\"; else log_fail \"Authelia's notifier: $(notifier_kind)\"; fi\napi_delete \"tunnels/${HOLD_ID}\" > /dev/null 2>&1 || true\nlocal_wait_authelia \"${DOMAIN}\"\n\n# ===========================================================================\n# 6. A domain's own sender\n# ==========================================================================="
     },
     {
       "id": "a-domain-s-sender-over-the-relay-s-transport",
       "label": "A domain's sender over the relay's transport",
       "steps": [
         {
-          "id": "step-111",
+          "id": "step-114",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2003,7 +2002,7 @@
           ]
         },
         {
-          "id": "step-112",
+          "id": "step-115",
           "label": "domains mail ${DOMAIN} sender: a sender alone (no transport of its own)",
           "target": "local",
           "continueOnError": true,
@@ -2025,7 +2024,7 @@
           }
         },
         {
-          "id": "step-113",
+          "id": "step-116",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2042,7 +2041,7 @@
           ]
         },
         {
-          "id": "step-114",
+          "id": "step-117",
           "label": "domains mail ${DOMAIN} test: sent",
           "target": "local",
           "continueOnError": true,
@@ -2064,7 +2063,7 @@
           }
         },
         {
-          "id": "step-116",
+          "id": "step-119",
           "label": "…From the domain's sender, over the relay's sink",
           "target": "local",
           "continueOnError": true,
@@ -2086,7 +2085,7 @@
           }
         },
         {
-          "id": "step-117",
+          "id": "step-120",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2103,7 +2102,7 @@
           ]
         },
         {
-          "id": "step-118",
+          "id": "step-121",
           "label": "domains mail ${DOMAIN} clear",
           "target": "local",
           "continueOnError": true,
@@ -2125,7 +2124,7 @@
           }
         },
         {
-          "id": "step-119",
+          "id": "step-122",
           "label": "…the domain has no row of its own",
           "target": "local",
           "continueOnError": true,
@@ -2154,7 +2153,7 @@
       "label": "The budget: an administrator's invitations until the ceiling",
       "steps": [
         {
-          "id": "step-120",
+          "id": "step-123",
           "label": "Set SENT",
           "target": "local",
           "op": {
@@ -2171,7 +2170,7 @@
           ]
         },
         {
-          "id": "step-121",
+          "id": "step-124",
           "label": "Set CEILING",
           "target": "local",
           "op": {
@@ -2188,7 +2187,7 @@
           ]
         },
         {
-          "id": "step-122",
+          "id": "step-125",
           "label": "Set LIMIT",
           "target": "local",
           "op": {
@@ -2205,7 +2204,7 @@
           ]
         },
         {
-          "id": "step-123",
+          "id": "step-126",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2222,7 +2221,7 @@
           ]
         },
         {
-          "id": "step-124",
+          "id": "step-127",
           "label": "mail limit ${LIMIT}: the ceiling one above the ${SENT} sent in 24 h",
           "target": "local",
           "continueOnError": true,
@@ -2244,7 +2243,7 @@
           }
         },
         {
-          "id": "step-125",
+          "id": "step-128",
           "label": "GET /api/audit?limit=1",
           "target": "host",
           "op": {
@@ -2262,7 +2261,7 @@
           ]
         },
         {
-          "id": "step-126",
+          "id": "step-129",
           "label": "Set INV",
           "target": "local",
           "op": {
@@ -2279,7 +2278,7 @@
           ]
         },
         {
-          "id": "step-127",
+          "id": "step-130",
           "label": "An administrator's invitation: mailed (the last of the ceiling is the administrators')",
           "target": "local",
           "continueOnError": true,
@@ -2301,7 +2300,7 @@
           }
         },
         {
-          "id": "step-128",
+          "id": "step-131",
           "label": "Set INV",
           "target": "local",
           "op": {
@@ -2318,7 +2317,7 @@
           ]
         },
         {
-          "id": "step-129",
+          "id": "step-132",
           "label": "The next one: deferred-budget, its link answered for sharing another way",
           "target": "local",
           "continueOnError": true,
@@ -2340,7 +2339,7 @@
           }
         },
         {
-          "id": "step-130",
+          "id": "step-133",
           "label": "GET /api/audit?action=mail.budget.exhausted&limit=10",
           "target": "host",
           "op": {
@@ -2358,7 +2357,7 @@
           ]
         },
         {
-          "id": "step-131",
+          "id": "step-134",
           "label": "Audited: mail.budget.exhausted",
           "target": "local",
           "continueOnError": true,
@@ -2380,7 +2379,7 @@
           }
         },
         {
-          "id": "step-132",
+          "id": "step-135",
           "label": "GET /api/settings/mail: at the ceiling, when sending resumes",
           "target": "local",
           "continueOnError": true,
@@ -2402,7 +2401,7 @@
           }
         },
         {
-          "id": "step-133",
+          "id": "step-136",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2419,7 +2418,7 @@
           ]
         },
         {
-          "id": "step-134",
+          "id": "step-137",
           "label": "Back to 500",
           "target": "local",
           "continueOnError": true,
@@ -2448,7 +2447,7 @@
       "label": "The mail server down: invitations still answer, Authelia still signs in",
       "steps": [
         {
-          "id": "step-136",
+          "id": "step-139",
           "label": "Set INV",
           "target": "local",
           "op": {
@@ -2465,7 +2464,7 @@
           ]
         },
         {
-          "id": "step-137",
+          "id": "step-140",
           "label": "An invitation: mail failed, its link answered",
           "target": "local",
           "continueOnError": true,
@@ -2487,7 +2486,7 @@
           }
         },
         {
-          "id": "step-139",
+          "id": "step-142",
           "label": "${USER_ONE} still signs in",
           "target": "local",
           "continueOnError": true,
@@ -2515,7 +2514,7 @@
       "label": "No transport: back as before",
       "steps": [
         {
-          "id": "step-141",
+          "id": "step-144",
           "label": "Set OUT",
           "target": "local",
           "op": {
@@ -2532,7 +2531,7 @@
           ]
         },
         {
-          "id": "step-142",
+          "id": "step-145",
           "label": "mail clear",
           "target": "local",
           "continueOnError": true,
@@ -2554,7 +2553,7 @@
           }
         },
         {
-          "id": "step-144",
+          "id": "step-147",
           "label": "Audited: mail.transport.cleared",
           "target": "local",
           "continueOnError": true,
