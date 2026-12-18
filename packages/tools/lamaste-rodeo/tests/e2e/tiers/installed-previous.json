@@ -22,6 +22,7 @@
           "target": "host",
           "op": {
             "type": "exec",
+            "timeoutSeconds": 1800,
             "command": "# inlined bash"
           },
           "bash": "set -euo pipefail\n# A live relay was installed while the previous release was the latest; the\n# candidate is published afterwards and reached through Panel Update. The\n# campaign mirrors that order: this tier runs before the candidate is on the\n# registry, so `latest` is the previous release, with the libraries it was\n# released with (a release before 4.7 pins nothing and would otherwise\n# resolve the candidate's core).\nPREVIOUS=\"$(npm view @lamalibre/create-lamaste dist-tags.latest)\"\necho \"installing ${PREVIOUS}\"\nnpm install -g \"@lamalibre/create-lamaste@${PREVIOUS}\"\ncreate-lamaste --dev --skip-harden --yes\n"

@@ -35,17 +35,20 @@
     "node-ready": {
       "level": 1,
       "description": "Node.js 22.x installed, apt cache warm",
-      "coordinated": false
+      "coordinated": false,
+      "sectionTimeoutSeconds": 3600
     },
     "installed": {
       "level": 2,
       "description": "Lamaste installed (create-lamaste completed)",
-      "coordinated": false
+      "coordinated": false,
+      "sectionTimeoutSeconds": 5400
     },
     "installed-previous": {
       "level": 2,
       "description": "The registry's latest release, installed before the candidate is published (upgrade suite)",
-      "coordinated": false
+      "coordinated": false,
+      "sectionTimeoutSeconds": 3600
     },
     "provisioned": {
       "level": 3,
