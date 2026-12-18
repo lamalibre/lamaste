@@ -227,6 +227,8 @@ Changes any of: carrying agent, access mode, request body limit, enabled state. 
 | `accessMode`    | `string`  | Optional; non-restricted is admin only | `restricted`, `authenticated`, `public` |
 | `maxBodySizeMb` | `integer` | Optional; 1 - 10240 (agents: 1 - 100)  | Largest request body in MiB             |
 
+A change of `enabled` or `accessMode` renders who may reach the relay's hosts in the request. When it gives an external member granted the tunnel its host group and Authelia has not loaded that yet, the answer is `503` `authelia_reload_unconfirmed` with `Retry-After: 60` ([Users API](users.md#authelia-has-not-loaded-the-change)): the change is saved — read the tunnel again rather than sending it again.
+
 At least one field is required; unknown fields are rejected.
 
 ```bash

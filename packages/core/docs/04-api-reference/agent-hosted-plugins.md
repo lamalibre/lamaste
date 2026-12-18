@@ -1123,6 +1123,8 @@ All admin only.
 
 `{ tunnelId }` — see [Moving from a bound tunnel](#moving-from-a-bound-tunnel). `{ webSurface }`. Refused: `exists`, `not_bound`, `shared_tunnel` (other routes are bound there), `tunnel_disabled`, `not_hosted`, `not_approved`, `hostname_taken`, `web_tree` (`409`), `not_found` (`404`), `gatekeeper` (`503`, a restricted tunnel's grants could not be read or copied).
 
+After the move the hosts are rendered in the request: when an external member granted the tunnel gains the site's host group and Authelia has not loaded it, the answer is `503` `authelia_reload_unconfirmed` with `Retry-After: 60` ([Users API](users.md#authelia-has-not-loaded-the-change)) — **the move is made**. Do not send it again: a retry answers `409` `exists`, meaning the earlier move took effect; read `GET /api/plugins/:name/web-surface` instead. The same holds for `PATCH /api/tunnels/:id` (enabled, access mode): its `503` means the change is saved.
+
 #### `PUT /api/plugins/:name/web-surface/routes/:route`
 
 Joins plugin `:route`'s user surface to the site plugin `:name` owns ([Joined plugins](#joined-plugins)). `{ webSurface }`, whose `site.joined` lists every joined route as `{ route, served, reason }` (`reason` while not served: `site_not_served`, `not_installed`, `no_identity`, `not_approved`, `not_hosted`). Refused: `invalid_route`, `not_agent_hosted`, `not_plugin_domain`, `too_many_routes` (`400`), `not_found` (`404`), `served_elsewhere` (`409`). 30 a minute. Audit `plugin.web-surface.route.joined`.
