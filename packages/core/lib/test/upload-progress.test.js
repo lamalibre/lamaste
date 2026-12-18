@@ -111,17 +111,21 @@ test(
     // half's reads, or the kernel growing its buffers) does not matter.
     //
     // The half: a raw TCP server that reads only when told, a bite at a
-    // time. The relay: an http.request with one block written on its own
-    // and, a tick later, a long tail queued behind it. A socket counts a
-    // write as taken once all of it is, and writes queued behind one in
-    // flight go out together as one, so the tail can only be taken whole —
-    // which empties the buffer and fires 'drain'. A rise seen before any
-    // 'drain' therefore leaves part of the tail queued, and uncounted.
+    // time. The relay: an http.request with a first write and, a tick
+    // later, a tail as long queued behind it. The request corks what is
+    // written in one tick into one socket write, and a socket counts a
+    // write as taken once all of it is — so the first write is taken whole
+    // or not at all, and the tail, queued behind it, only whole, which
+    // empties the buffer and fires 'drain'. Counted from when the tail is
+    // queued, a rise seen before the buffer empties is therefore the first
+    // write, and nothing queued behind it. Each attempt starts once the
+    // previous one has all gone.
     //
     // How much the kernel takes unread depends on the host's buffers (Node
     // cannot set them on a TCP socket, and Linux grows them as data comes):
-    // an attempt that ends in 'drain' proves nothing and is made again with
-    // a tail twice as long. No timing decides the outcome.
+    // a first write the kernel took whole before the tail was queued shows
+    // nothing, and the attempt is made again with a first write twice as
+    // large. No timing decides the outcome.
     const net = await import('node:net');
     const http = await import('node:http');
     const MIB = 1024 * 1024;
@@ -169,48 +173,67 @@ test(
     req.on('error', () => {});
     let drains = 0;
     req.on('drain', () => (drains += 1));
-    // Every block is this one buffer: a long tail costs no memory.
+    // Every block is this one buffer: large writes cost no memory.
     const block = Buffer.alloc(16 * MIB, 'a');
     try {
       req.flushHeaders();
       await connected;
       if (req.socket.connecting) await new Promise((r) => req.socket.once('connect', r));
       await tick();
-      let tailBlocks = 4;
+      let blocks = 1;
       for (let attempt = 1; ; attempt += 1) {
-        assert.ok(tailBlocks <= 128, 'every attempt ended in drain, up to a 2 GiB tail');
+        assert.ok(
+          blocks <= 32,
+          'no first write, up to 512 MiB, showed progress before the buffer emptied',
+        );
+        // The previous attempt finishes first: the half reads until nothing
+        // is queued, so this attempt starts from an empty connection.
+        for (let bites = 0; req.socket.writableLength > 0 || req.writableNeedDrain; bites += 1) {
+          assert.ok(bites < 4096, 'the previous attempt never finished');
+          await readBite(req.socket);
+          await tick();
+        }
+        // The first write (one socket write: one tick), then the tail.
+        // The starting count and 'drain' are taken only once the tail is
+        // queued.
+        const writeBlocks = () => {
+          for (let i = 0; i < blocks; i += 1) req.write(block);
+        };
+        writeBlocks();
+        await tick();
+        writeBlocks();
+        await tick();
         const drainsBefore = drains;
         const before = bytesTaken(req);
-        // The first block on its own; the tail a tick later, queued behind it.
-        req.write(block);
-        await tick();
-        for (let i = 0; i < tailBlocks; i += 1) req.write(block);
+        // Everything this attempt queued has gone: 'drain', or — since the
+        // event can come after the count it follows — the socket's own
+        // state says so.
+        const emptied = () =>
+          drains !== drainsBefore || req.socket.writableLength === 0 || !req.writableNeedDrain;
         // The half reads until the count moves, or the buffer empties.
         let rose = false;
-        for (let bites = 0; bites < 1024; bites += 1) {
-          if (bytesTaken(req) !== before || drains !== drainsBefore) {
+        for (let bites = 0; bites < 4096; bites += 1) {
+          if (bytesTaken(req) !== before || emptied()) {
             rose = bytesTaken(req) !== before;
             break;
           }
           await readBite(req.socket);
           await tick();
         }
-        if (drains !== drainsBefore || !rose) {
-          // Everything went at once: nothing shown. A longer tail.
-          tailBlocks *= 2;
+        if (emptied() || !rose) {
+          // The first write had gone before the tail was queued: nothing
+          // shown. A first write twice as large.
+          blocks *= 2;
           continue;
         }
-        // It rose with no 'drain', and the connection is still full. The
-        // rise is whole writes (several may complete in one tick before
-        // the half reads), never what is still queued: of what this
-        // attempt wrote, at least one block is not counted (the
-        // chunked-encoding framing is a few bytes a write).
+        // It rose with no 'drain', and the connection is still full: by the
+        // first write (and its chunked-encoding framing, a few bytes a
+        // block), never by what is queued behind it.
+        const size = blocks * block.length;
         const taken = bytesTaken(req) - before;
-        const written = (1 + tailBlocks) * block.length;
-        assert.ok(taken >= block.length, `attempt ${attempt}: took ${taken}`);
         assert.ok(
-          taken <= written - block.length + 64 * (1 + tailBlocks),
-          `attempt ${attempt}: took ${taken} of ${written}, counting what is still queued`,
+          taken >= size && taken < size + 64 * blocks,
+          `attempt ${attempt}: took ${taken} of a ${size}-byte first write`,
         );
         assert.equal(req.writableNeedDrain, true, 'still full');
         break;
