@@ -36,7 +36,8 @@ import {
 } from '@lamalibre/lamaste';
 import { getConfig } from '../../lib/config.js';
 import { getTrustedScopes } from '../../lib/trusted-scopes.js';
-import { primaryDomainName, resolveActiveDomain } from '../../lib/domains.js';
+import { primaryDomainName, renderHostsNow, resolveActiveDomain } from '../../lib/domains.js';
+import { assertNoUnconfirmedWidening } from '../../lib/users-reload.js';
 import { sendFailure } from '../../lib/app-error.js';
 import { readTunnels, readSites } from '../../lib/state.js';
 import { getAgentHostFactsHash, loadAgentRegistry } from '../../lib/mtls.js';
@@ -634,8 +635,9 @@ export default async function tunnelRoutes(fastify, _opts) {
         return reply.code(400).send({ error: 'Domain and email must be configured' });
       }
 
+      let updated;
       try {
-        return await updateTunnel({
+        updated = await updateTunnel({
           id,
           enabled: body.enabled,
           agentLabel: body.agentLabel,
@@ -667,6 +669,27 @@ export default async function tunnelRoutes(fastify, _opts) {
           details: err.message,
         });
       }
+      // A tunnel enabled or made restricted gives the external members
+      // granted it their host group: rendered now, and not answered as done
+      // while Authelia has not loaded it (503, Retry-After) — the change is
+      // made either way.
+      if (body.enabled !== undefined || body.accessMode !== undefined) {
+        let warnings = [];
+        try {
+          ({ warnings } = await renderHostsNow({ logger: request.log }));
+        } catch (err) {
+          request.log.warn({ err: err.message }, 'Rendering the hosts failed');
+        }
+        try {
+          assertNoUnconfirmedWidening(warnings);
+        } catch (err) {
+          return sendFailure(request, reply, err, 'Refused');
+        }
+        if (warnings.length > 0) {
+          return { ...updated, warnings: [...(updated?.warnings ?? []), ...warnings] };
+        }
+      }
+      return updated;
     },
   );
 

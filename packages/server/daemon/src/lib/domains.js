@@ -1279,6 +1279,29 @@ export function scheduleHostRender() {
   }, HOST_RENDER_DELAY_MS);
 }
 
+/**
+ * Render the hosts now, in the request that changed a tunnel or site (a
+ * tunnel enabled or made restricted, a user surface moved to its site),
+ * instead of waiting for {@link scheduleHostRender}: a host group it gives
+ * an external member lets them in, so the route answers 503 while
+ * Authelia has not loaded it (assertNoUnconfirmedWidening), as for a
+ * membership. The scheduled render is dropped — this one reads the same
+ * state. Nothing to render while no domain has external members.
+ *
+ * @param {{ logger?: import('pino').Logger }} [opts]
+ * @returns {Promise<{ warnings: object[] }>}
+ */
+export async function renderHostsNow({ logger } = {}) {
+  if (hostRenderTimer) hostRenderTimers.clear(hostRenderTimer);
+  hostRenderTimer = null;
+  const db = await getStateDb();
+  if (!db.prepare("SELECT 1 FROM domain_members WHERE kind = 'external' LIMIT 1").get()) {
+    return { warnings: [] };
+  }
+  const result = await syncDomainAccess({ logger });
+  return { warnings: result.warnings ?? [] };
+}
+
 /** Audit and notify the start and the end of a failure streak (steps only, never members). */
 async function recordRenderOutcome(failures, logger) {
   const failing = failures.length > 0;

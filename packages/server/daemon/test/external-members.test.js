@@ -164,6 +164,7 @@ before(async () => {
     ...(await import('../src/lib/invitations.js')),
     ...(await import('../src/lib/plugins.js')),
     ...(await import('../src/lib/plugin-oidc.js')),
+    ...(await import('../src/lib/users-reload.js')),
   };
   await lib.loadConfig();
   lib.setAutheliaForTests({
@@ -691,6 +692,73 @@ function manualTimers() {
     },
   };
 }
+
+test('a tunnel enabled with a grant for an external member renders now: 503 while Authelia has not loaded the host group, the scheduled render dropped', async (t) => {
+  const previous = await lib.readTunnels();
+  const disabled = {
+    id: 't-enable',
+    subdomain: 'enable',
+    fqdn: 'enable.samplepark.tr',
+    port: 20092,
+    type: 'app',
+    accessMode: 'restricted',
+    enabled: false,
+    agentLabel: 'corral',
+    createdAt: '2026-10-26T00:00:00.000Z',
+  };
+  await lib.writeTunnels([...previous, disabled]);
+  await lib.syncDomainAccess({ logger: quietLog });
+  const hostRender = manualTimers();
+  lib.setHostRenderTimersForTests(hostRender);
+  t.after(() => lib.setHostRenderTimersForTests(null));
+  const granted = await call('POST', '/api/gatekeeper/grants', {
+    principalType: 'user',
+    principalId: 'ext',
+    resourceType: 'tunnel',
+    resourceId: 't-enable',
+  });
+  assert.equal(granted.statusCode, 201, granted.body);
+  assert.doesNotMatch(await readFile(usersFile, 'utf-8'), /enable\.samplepark\.tr/);
+  lib.setAutheliaForTests({
+    usersFile,
+    restart: async () => {
+      restarts += 1;
+    },
+    domainAccess: async () => ({ changed: false }),
+    reloadLog: {
+      offset: async () => 0,
+      wait: async () => ({ outcome: 'timeout', offset: 0 }),
+    },
+    clock: { now: () => Date.now(), sleep: async () => {} },
+    running: async () => 'running',
+  });
+  try {
+    // What PATCH /api/tunnels/:id {enabled: true} does: the state written
+    // (which schedules a render), then the hosts rendered in the request.
+    await lib.writeTunnels([...previous, { ...disabled, enabled: true }]);
+    assert.ok(hostRender.pending, 'the write scheduled a render');
+    const { warnings } = await lib.renderHostsNow({ logger: quietLog });
+    assert.equal(hostRender.pending, null, 'the scheduled render is dropped');
+    assert.match(await readFile(usersFile, 'utf-8'), /enable\.samplepark\.tr/);
+    assert.ok(warnings.some((w) => w.code === 'authelia_reload_unconfirmed' && w.widens));
+    assert.throws(
+      () => lib.assertNoUnconfirmedWidening(warnings),
+      (err) => err.statusCode === 503 && err.retryAfter === 60,
+    );
+  } finally {
+    lib.setAutheliaForTests({
+      usersFile,
+      restart: async () => {
+        restarts += 1;
+      },
+      domainAccess: async () => ({ changed: false }),
+    });
+    await call('DELETE', `/api/gatekeeper/grants/${granted.json().grant.grantId}`);
+    await lib.writeTunnels(previous);
+    lib.forgetUnconfirmedWideningsForTests();
+    await lib.syncDomainAccess({ logger: quietLog });
+  }
+});
 
 test('the touch of the start and the identity tick: a hand edit gets the owned groups back, the edit kept', async () => {
   await lib.syncDomainAccess({ logger: quietLog });

@@ -25,6 +25,9 @@ import {
   webSurfaceStatus,
 } from '../../lib/web-surface.js';
 import { reconcileNativeClientHosts } from '../../lib/native-apps.js';
+import { renderHostsNow } from '../../lib/domains.js';
+import { assertNoUnconfirmedWidening } from '../../lib/users-reload.js';
+import { sendFailure as sendAppFailure } from '../../lib/app-error.js';
 
 const PluginNameParamSchema = z.object({
   name: z
@@ -126,13 +129,12 @@ export default async function pluginWebSurfaceRoutes(fastify, _opts) {
     async (request, reply) => {
       const route = await routeOf(request);
       const { tunnelId } = MoveBodySchema.parse(request.body);
+      let webSurface;
       try {
-        return {
-          webSurface: await moveWebSurfaceFromTunnel(route, tunnelId, {
-            actor: actorFromRequest(request),
-            logger: request.log,
-          }),
-        };
+        webSurface = await moveWebSurfaceFromTunnel(route, tunnelId, {
+          actor: actorFromRequest(request),
+          logger: request.log,
+        });
       } catch (err) {
         return sendFailure(
           request,
@@ -141,6 +143,21 @@ export default async function pluginWebSurfaceRoutes(fastify, _opts) {
           'Failed to move the user surface to the web surface',
         );
       }
+      // The tunnel's restricted grants are now the site's: its host group
+      // rendered now, and not answered as done while Authelia has not
+      // loaded it (503, Retry-After) — the move is made either way.
+      let warnings = [];
+      try {
+        ({ warnings } = await renderHostsNow({ logger: request.log }));
+      } catch (err) {
+        request.log.warn({ err: err.message }, 'Rendering the hosts failed');
+      }
+      try {
+        assertNoUnconfirmedWidening(warnings);
+      } catch (err) {
+        return sendAppFailure(request, reply, err, 'Refused');
+      }
+      return warnings.length > 0 ? { webSurface, warnings } : { webSurface };
     },
   );
 
