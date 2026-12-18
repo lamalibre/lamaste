@@ -834,6 +834,101 @@ test('an events pull while the slot is taken: 429 too_many_pulls, the loop backs
  * The gateway as a consumer that does not use the SDK would meet it: any
  * stream it likes, over HTTP/2, as consumer `leave`.
  */
+/**
+ * A gateway with a consumer share of one, on raw HTTP/2 streams: a call that
+ * kept its slot would turn the next one into a 429. `deadProvider` points
+ * the provider at a port nothing listens on.
+ */
+async function singleSlotGateway() {
+  const ctl = { deadProvider: false };
+  const gateway = createPeerGateway({
+    ...gatewayOptions,
+    maxInFlightPerConsumer: 1,
+    providerTarget: async (name, scope) => {
+      const resolved = await gatewayOptions.providerTarget(name, scope);
+      return ctl.deadProvider && resolved.kind === 'ok'
+        ? { ...resolved, target: { ...resolved.target, port: 1 } }
+        : resolved;
+    },
+  });
+  const server = http2.createServer((req, res) => void gateway(req, res, 'leave'));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  const open = (target, headers = {}) =>
+    session.request({
+      ':method': 'GET',
+      ':path': target,
+      'x-lamalibre-peer-scope': 'directory:read',
+      ...headers,
+    });
+  const answer = (stream) =>
+    new Promise((resolve, reject) => {
+      let h = {};
+      let text = '';
+      stream.on('response', (r) => (h = r));
+      stream.setEncoding('utf8');
+      stream.on('data', (d) => (text += d));
+      stream.on('end', () => resolve({ status: h[':status'], headers: h, text }));
+      stream.on('error', reject);
+      stream.end();
+    });
+  const call = (target, headers) => answer(open(target, headers));
+  return {
+    ctl,
+    open,
+    call,
+    close: async () => {
+      session.close();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('a consumer that resets its stream mid-call gives its slot back', async () => {
+  const gw = await singleSlotGateway();
+  try {
+    const waiting = state.slowWaiters.length;
+    const stream = gw.open('/slow');
+    stream.on('error', () => {});
+    stream.end();
+    await waitFor(() => state.slowWaiters.length === waiting + 1);
+    const cancelled = state.slowCancelled;
+    stream.close(http2.constants.NGHTTP2_CANCEL);
+    // The relay cancels the forward: the provider sees its call go away…
+    await waitFor(() => state.slowCancelled === cancelled + 1);
+    // …and the consumer's slot is free for its next call.
+    await waitFor(async () => (await gw.call('/units/7')).status === 200);
+    const again = await gw.call('/units/8');
+    assert.equal(again.status, 200, 'the reset call holds no slot');
+  } finally {
+    releaseSlow();
+    await gw.close();
+  }
+});
+
+test('a call the relay answers 504 or 502 gives its slot back', async () => {
+  const gw = await singleSlotGateway();
+  try {
+    // No headers within the call's timeout (the floor, 1 s): 504 timeout.
+    const timedOut = await gw.call('/slow', { 'x-lamalibre-peer-timeout': '1000' });
+    assert.equal(timedOut.status, 504);
+    assert.equal(timedOut.headers['x-lamalibre-peer-relay'], 'timeout');
+    assert.equal((await gw.call('/units/1')).status, 200, 'the 504 gave its slot back');
+    // The provider's port refuses: 502, twice — the first kept no slot.
+    gw.ctl.deadProvider = true;
+    for (let i = 0; i < 2; i += 1) {
+      const unreachable = await gw.call('/units/2');
+      assert.equal(unreachable.status, 502, `attempt ${i + 1}`);
+      assert.equal(unreachable.headers['x-lamalibre-peer-relay'], 'provider_unreachable');
+    }
+    gw.ctl.deadProvider = false;
+    assert.equal((await gw.call('/units/3')).status, 200, 'the 502s gave their slots back');
+  } finally {
+    releaseSlow();
+    await gw.close();
+  }
+});
+
 async function rawGateway() {
   const gateway = createPeerGateway(gatewayOptions);
   const server = http2.createServer((req, res) => void gateway(req, res, 'leave'));
@@ -985,6 +1080,62 @@ test('a provider with its calls open: 503 peer_unavailable busy, then calls go a
   releaseSlow();
   await Promise.all(open);
   assert.equal((await consumer.peers.json('directory:read', 'GET', '/units/2')).unit, '2');
+});
+
+test('a consumer with its share of calls open: 429 too_many_calls, then calls go again', async () => {
+  // A gateway whose consumer share (2) is below its provider's (10): the
+  // consumer is told it has too many calls open, never that the provider
+  // is busy. Raw streams, as a consumer that does not use the SDK.
+  const gateway = createPeerGateway({
+    ...gatewayOptions,
+    maxInFlightPerConsumer: 2,
+    maxInFlightPerProvider: 10,
+  });
+  const server = http2.createServer((req, res) => void gateway(req, res, 'leave'));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  const call = (target) =>
+    new Promise((resolve, reject) => {
+      const stream = session.request({
+        ':method': 'GET',
+        ':path': target,
+        'x-lamalibre-peer-scope': 'directory:read',
+      });
+      let headers = {};
+      let text = '';
+      stream.on('response', (h) => (headers = h));
+      stream.setEncoding('utf8');
+      stream.on('data', (d) => (text += d));
+      stream.on('end', () => resolve({ headers, body: text ? JSON.parse(text) : null }));
+      stream.on('error', reject);
+      stream.end();
+    });
+  try {
+    const open = [call('/slow'), call('/slow')];
+    await waitFor(() => state.slowWaiters.length === 2);
+    const refused = await call('/units/1');
+    assert.equal(refused.headers[':status'], 429);
+    assert.equal(refused.headers['x-lamalibre-peer-relay'], 'too_many_calls');
+    assert.equal(refused.headers['retry-after'], '1');
+    assert.equal(refused.body.peer.code, 'too_many_calls');
+    assert.equal(refused.body.maxInFlight, 2);
+    // Nothing of it reached the provider.
+    assert.equal(state.slowWaiters.length, 2);
+    releaseSlow();
+    const answered = await Promise.all(open);
+    assert.deepEqual(
+      answered.map((r) => r.headers[':status']),
+      [200, 200],
+    );
+    // The slots are given back with the answers.
+    const again = await call('/units/2');
+    assert.equal(again.headers[':status'], 200);
+    assert.equal(again.body.unit, '2');
+  } finally {
+    releaseSlow();
+    session.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test("a provider's connection headers do not break the answer", async () => {

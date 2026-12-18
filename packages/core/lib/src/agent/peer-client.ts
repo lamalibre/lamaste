@@ -90,7 +90,7 @@ export class PeerCallError extends Error {
   readonly code: string;
   /** The HTTP status, when there was an answer. */
   readonly status: number | null;
-  /** Seconds the relay asked to wait (`peer_unavailable`). */
+  /** Seconds the relay asked to wait (`peer_unavailable`, `too_many_calls`). */
   readonly retryAfter: number | null;
   /** The relay's reason, when it gave one: the provider's unavailability (`down_tunnel`, …) or, with `bad_path`, the path's problem (`dot_segment`, …). */
   readonly reason: string | null;

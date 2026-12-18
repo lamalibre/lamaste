@@ -116,7 +116,7 @@ export const PEER_RELAY_HEADER = 'x-lamalibre-peer-relay';
  * provider's answer: refusals (`bad_path`, `hop_limit`, `not_granted`,
  * `endpoint_not_allowed`, `delegation_invalid`, `user_not_entitled`,
  * `version_mismatch`, `too_large`, `peer_unavailable`, `hooks_not_approved`,
- * `hook_rejected`, `hook_failed`, `too_many_pulls`) and failures of the forward itself
+ * `hook_rejected`, `hook_failed`, `too_many_pulls`, `too_many_calls`) and failures of the forward itself
  * (`provider_unreachable`, `provider_unauthenticated`, `timeout`,
  * `relay_error`).
  */
@@ -135,6 +135,7 @@ export const PEER_RELAY_CODES = [
   'hook_rejected',
   'hook_failed',
   'too_many_pulls',
+  'too_many_calls',
   'provider_unreachable',
   'provider_unauthenticated',
   'timeout',
@@ -213,6 +214,15 @@ export const PEER_EVENTS_WAIT_MAX_MS = 25_000;
  * together; one more is answered `503 peer_unavailable` (`busy`).
  */
 export const PEER_PROVIDER_MAX_IN_FLIGHT = 128;
+
+/**
+ * Calls one consumer keeps open at a time, to every provider together; one
+ * more is answered `429 too_many_calls` with `Retry-After`. A consumer's
+ * own load is its own: one consumer cannot hold a provider's every slot
+ * (`PEER_PROVIDER_MAX_IN_FLIGHT`) and turn the others away. Event pulls
+ * and edge reads are not calls (one each is allowed per consumer).
+ */
+export const PEER_CONSUMER_MAX_IN_FLIGHT = 16;
 
 /**
  * The longest a peer call's answer stays open (a stream, a slow download):
