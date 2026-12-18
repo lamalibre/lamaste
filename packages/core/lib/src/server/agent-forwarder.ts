@@ -105,6 +105,8 @@ import {
   AGENT_HALF_APP_PREFIX,
   USER_SURFACE_API_PREFIX,
   USER_SURFACE_MAX_RESPONSE_SECONDS,
+  USER_SURFACE_MAX_IN_FLIGHT,
+  USER_SURFACE_IN_FLIGHT_RETRY_AFTER_SECONDS,
   USER_SURFACE_RETRY_AFTER_SECONDS,
   isUserSurfaceUrl,
   routerSegment,
@@ -467,6 +469,12 @@ export interface UserSurfaceOptions extends AgentForwardTimeouts {
    * {@link USER_SURFACE_MAX_RESPONSE_MS}).
    */
   readonly maxResponseMs?: number | undefined;
+  /**
+   * Requests one person keeps open to one route at a time — their browser
+   * sessions and every native grant together (default
+   * {@link USER_SURFACE_MAX_IN_FLIGHT}).
+   */
+  readonly maxInFlight?: number | undefined;
   /** The plugins' request hooks; without it every request streams through untouched. */
   readonly hooks?: RequestHookRuntime | undefined;
   /**
@@ -550,6 +558,9 @@ export async function userSurfacePlugin(
   const logger = opts.logger ?? fastify.log;
   const reserved = new Set<string>(RESERVED_API_PREFIXES);
   const maxResponseMs = opts.maxResponseMs ?? USER_SURFACE_MAX_RESPONSE_MS;
+  const maxInFlight = opts.maxInFlight ?? USER_SURFACE_MAX_IN_FLIGHT;
+  /** Requests open per route and person (`<route> <userId>`). */
+  const inFlight = new Map<string, number>();
 
   passBodiesThrough(fastify);
 
@@ -650,74 +661,98 @@ export async function userSurfacePlugin(
       return reply.code(400).send({ error: userSurfaceErrorText(400) });
     }
 
-    let plan: RequestHookPlan | null = null;
-    if (opts.hooks) {
-      const built = await buildRequestHookPlan(opts.hooks, target.plugin, method, targetPath);
-      if ('refuse' in built) {
-        return reply
-          .code(503)
-          .send({ error: userSurfaceErrorText(503), code: 'hooks_not_approved' });
-      }
-      plan = built;
+    // One person's open requests to this route, whatever carries them: a
+    // browser session or any of their native grants — a grant is one PKCE
+    // sign-in, so a person may hold any number, and a share per grant would
+    // be no bound on the person. Taken here, after every check that needs no
+    // forward, and given back once the forward is over (its answer sent or
+    // cut).
+    const slot = `${route} ${caller.userId}`;
+    const openNow = inFlight.get(slot) ?? 0;
+    if (openNow >= maxInFlight) {
+      return reply
+        .code(429)
+        .header('retry-after', String(USER_SURFACE_IN_FLIGHT_RETRY_AFTER_SECONDS))
+        .send({ error: userSurfaceErrorText(429) });
     }
-
-    const delegation = (await opts.delegationFor?.(route, caller)) ?? null;
-    const extraHeaders: Record<string, string> =
-      delegation !== null ? { [PEER_DELEGATION_HEADER]: delegation } : {};
-
-    // While the response is sent it can be ended: when its user loses
-    // access (the panel's sweep), and once it has lived maxResponseMs.
-    const startedAt = Date.now();
-    const ended: { reason: string | null } = { reason: null };
-    const end = (reason: string): void => {
-      if (ended.reason !== null || reply.raw.writableFinished) return;
-      ended.reason = reason;
-      reply.raw.destroy();
+    inFlight.set(slot, openNow + 1);
+    const releaseSlot = (): void => {
+      const left = (inFlight.get(slot) ?? 1) - 1;
+      if (left <= 0) inFlight.delete(slot);
+      else inFlight.set(slot, left);
     };
-    const lifetime = setTimeout(() => end('lifetime'), maxResponseMs);
-    lifetime.unref();
-    const untrack =
-      opts.trackResponse?.({
-        route,
-        plugin: target.plugin,
-        caller,
-        startedAt,
-        end,
-        grantId: relay.bearer?.grantId,
-      }) ?? null;
-    let outcome: ForwardOutcome;
     try {
-      outcome = await forward(
-        request,
-        reply,
-        target,
-        caller,
-        targetPath,
-        opts,
-        plan,
-        'user',
-        extraHeaders,
+      let plan: RequestHookPlan | null = null;
+      if (opts.hooks) {
+        const built = await buildRequestHookPlan(opts.hooks, target.plugin, method, targetPath);
+        if ('refuse' in built) {
+          return reply
+            .code(503)
+            .send({ error: userSurfaceErrorText(503), code: 'hooks_not_approved' });
+        }
+        plan = built;
+      }
+
+      const delegation = (await opts.delegationFor?.(route, caller)) ?? null;
+      const extraHeaders: Record<string, string> =
+        delegation !== null ? { [PEER_DELEGATION_HEADER]: delegation } : {};
+
+      // While the response is sent it can be ended: when its user loses
+      // access (the panel's sweep), and once it has lived maxResponseMs.
+      const startedAt = Date.now();
+      const ended: { reason: string | null } = { reason: null };
+      const end = (reason: string): void => {
+        if (ended.reason !== null || reply.raw.writableFinished) return;
+        ended.reason = reason;
+        reply.raw.destroy();
+      };
+      const lifetime = setTimeout(() => end('lifetime'), maxResponseMs);
+      lifetime.unref();
+      const untrack =
+        opts.trackResponse?.({
+          route,
+          plugin: target.plugin,
+          caller,
+          startedAt,
+          end,
+          grantId: relay.bearer?.grantId,
+        }) ?? null;
+      let outcome: ForwardOutcome;
+      try {
+        outcome = await forward(
+          request,
+          reply,
+          target,
+          caller,
+          targetPath,
+          opts,
+          plan,
+          'user',
+          extraHeaders,
+        );
+      } finally {
+        clearTimeout(lifetime);
+        untrack?.();
+      }
+      if (ended.reason !== null) {
+        outcome = { ...outcome, error: `ended by the relay: ${ended.reason}` };
+      }
+      logForwarded(
+        logger,
+        {
+          plugin: target.plugin,
+          caller,
+          method: request.method,
+          targetPath,
+          startedAt,
+          plan,
+          outcome,
+        },
+        { done: 'Forwarded user request', failed: 'User request not completed' },
       );
     } finally {
-      clearTimeout(lifetime);
-      untrack?.();
+      releaseSlot();
     }
-    if (ended.reason !== null) {
-      outcome = { ...outcome, error: `ended by the relay: ${ended.reason}` };
-    }
-    logForwarded(
-      logger,
-      {
-        plugin: target.plugin,
-        caller,
-        method: request.method,
-        targetPath,
-        startedAt,
-        plan,
-        outcome,
-      },
-      { done: 'Forwarded user request', failed: 'User request not completed' },
-    );
   };
 
   const routeOptions = { config: { ...opts.routeConfig } };

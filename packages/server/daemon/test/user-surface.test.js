@@ -114,6 +114,10 @@ function startFakeHalf() {
         });
         return;
       }
+      if (req.url === '/app/silent') {
+        // An application that never answers: the forwarder's headers timeout.
+        return;
+      }
       if (req.url === '/app/headers' || req.url === '/admin/headers') {
         // An application that tries to steer nginx and the browser.
         head(200, {
@@ -1071,9 +1075,127 @@ test('user surface: no response outlives its bound', async () => {
   }
 });
 
+test('user surface: one person holds at most their share of open requests — per user, across their browser and every native grant', async () => {
+  const { app } = await userSurfaceApp({
+    maxInFlight: 2,
+    // Gatekeeper's word stubbed: the user, and a native grant when the request names one.
+    verifyRelay: (request) => ({
+      ok: true,
+      username: 'ayse',
+      route: PLUGIN,
+      ...(request.headers['x-test-grant']
+        ? { bearer: { grantId: request.headers['x-test-grant'] } }
+        : {}),
+    }),
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = app.server.address().port;
+  const me = (headers = {}) => app.inject({ method: 'GET', url: '/api/fx/app/me', headers });
+  const open = [];
+  try {
+    const before = streams.length;
+    // Two native grants of the same person — two PKCE sign-ins — each holding one.
+    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-1' }));
+    open.push(await openStream(port, '/api/fx/app/stream', { 'x-test-grant': 'g-2' }));
+    for (const res of open) assert.equal(res.statusCode, 200);
+    for (let i = 0; i < 200 && streams.length < before + 2; i += 1) await sleep(5);
+
+    // The person's share is spent: a third request is refused before anything
+    // is forwarded — from the browser, from either grant, or from a new grant.
+    const seen = halfSeen;
+    for (const headers of [{}, { 'x-test-grant': 'g-1' }, { 'x-test-grant': 'g-3' }]) {
+      const refused = await me(headers);
+      assert.equal(refused.statusCode, 429, JSON.stringify(headers));
+      assert.equal(refused.headers['retry-after'], '1');
+      assert.deepEqual(refused.json(), { error: 'Too many requests in progress' });
+      assert.equal(refused.headers['content-security-policy'], "sandbox; default-src 'none'");
+    }
+    assert.equal(halfSeen, seen, 'nothing reached the agent half');
+
+    // One grant's client goes away: its slot is given back to the person
+    // once the forward is over, whichever surface asks next.
+    open[0].destroy();
+    let again = await me();
+    for (let i = 0; i < 200 && again.statusCode === 429; i += 1) {
+      await sleep(5);
+      again = await me();
+    }
+    assert.equal(again.statusCode, 200);
+    assert.equal(
+      (await me({ 'x-test-grant': 'g-3' })).statusCode,
+      200,
+      'a finished request holds no slot',
+    );
+  } finally {
+    for (const res of open) res.destroy();
+    await app.close();
+  }
+});
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+test('user surface: a forward that fails gives the slot back — no answer in time (504), a stalled upload (408), a dead tunnel (502)', async () => {
+  // A share of one: a slot a failure kept would turn the next request into a 429.
+  const { app } = await userSurfaceApp({
+    maxInFlight: 1,
+    requestBodyIdleTimeoutMs: 300,
+    verifyRelay: (request) => ({
+      ok: true,
+      username: 'ayse',
+      route: request.raw.url?.startsWith('/api/dead/') ? 'dead' : PLUGIN,
+    }),
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = app.server.address().port;
+  const me = () => app.inject({ method: 'GET', url: '/api/fx/app/me' });
+  try {
+    // The half never answers: 504 once the headers timeout passes.
+    const silent = await app.inject({ method: 'GET', url: '/api/fx/app/silent' });
+    assert.equal(silent.statusCode, 504);
+    assert.equal((await me()).statusCode, 200, 'the 504 gave its slot back');
+
+    // An upload that stalls after its first bytes: 408 from the relay.
+    const stalled = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/api/fx/app/upload',
+          headers: {
+            origin: ORIGIN,
+            'content-type': 'application/octet-stream',
+            'content-length': '32768',
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+          req.destroy();
+        },
+      );
+      req.on('error', reject);
+      req.write(Buffer.alloc(1024));
+    });
+    assert.equal(stalled, 408);
+    let after408 = await me();
+    for (let i = 0; i < 200 && after408.statusCode === 429; i += 1) {
+      await sleep(5);
+      after408 = await me();
+    }
+    assert.equal(after408.statusCode, 200, 'the 408 gave its slot back');
+
+    // A tunnel nothing listens on: 502, twice — the first kept no slot.
+    for (let i = 0; i < 2; i += 1) {
+      const dead = await app.inject({ method: 'GET', url: '/api/dead/app/me' });
+      assert.equal(dead.statusCode, 502, `attempt ${i + 1}`);
+    }
+  } finally {
+    await app.close();
+  }
+});
 
 test('admin forwarder: nothing is forwarded while the hosting is down — a dead tunnel’s answer, or the fallback', async () => {
   const { default: Fastify } = await import('fastify');
