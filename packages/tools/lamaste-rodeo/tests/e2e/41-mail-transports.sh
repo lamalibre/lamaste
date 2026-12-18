@@ -327,9 +327,14 @@ AUDIT_HOLD=$(api_get "audit?limit=1" | jq '.entries[0].id // 0' 2>/dev/null || e
 sudo systemctl stop lamalibre-lamaste-serverd
 sudo bash -c "jq 'map(if .id == \"${HOLD_ID}\" then .port = 9295 else . end)' ${STATE_DIR}/tunnels.json > ${WORK_DIR}/tunnels.json && cat ${WORK_DIR}/tunnels.json > ${STATE_DIR}/tunnels.json"
 restart_panel
-if wait_for 60 not_listening; then log_pass "The listener does not run while a tunnel holds 9295"; else log_fail "The listener runs beside a tunnel on 9295"; fi
-REFUSED=$(api_get "audit?action=mail.submission.refused&limit=10" | jq -c --argjson base "${AUDIT_HOLD}" '[.entries[]? | select(.id > $base)]' 2>/dev/null || echo "[]")
+# Nothing listens on 9295 right after a restart whatever the panel decides:
+# its start-up mail sync decides it, and records the refusal when it does.
+refused_since_hold() { api_get "audit?action=mail.submission.refused&limit=10" | jq -c --argjson base "${AUDIT_HOLD}" '[.entries[]? | select(.id > $base)]' 2>/dev/null || echo "[]"; }
+refusal_audited() { [ "$(refused_since_hold | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; }
+wait_for 60 refusal_audited || true
+REFUSED=$(refused_since_hold)
 assert_json_field "$REFUSED" '.[0].details.reason' 'tunnel' "Audited: mail.submission.refused {reason: tunnel}" || true
+if wait_for 60 not_listening; then log_pass "The listener does not run while a tunnel holds 9295"; else log_fail "The listener runs beside a tunnel on 9295"; fi
 assert_contains "$(api_get "notifications?limit=20")" "A tunnel uses port 9295" "The administrators are told" || true
 if wait_for 60 notifier_is filesystem; then log_pass "Authelia's mail goes to a file meanwhile"; else log_fail "Authelia's notifier: $(notifier_kind)"; fi
 assert_eq "$(api_get "tunnels" | jq -r --arg i "${HOLD_ID}" '.tunnels[]? | select(.id == $i) | .port' 2>/dev/null)" "9295" "The tunnel is left where it is" || true
