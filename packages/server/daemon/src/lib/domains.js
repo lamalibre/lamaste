@@ -87,7 +87,12 @@ import {
   writeOwnedGroups,
 } from './authelia.js';
 import { getConfig } from './config.js';
-import { deviceCodeClients, desiredOwnedGroups, narrowingSince } from './owned-groups.js';
+import {
+  deviceCodeClients,
+  desiredOwnedGroups,
+  narrowingSince,
+  widenedSince,
+} from './owned-groups.js';
 import { getStateDb } from './state-db.js';
 import { readSites, readTunnels, withSitesLock } from './state.js';
 import { withUsersLock } from './users-lock.js';
@@ -966,6 +971,7 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
       const failures = [];
       let groupsChanged = false;
       let narrowed = [];
+      let widened = [];
       try {
         const allDomains = await ownedGroupDomains();
         const owned = await desiredOwnedGroups({ domains, sites: siteList });
@@ -976,6 +982,7 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
         const held = await heldOwnedGroups(allDomains);
         ({ changed: groupsChanged } = await writeOwnedGroups(owned.desired, allDomains));
         narrowed = narrowingSince(owned.desired, owned.complete, held);
+        widened = widenedSince(owned.desired, held);
         if (groupsChanged) logger?.info('Authelia users file groups updated');
       } catch (err) {
         narrowOwnedGroupsOnly();
@@ -1031,6 +1038,7 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
         domains: domains.length,
         failures,
         narrowed,
+        widened: widened.length > 0,
         inForce,
       };
     },
@@ -1040,7 +1048,11 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
   const { failures, narrowed = [], ...result } = outcome;
   const warnings = [];
   if (!result.inForce && reportReload) {
-    warnings.push(await reportReloadUnconfirmed({ actor: 'lamaste', logger }));
+    // Marked when it lets someone reach more: Authelia's access control
+    // admits a host only to the groups users.yml gives, so the route that
+    // caused it answers 503 (assertNoUnconfirmedWidening), as for a user.
+    const warning = await reportReloadUnconfirmed({ actor: 'lamaste', logger });
+    warnings.push(result.widened ? { ...warning, widens: true } : warning);
   }
   if (result.restarted) {
     const { bustGatekeeperSessions } = await import('./gatekeeper-client.js');

@@ -192,7 +192,7 @@ export const PAGE_MESSAGES_EN = {
   'error.gatekeeper_unavailable': 'The service is not answering — try again shortly.',
   'error.authelia_storage_unavailable': 'The service is not answering — try again shortly.',
   'error.authelia_reload_unconfirmed':
-    'Your account was created, but signing in is not ready for it yet. Do not use this link again: an administrator has been told and will finish setting it up.',
+    'Your new password is saved, but signing in does not accept it yet — until then your old password still works. Sign in with the new one in a minute; do not do this again.',
   'error.not_found': 'Invitation not found.',
   // `not_found` answering a new invitation: the application, not an invitation
   'error.not_found.create': 'Application not found.',
@@ -494,7 +494,7 @@ export const PAGE_MESSAGES_TR: Readonly<Record<PageMessageKey, string>> = Object
   'error.authelia_storage_unavailable':
     'Hizmet şu anda yanıt vermiyor. Lütfen biraz sonra yeniden deneyin.',
   'error.authelia_reload_unconfirmed':
-    'Hesabınız oluşturuldu, ancak oturum açma henüz hazır değil. Bu bağlantıyı yeniden kullanmayın: bir yönetici bilgilendirildi ve kurulumu tamamlayacak.',
+    'Yeni parolanız kaydedildi, ancak oturum açma onu henüz kabul etmiyor — o zamana kadar eski parolanız çalışmaya devam eder. Bir dakika sonra yeni parolanızla oturum açın; bu işlemi yinelemeyin.',
   'error.not_found': 'Davet bulunamadı.',
   'error.not_found.create': 'Uygulama bulunamadı.',
   'error.tooManyRequests': 'Çok fazla istek gönderildi. Lütfen biraz bekleyip yeniden deneyin.',

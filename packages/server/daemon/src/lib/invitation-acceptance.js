@@ -98,7 +98,7 @@ import { notifyAdminsBestEffort } from './notifications.js';
 import { findPlugin } from './plugins.js';
 import { readSites } from './state.js';
 import { listGrantsForUser } from './user-access.js';
-import { reloadUnconfirmedError } from './users-reload.js';
+import { AUTHELIA_RELOAD_UNCONFIRMED } from './users-reload.js';
 
 /**
  * An inviter's standing counts until their invitation is accepted — at the
@@ -590,8 +590,9 @@ function assertNotRevoked(finished) {
 /**
  * The claim, the user and what follows — shared by both kinds: `vet`
  * (inside the users lock, before anything is prepared) then `create`;
- * returns the claim id and the user the directory made, or null when its
- * directory step did not land (recovery settles the claim).
+ * returns the user the directory made, or null when its directory step did
+ * not land (recovery settles the claim), and `reload`: the warning when
+ * Authelia has not loaded the account yet.
  */
 async function createInvitedUser(invitation, { username, claimId, vet, create, logger }) {
   const memberships = Array.isArray(invitation.domains)
@@ -635,17 +636,20 @@ async function createInvitedUser(invitation, { username, claimId, vet, create, l
     }
     throw err;
   }
-  if (!outcome.inForce) {
-    // The account is in users.yml but Authelia has not loaded it: the
-    // person would be told "done" and refused at sign-in. The acceptance
-    // stops here, as a crash would leave it — the claim stays, recovery
-    // settles it by what exists, and the second factor never issued tells
-    // the administrators to reset it (settleFinished).
+  // The account is in users.yml but Authelia has not loaded it: it must not
+  // be answered as ready to sign in. The acceptance still finishes — the
+  // second factor (Authelia's storage, not users.yml), the claim, the grants
+  // — so nothing waits on an administrator; the answer says access is
+  // pending, with the warning, and the identity tick writes users.yml again
+  // within a minute.
+  const reload = outcome.inForce
+    ? null
+    : (outcome.warnings.find((w) => w.code === AUTHELIA_RELOAD_UNCONFIRMED) ?? null);
+  if (reload) {
     logger?.error(
       { invitationId: invitation.id },
-      'An acceptance’s user is not loaded by Authelia — the acceptance stops',
+      'An acceptance’s user is not loaded by Authelia yet — answered as pending',
     );
-    throw reloadUnconfirmedError();
   }
   if (!outcome.persisted || outcome.warnings.some((w) => w.step === 'directory')) {
     logger?.warn(
@@ -653,7 +657,7 @@ async function createInvitedUser(invitation, { username, claimId, vet, create, l
       'An acceptance’s user is not in the directory yet',
     );
   }
-  return directoryUserOfInvitation(invitation.id);
+  return { user: await directoryUserOfInvitation(invitation.id), reload };
 }
 
 async function acceptAdmin(invitation, { password }, { logger }) {
@@ -670,7 +674,7 @@ async function acceptAdmin(invitation, { password }, { logger }) {
     logger?.error({ err: err.message }, 'Failed to hash password');
     throw httpError('Failed to process password', 500);
   }
-  const user = await createInvitedUser(invitation, {
+  const { user, reload } = await createInvitedUser(invitation, {
     username,
     claimId,
     vet: async () => {},
@@ -693,7 +697,8 @@ async function acceptAdmin(invitation, { password }, { logger }) {
     totpUri: null,
     totpQr: null,
     ...totp,
-    accessPending: !user,
+    accessPending: !user || reload !== null,
+    ...(reload ? { warnings: [reload] } : {}),
   };
 }
 
@@ -732,7 +737,7 @@ async function acceptDelegated(invitation, { username, displayName, password }, 
     logger?.error({ err: err.message }, 'Failed to hash password');
     throw httpError('Failed to process password', 500);
   }
-  const user = await createInvitedUser(invitation, {
+  const { user, reload } = await createInvitedUser(invitation, {
     username,
     claimId,
     vet: (name) => vetInviteeUsername(name, invitation.id),
@@ -757,6 +762,7 @@ async function acceptDelegated(invitation, { username, displayName, password }, 
       totpQr: null,
       ...totp,
       accessPending: true,
+      ...(reload ? { warnings: [reload] } : {}),
     };
   }
 
@@ -779,7 +785,8 @@ async function acceptDelegated(invitation, { username, displayName, password }, 
     totpUri: null,
     totpQr: null,
     ...totp,
-    accessPending: !grants.complete,
+    accessPending: !grants.complete || reload !== null,
+    ...(reload ? { warnings: [reload] } : {}),
   };
 }
 

@@ -123,6 +123,7 @@ before(async () => {
     ...(await import('../src/lib/audit.js')),
     ...(await import('../src/lib/notifications.js')),
     ...(await import('../src/lib/users-reload.js')),
+    ...(await import('../src/lib/invitations.js')),
   };
   await lib.loadConfig();
   await freshAuthelia();
@@ -145,6 +146,8 @@ before(async () => {
   });
   const { default: users } = await import('../src/routes/management/users.js');
   await app.register(users, { prefix: '/api' });
+  const { default: invite } = await import('../src/routes/invite.js');
+  await app.register(invite, { prefix: '/api/invite' });
   await app.ready();
 });
 
@@ -188,6 +191,107 @@ test('consecutive writes are spaced past the cooldown of the reload the panel sa
   );
   assert.equal(authelia.state.loaded.coordinator.displayname, 'Coordinator 3');
   assert.ok(lib.usersWriteInForce(second.seq));
+});
+
+test('a membership given that Authelia has not loaded is marked a widening — 503 — and one taken away only warns', async () => {
+  const db = await lib.getStateDb();
+  const at = new Date().toISOString();
+  db.prepare(
+    "INSERT OR IGNORE INTO domains (name, is_primary, status, created_at, activated_at, group_key) VALUES (?, 0, 'active', ?, ?, ?)",
+  ).run('other.reload.example.org', at, at, 'a1'.repeat(8));
+  const reloadWarning = (result) =>
+    (result.warnings ?? []).find((w) => w.code === 'authelia_reload_unconfirmed');
+
+  try {
+    authelia.state.deaf = true;
+    const given = await lib.addDomainMember('other.reload.example.org', 'coordinator', {
+      actor: 'admin',
+      logger: quietLog,
+    });
+    assert.equal(reloadWarning(given)?.widens, true, 'the membership given is a widening');
+    assert.throws(
+      () => lib.assertNoUnconfirmedWidening(given.warnings),
+      (err) => err.statusCode === 503 && err.code === 'authelia_reload_unconfirmed',
+    );
+
+    await freshAuthelia();
+    authelia.state.deaf = true;
+    const taken = await lib.removeDomainMember('other.reload.example.org', 'coordinator', {
+      actor: 'admin',
+      logger: quietLog,
+    });
+    assert.ok(reloadWarning(taken), 'taken away: the warning');
+    assert.notEqual(reloadWarning(taken)?.widens, true, 'but no widening');
+    assert.doesNotThrow(() => lib.assertNoUnconfirmedWidening(taken.warnings));
+
+    // Heard: no warning at all.
+    await freshAuthelia();
+    const again = await lib.addDomainMember('other.reload.example.org', 'coordinator', {
+      actor: 'admin',
+      logger: quietLog,
+    });
+    assert.equal(reloadWarning(again), undefined);
+    await lib.removeDomainMember('other.reload.example.org', 'coordinator', {
+      actor: 'admin',
+      logger: quietLog,
+    });
+  } finally {
+    // Back to one domain: the tests after this one create users without naming one.
+    db.prepare('DELETE FROM domain_members WHERE domain = ?').run('other.reload.example.org');
+    db.prepare('DELETE FROM domains WHERE name = ?').run('other.reload.example.org');
+    await freshAuthelia();
+    await lib.syncDomainAccess({ logger: quietLog });
+  }
+});
+
+test('an invitation accepted while Authelia has not loaded the account finishes — second factor, claim — and answers access pending with the warning', async () => {
+  await lib.forgetInvitationsImportForTests();
+  const token = 'f'.repeat(64);
+  await writeFile(
+    path.join(stateDir, 'invitations.json'),
+    JSON.stringify([
+      {
+        id: 'r1',
+        token,
+        username: 'kerem',
+        email: 'kerem@reload.example.org',
+        groups: [],
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        used: false,
+        acceptedAt: null,
+      },
+    ]),
+  );
+  await lib.importLegacyInvitations();
+
+  authelia.state.deaf = true;
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/invite/accept',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ token, password: 'correct-horse-battery' }),
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  const body = res.json();
+  assert.equal(body.accessPending, true, 'not answered as ready to sign in');
+  assert.ok(body.totpUri, 'the second factor is issued: no administrator needed');
+  assert.ok(
+    body.warnings.some((w) => w.code === 'authelia_reload_unconfirmed'),
+    'the warning names why',
+  );
+  const accepted = await lib.getInvitation('r1');
+  assert.equal(accepted.status, 'accepted', 'the claim is finished, the username not held open');
+  assert.ok(accepted.acceptedUserId);
+});
+
+test('a password an administrator sets that Authelia has not loaded is answered 503: the new one does not sign in yet', async () => {
+  authelia.state.deaf = true;
+  const set = await call('PUT', '/api/users/coordinator', { password: 'another-horse-battery' });
+  assert.equal(set.statusCode, 503, set.body);
+  assert.equal(set.headers['retry-after'], '60');
+  assert.equal(set.json().code, 'authelia_reload_unconfirmed');
+  assert.match(set.json().error, /old password still signs in/);
 });
 
 test('a restart confirms only the writes that had landed before it began, never one still on its way', async () => {

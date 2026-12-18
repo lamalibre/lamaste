@@ -16,7 +16,11 @@ import {
 } from '../../lib/authelia.js';
 import { revokeUserRegistryTokens } from '../../lib/registry-credential.js';
 import { httpError, sendFailure } from '../../lib/app-error.js';
-import { reloadUnconfirmedError } from '../../lib/users-reload.js';
+import {
+  assertNoUnconfirmedWidening,
+  passwordReloadUnconfirmedError,
+  reloadUnconfirmedError,
+} from '../../lib/users-reload.js';
 import { actorFromRequest } from '../../lib/actor.js';
 import { recordAuditBestEffort } from '../../lib/audit.js';
 import {
@@ -475,6 +479,16 @@ export default async function usersRoutes(fastify, _opts) {
         (before.disabled && !disabled) || groupsAfter.some((g) => !before.groups.includes(g));
       if (!outcome.inForce && widened) {
         return sendFailure(request, reply, reloadUnconfirmedError(), 'Refused');
+      }
+      // A password set is one too: the new one does not sign in until then.
+      if (!outcome.inForce && passwordHash !== undefined) {
+        return sendFailure(request, reply, passwordReloadUnconfirmedError(), 'Refused');
+      }
+      // So is a membership given whose groups Authelia has not loaded.
+      try {
+        assertNoUnconfirmedWidening(warnings);
+      } catch (err) {
+        return sendFailure(request, reply, err, 'Refused');
       }
 
       return {

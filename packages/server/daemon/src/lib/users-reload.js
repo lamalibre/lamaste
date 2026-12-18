@@ -10,13 +10,18 @@
  * disabled still can. So it is never a silent success — logged as an error,
  * audited, notified, and answered:
  *
- * - a change that widens what someone may do (a new user, an invitation
- *   accepted, an enabled user, a group given): 503
+ * - a change that widens what someone may do: 503
  *   `authelia_reload_unconfirmed` with `Retry-After` — the change is saved,
- *   and the request is not to be repeated;
- * - one that narrows (a disable, a delete, a group removed, a password
- *   changed) or follows another change (a membership, a grant rendered):
- *   the answer it would have had, with this warning.
+ *   and the request is not to be repeated. Besides a new user, an enabled
+ *   one, a group given and a password set, that is any change the domains'
+ *   rendering turns into an owned group given to an enabled user (a
+ *   membership, external to member, a grant or a Lamaste group that gives a
+ *   host or sign-in group, a site's listed user): Authelia's access control
+ *   admits a host only to the groups users.yml gives, whatever the panel
+ *   and Gatekeeper already hold ({@link assertNoUnconfirmedWidening});
+ * - one that only narrows (a disable, a delete, a group or membership
+ *   removed, a grant revoked): the answer it would have had, with this
+ *   warning.
  */
 
 import { httpError } from './app-error.js';
@@ -74,4 +79,35 @@ export function reloadUnconfirmedError() {
     503,
     { code: AUTHELIA_RELOAD_UNCONFIRMED, retryAfter: RELOAD_UNCONFIRMED_RETRY_AFTER_S },
   );
+}
+
+/**
+ * The refusal of a password set — by an administrator, a reset or the
+ * user's own change — Authelia has not loaded: for someone who forgot the
+ * old one, the new password is their only way in, so it is not answered as
+ * done. The password is saved (a reset's link is spent, the sessions
+ * ended): the answer says the old one still signs in until Authelia loads
+ * the file, and not to repeat it.
+ */
+export function passwordReloadUnconfirmedError() {
+  return httpError(
+    'The new password is saved, but Authelia has not loaded it yet: until it does, the old password still signs in and the new one does not. The panel writes it again within a minute — sign in with the new password then; do not repeat the change.',
+    503,
+    { code: AUTHELIA_RELOAD_UNCONFIRMED, retryAfter: RELOAD_UNCONFIRMED_RETRY_AFTER_S },
+  );
+}
+
+/**
+ * Refuse, as {@link reloadUnconfirmedError}, an answer whose warnings say a
+ * change that lets someone reach more is not loaded by Authelia — the
+ * domains' rendering marks it `widens` (a membership given, a grant that
+ * adds a host or client group, a site's listed user). The change is saved;
+ * the caller is told it is not in force yet.
+ *
+ * @param {ReadonlyArray<{ code?: string, widens?: boolean }> | undefined} warnings
+ */
+export function assertNoUnconfirmedWidening(warnings) {
+  if ((warnings ?? []).some((w) => w.code === AUTHELIA_RELOAD_UNCONFIRMED && w.widens === true)) {
+    throw reloadUnconfirmedError();
+  }
 }

@@ -693,6 +693,56 @@ test('reset finish: the password set, the link used, the user told; a code is go
   );
 });
 
+test('reset finish while Authelia has not loaded the password: 503 with Retry-After — the link spent, the password saved, nothing to repeat', async () => {
+  storage.state.totp.set('ayse', { code: '765432', step: 250 });
+  const token = await linkFor('ayse');
+  const deaf = {
+    domainAccess: async () => ({ changed: false }),
+    usersFile,
+    restart: async () => {},
+    writeTotp: async () => {},
+    userStorage: storage.storage,
+    mail: async () => ({ changed: false }),
+    // An Authelia that runs and never logs a reload.
+    reloadLog: {
+      offset: async () => 0,
+      wait: async () => ({ outcome: 'timeout', offset: 0 }),
+    },
+    clock: { now: () => Date.now(), sleep: async () => {} },
+    running: async () => true,
+  };
+  lib.setAutheliaForTests(deaf);
+  try {
+    const done = await account('POST', '/api/account/reset/finish', {
+      token,
+      password: NEW_PASSWORD,
+      totp: '765432',
+    });
+    assert.equal(done.statusCode, 503, done.body);
+    assert.equal(done.headers['retry-after'], '60');
+    assert.equal(done.json().code, 'authelia_reload_unconfirmed');
+    assert.match(done.json().error, /old password still signs in/);
+    await lib.accountWorkIdle();
+    assert.equal(await lib.passwordMatches((await usersNow()).ayse.password, NEW_PASSWORD), true);
+    assert.equal((await account('POST', '/api/account/reset/lookup', { token })).statusCode, 410);
+  } finally {
+    lib.setAutheliaForTests({
+      ...deaf,
+      reloadLog: undefined,
+      clock: undefined,
+      running: undefined,
+    });
+    await lib.changeUsers(
+      async () => {
+        const data = await lib.readUsersRaw();
+        data.users.ayse.password = hash;
+        await lib.writeUsers(data);
+      },
+      { actor: 'admin', logger },
+    );
+  }
+});
+
 test('reset finish: a user disabled after the link was mailed cannot use it', async () => {
   storage.state.totp.set('mehmet2', { code: '111111', step: 300 });
   await startReset('mehmet2');

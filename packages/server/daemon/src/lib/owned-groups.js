@@ -256,6 +256,26 @@ export function narrowingSince(desired, complete, held) {
 }
 
 /**
+ * The enabled users `desired` gives an owned group users.yml (`held`, read
+ * before the rendering wrote) does not hold — whom this rendering lets
+ * reach more. Authelia's access control admits a host only to these groups,
+ * so such a change is in force only once Authelia has loaded the file.
+ *
+ * @param {ReadonlyMap<string, readonly string[]>} desired
+ * @param {ReadonlyMap<string, { groups: readonly string[], active: boolean }>} held
+ * @returns {string[]}
+ */
+export function widenedSince(desired, held) {
+  const widened = [];
+  for (const [username, groups] of desired) {
+    const now = held.get(username);
+    if (!now?.active) continue;
+    if (groups.some((g) => !now.groups.includes(g))) widened.push(username);
+  }
+  return widened;
+}
+
+/**
  * The user-facing OIDC clients that sign users in with the device-code
  * flow, each with its domain's group key (core `reachedOidcClients`) —
  * those Authelia checks against the groups a session last refreshed.

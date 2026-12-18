@@ -40,6 +40,8 @@ import {
   validateFileExtension,
   getSiteRoot,
 } from '../../lib/files.js';
+import { assertNoUnconfirmedWidening } from '../../lib/users-reload.js';
+import { sendFailure } from '../../lib/app-error.js';
 
 const IdParamSchema = z.object({ id: z.string().uuid() });
 
@@ -122,10 +124,10 @@ function buildTunnelReadDeps() {
  * Authelia renders every site's protection together with the domains'
  * members (lib/domains.js) — given the sites being saved.
  */
-function buildAutheliaDeps(logger) {
+function buildAutheliaDeps(logger, rendered = {}) {
   return {
     renderAccess: async (sites) => {
-      await syncDomainAccess({ logger, sites });
+      rendered.warnings = (await syncDomainAccess({ logger, sites })).warnings;
     },
   };
 }
@@ -423,6 +425,7 @@ export default async function sitesRoutes(fastify, _opts) {
       const { id } = IdParamSchema.parse(request.params);
       const body = UpdateSiteSchema.parse(request.body);
       const config = getConfig();
+      const rendered = {};
 
       try {
         const result = await withHostnameLocks(async () => {
@@ -442,11 +445,18 @@ export default async function sitesRoutes(fastify, _opts) {
             certbot: certbotDeps,
             siteState: siteStateDeps,
             tunnelState: tunnelReadDeps,
-            authelia: buildAutheliaDeps(request.log),
+            authelia: buildAutheliaDeps(request.log, rendered),
             logger: request.log,
           });
         });
-        return result;
+        // A listed user Authelia has not loaded is not let in yet: the site
+        // is saved, the answer says it is not in force (503, Retry-After).
+        try {
+          assertNoUnconfirmedWidening(rendered.warnings);
+        } catch (err) {
+          return sendFailure(request, reply, err, 'Refused');
+        }
+        return rendered.warnings?.length ? { ...result, warnings: rendered.warnings } : result;
       } catch (err) {
         if (err instanceof SiteError) {
           const status = siteErrorStatus(err.code);

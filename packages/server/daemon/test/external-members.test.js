@@ -945,3 +945,67 @@ test('a grant change Gatekeeper took whose rendering failed: answered with warni
     });
   }
 });
+
+test('a grant that gives a host group Authelia has not loaded is answered 503, and its revocation with a warning', async () => {
+  const previous = await lib.readTunnels();
+  await lib.writeTunnels([
+    ...previous,
+    {
+      id: 't-unloaded',
+      subdomain: 'unloaded',
+      fqdn: 'unloaded.samplepark.tr',
+      port: 20091,
+      type: 'app',
+      accessMode: 'restricted',
+      enabled: true,
+      agentLabel: 'corral',
+      createdAt: '2026-10-26T00:00:00.000Z',
+    },
+  ]);
+  // An Authelia whose log never shows a reload.
+  lib.setAutheliaForTests({
+    usersFile,
+    restart: async () => {
+      restarts += 1;
+    },
+    domainAccess: async () => ({ changed: false }),
+    reloadLog: {
+      offset: async () => 0,
+      wait: async () => ({ outcome: 'timeout', offset: 0 }),
+    },
+    clock: { now: () => Date.now(), sleep: async () => {} },
+    running: async () => true,
+  });
+  try {
+    const given = await call('POST', '/api/gatekeeper/grants', {
+      principalType: 'user',
+      principalId: 'ext',
+      resourceType: 'tunnel',
+      resourceId: 't-unloaded',
+    });
+    assert.equal(given.statusCode, 503, given.body);
+    assert.equal(given.headers['retry-after'], '60');
+    const body = given.json();
+    assert.equal(body.code, 'authelia_reload_unconfirmed');
+    assert.ok(body.grant?.grantId, 'Gatekeeper took the grant: it is named');
+    const held = await readFile(usersFile, 'utf-8');
+    assert.match(held, /unloaded\.samplepark\.tr/, 'users.yml holds the host group');
+
+    const revoked = await call('DELETE', `/api/gatekeeper/grants/${body.grant.grantId}`);
+    assert.equal(revoked.statusCode, 200, revoked.body);
+    assert.ok(
+      revoked.json().warnings.some((w) => w.code === 'authelia_reload_unconfirmed' && !w.widens),
+      'a revocation not loaded: the warning, no refusal',
+    );
+  } finally {
+    lib.setAutheliaForTests({
+      usersFile,
+      restart: async () => {
+        restarts += 1;
+      },
+      domainAccess: async () => ({ changed: false }),
+    });
+    await lib.writeTunnels(previous);
+    await lib.syncDomainAccess({ logger: quietLog });
+  }
+});

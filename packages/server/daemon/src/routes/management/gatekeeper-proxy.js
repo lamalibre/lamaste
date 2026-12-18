@@ -50,6 +50,7 @@ import {
   checkSiteGrant,
   siteGrantsOfPrincipal,
 } from '../../lib/site-grants.js';
+import { assertNoUnconfirmedWidening } from '../../lib/users-reload.js';
 
 /** Gatekeeper's `path`, with the request's query string when it has one. */
 function withQuery(path, request) {
@@ -105,10 +106,33 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
         },
       ];
     }
+    // A grant that lets someone reach more, not loaded by Authelia: Gatekeeper
+    // took it, but Authelia's access control does not admit it yet.
+    try {
+      assertNoUnconfirmedWidening(warnings);
+    } catch (err) {
+      return {
+        statusCode: err.statusCode,
+        // What Gatekeeper answered stays (the grant it made, for its audit).
+        data: {
+          ...(typeof answer.data === 'object' && answer.data !== null ? answer.data : {}),
+          error: err.message,
+          code: err.code,
+          warnings,
+        },
+        headers: { 'retry-after': String(err.retryAfter) },
+      };
+    }
     if (warnings.length === 0 || typeof answer.data !== 'object' || answer.data === null) {
       return answer;
     }
     return { ...answer, data: { ...answer.data, warnings } };
+  };
+
+  /** Send a forwarded answer, with the headers it carries (a refusal's `Retry-After`). */
+  const sendAnswer = (reply, { statusCode, data, headers }) => {
+    if (headers) reply.headers(headers);
+    return reply.code(statusCode).send(data);
   };
 
   /**
@@ -146,8 +170,8 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
   });
 
   fastify.post('/gatekeeper/groups', async (request, reply) => {
-    const { statusCode, data } = await proxyChange(request, 'POST', '/api/groups', request.body);
-    return reply.code(statusCode).send(data);
+    const answer = await proxyChange(request, 'POST', '/api/groups', request.body);
+    return sendAnswer(reply, answer);
   });
 
   fastify.get('/gatekeeper/groups/:name', async (request, reply) => {
@@ -158,23 +182,19 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
 
   fastify.patch('/gatekeeper/groups/:name', async (request, reply) => {
     const { name } = request.params;
-    const { statusCode, data } = await proxyChange(
+    const answer = await proxyChange(
       request,
       'PATCH',
       `/api/groups/${encodeURIComponent(name)}`,
       request.body,
     );
-    return reply.code(statusCode).send(data);
+    return sendAnswer(reply, answer);
   });
 
   fastify.delete('/gatekeeper/groups/:name', async (request, reply) => {
     const { name } = request.params;
-    const { statusCode, data } = await proxyChange(
-      request,
-      'DELETE',
-      `/api/groups/${encodeURIComponent(name)}`,
-    );
-    return reply.code(statusCode).send(data);
+    const answer = await proxyChange(request, 'DELETE', `/api/groups/${encodeURIComponent(name)}`);
+    return sendAnswer(reply, answer);
   });
 
   fastify.post('/gatekeeper/groups/:name/members', async (request, reply) => {
@@ -182,24 +202,24 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
     const usernames = Array.isArray(request.body?.usernames)
       ? request.body.usernames.filter((u) => typeof u === 'string')
       : [];
-    const { statusCode, data } = await proxyGive(
+    const answer = await proxyGive(
       request,
       usernames,
       'POST',
       `/api/groups/${encodeURIComponent(name)}/members`,
       request.body,
     );
-    return reply.code(statusCode).send(data);
+    return sendAnswer(reply, answer);
   });
 
   fastify.delete('/gatekeeper/groups/:name/members/:username', async (request, reply) => {
     const { name, username } = request.params;
-    const { statusCode, data } = await proxyChange(
+    const answer = await proxyChange(
       request,
       'DELETE',
       `/api/groups/${encodeURIComponent(name)}/members/${encodeURIComponent(username)}`,
     );
-    return reply.code(statusCode).send(data);
+    return sendAnswer(reply, answer);
   });
 
   // --- Grants ---
@@ -230,14 +250,16 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
       body?.principalType === 'user' && typeof body.principalId === 'string'
         ? [body.principalId]
         : [];
-    const { statusCode, data } = await proxyGive(request, usernames, 'POST', '/api/grants', body);
-    if (statusCode < 400) {
-      await auditSiteGrantChange('created', data?.grant, {
+    const answer = await proxyGive(request, usernames, 'POST', '/api/grants', body);
+    // Gatekeeper took it even when the answer is a 503 for Authelia: audited.
+    const grant = answer.data?.grant;
+    if (answer.statusCode < 400 || (answer.statusCode === 503 && grant)) {
+      await auditSiteGrantChange('created', grant, {
         actor: actorFromRequest(request),
         logger: request.log,
       });
     }
-    return reply.code(statusCode).send(data);
+    return sendAnswer(reply, answer);
   });
 
   fastify.get('/gatekeeper/grants/:grantId', async (request, reply) => {
@@ -248,19 +270,19 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
 
   fastify.delete('/gatekeeper/grants/:grantId', async (request, reply) => {
     const { grantId } = request.params;
-    const { statusCode, data } = await proxyChange(
+    const answer = await proxyChange(
       request,
       'DELETE',
       `/api/grants/${encodeURIComponent(grantId)}`,
     );
-    if (statusCode < 400) {
+    if (answer.statusCode < 400) {
       // Gatekeeper answers a revocation with the grant it revoked.
-      await auditSiteGrantChange('revoked', data?.grant, {
+      await auditSiteGrantChange('revoked', answer.data?.grant, {
         actor: actorFromRequest(request),
         logger: request.log,
       });
     }
-    return reply.code(statusCode).send(data);
+    return sendAnswer(reply, answer);
   });
 
   // Bulk-revoke every grant for a principal. Forwarded to gatekeeper as

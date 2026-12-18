@@ -56,6 +56,7 @@ import {
   verifyDomainDns,
 } from '../../lib/domains.js';
 import { setPluginDomain } from '../../lib/plugin-domain.js';
+import { assertNoUnconfirmedWidening } from '../../lib/users-reload.js';
 import { AUTH_BRANDING_FAVICON_MAX_BYTES, AUTH_BRANDING_LOGO_MAX_BYTES } from '@lamalibre/lamaste';
 import {
   autheliaVersions,
@@ -208,11 +209,13 @@ export default async function domainRoutes(fastify) {
     const { name, user } = MemberParamsSchema.parse(request.params);
     const { kind } = MemberBodySchema.parse(request.body ?? {});
     try {
-      return await addDomainMember(name, user, {
+      const result = await addDomainMember(name, user, {
         ...(kind ? { kind } : {}),
         actor: actorFromRequest(request),
         logger: request.log,
       });
+      assertNoUnconfirmedWidening(result.warnings);
+      return result;
     } catch (err) {
       return sendFailure(request, reply, err, 'The domain change failed');
     }
@@ -221,10 +224,12 @@ export default async function domainRoutes(fastify) {
   fastify.delete('/domains/:name/members/:user', admin, async (request, reply) => {
     const { name, user } = MemberParamsSchema.parse(request.params);
     try {
-      return await removeDomainMember(name, user, {
+      const result = await removeDomainMember(name, user, {
         actor: actorFromRequest(request),
         logger: request.log,
       });
+      assertNoUnconfirmedWidening(result.warnings);
+      return result;
     } catch (err) {
       return sendFailure(request, reply, err, 'The domain change failed');
     }
