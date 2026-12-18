@@ -92,7 +92,11 @@ export async function provisionRelayServices(ctx, report) {
   await chownTree(AUTHELIA_LOG_DIR, `${autheliaUid}:${autheliaGid}`);
   // Its rotation: by copy and truncate, never a rename — the panel reads
   // Authelia's reload lines in this file (lib/authelia-logrotate.js).
-  const rotation = await ensureAutheliaLogrotate({ user: AUTHELIA_USER, group: AUTHELIA_USER });
+  const rotation = await ensureAutheliaLogrotate({
+    user: AUTHELIA_USER,
+    group: AUTHELIA_USER,
+    logOwner: { uid: autheliaUid, gid: autheliaGid },
+  });
   if (rotation.warning) report(`Warning: ${rotation.warning}`);
   else if (rotation.kept) report(`Keeping ${rotation.kept}, which rotates Authelia's log by copy`);
   // The OIDC issuer key: Authelia's alone, generated here so the panel —

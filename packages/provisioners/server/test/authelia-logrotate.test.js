@@ -124,6 +124,58 @@ test('installed once and idempotent; another copytruncate rule kept; a renaming 
   }
 });
 
+test('an operator’s glob rule is seen before Authelia has written its log: the log is created empty first, never replacing one', async () => {
+  const { ensureAutheliaLogrotate } = await import('../src/lib/authelia-logrotate.js');
+  const dir = await mkdtemp(path.join(tmpdir(), 'logrotate-'));
+  const logDir = await mkdtemp(path.join(tmpdir(), 'authelia-log-'));
+  const logFile = path.join(logDir, 'authelia.log');
+  try {
+    await writeFile(path.join(dir, 'everything'), '/var/log/*/*.log {\n copytruncate\n}\n');
+    // As logrotate: a glob matches only files that exist.
+    const run = async (args) => {
+      let exists = true;
+      await stat(logFile).catch(() => {
+        exists = false;
+      });
+      const considered = path.basename(args[3]) === 'everything' && exists ? LOG : '/nothing';
+      return { exitCode: 0, all: `considering log ${considered}\n` };
+    };
+    const me = { uid: process.getuid(), gid: process.getgid() };
+    const opts = {
+      user: 'lamaste-authelia',
+      group: 'lamaste-authelia',
+      dir,
+      fileOwner: me,
+      run,
+      logFile,
+      logOwner: me,
+    };
+    assert.deepEqual(await ensureAutheliaLogrotate(opts), {
+      changed: false,
+      kept: path.join(dir, 'everything'),
+    });
+    const made = await stat(logFile);
+    assert.equal(made.size, 0);
+    assert.equal(made.mode & 0o777, 0o600);
+    await assert.rejects(stat(path.join(dir, AUTHELIA_LOGROTATE_NAME)), { code: 'ENOENT' });
+
+    // A log that exists is left as it is.
+    await writeFile(logFile, 'level=info msg="Reloaded successfully"\n');
+    await ensureAutheliaLogrotate(opts);
+    assert.match(await readFile(logFile, 'utf8'), /Reloaded successfully/);
+
+    // A link in the log's place is not followed, and nothing is made through it.
+    await rm(logFile);
+    const target = path.join(logDir, 'elsewhere');
+    await symlink(target, logFile);
+    await ensureAutheliaLogrotate(opts);
+    await assert.rejects(stat(target), { code: 'ENOENT' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(logDir, { recursive: true, force: true });
+  }
+});
+
 test('the server CLI’s uninstall removes the rule create-lamaste installs', async () => {
   const uninstall = await readFile(
     new URL('../../../server/cli/src/commands/uninstall.js', import.meta.url),

@@ -115,6 +115,42 @@ export async function rulesCoveringAutheliaLog({ dir, files, run, stateFile }) {
 }
 
 /**
+ * Create Authelia's log, empty, when it does not exist yet (a fresh relay
+ * before Authelia's first start): logrotate expands a rule's globs only
+ * against files that exist, so an operator's `/var/log/*\/*.log` would not
+ * be seen covering it, ours would be installed beside it, and the two rules
+ * for one file would stop logrotate altogether once Authelia writes it.
+ * Created exclusively and never through a link (O_CREAT|O_EXCL|O_NOFOLLOW),
+ * so a log Authelia makes meanwhile is never replaced; Authelia's account
+ * owns it, 0600, as Authelia makes it.
+ *
+ * @param {string} file
+ * @param {{ uid: number, gid: number }} owner
+ * @returns {Promise<boolean>} whether it was created
+ */
+export async function ensureAutheliaLogExists(file, { uid, gid }) {
+  let fh;
+  try {
+    fh = await open(
+      file,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+  } catch (err) {
+    if (err.code === 'EEXIST') return false;
+    throw err;
+  }
+  try {
+    await fh.chown(uid, gid);
+    await fh.chmod(0o600);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  return true;
+}
+
+/**
  * Install the rule (root 0644, atomic, never through a link) — unless
  * another rule already rotates the log, as logrotate itself says: two
  * rules for one file make logrotate refuse its whole configuration. Such a
@@ -123,7 +159,9 @@ export async function rulesCoveringAutheliaLog({ dir, files, run, stateFile }) {
  * one logrotate will read).
  *
  * @param {{ user: string, group: string, dir?: string, fileOwner?: { uid: number, gid: number },
- *   run?: RunLogrotate }} opts `fileOwner` root unless given, `run` logrotate unless given (tests)
+ *   run?: RunLogrotate, logFile?: string, logOwner?: { uid: number, gid: number } }} opts
+ *   `fileOwner` root unless given, `run` logrotate unless given (tests); `logOwner`
+ *   Authelia's account, whose log is created when absent
  * @returns {Promise<{ changed: boolean, warning?: string, kept?: string }>}
  */
 export async function ensureAutheliaLogrotate({
@@ -132,6 +170,8 @@ export async function ensureAutheliaLogrotate({
   dir = LOGROTATE_DIR,
   fileOwner = { uid: 0, gid: 0 },
   run = realRunLogrotate,
+  logFile = AUTHELIA_LOG_FILE,
+  logOwner,
 }) {
   const ours = path.join(dir, AUTHELIA_LOGROTATE_NAME);
   let names = [];
@@ -152,6 +192,8 @@ export async function ensureAutheliaLogrotate({
     if (name === AUTHELIA_LOGROTATE_NAME || name.startsWith('.')) continue;
     if ((await readRegular(path.join(dir, name))) !== null) candidates.push(name);
   }
+  // The log exists before logrotate is asked (ensureAutheliaLogExists).
+  if (logOwner) await ensureAutheliaLogExists(logFile, logOwner);
   const scratch = await mkdtemp(path.join(tmpdir(), 'lamaste-logrotate-'));
   let covering;
   try {
