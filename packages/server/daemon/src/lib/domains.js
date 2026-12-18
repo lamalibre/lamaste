@@ -951,7 +951,7 @@ let renderFailing = false;
  * (`domain.render.failed`) and notified to the administrators, its end
  * audited (`domain.render.recovered`).
  *
- * @param {{ logger?: import('pino').Logger, sites?: readonly object[], reportReload?: boolean }} [opts]
+ * @param {{ logger?: import('pino').Logger, sites?: readonly object[], reportReload?: boolean, touched?: readonly string[] }} [opts] `touched`: the usernames the change names (see trackUnconfirmedWidenings)
  * @returns {Promise<{ changed: boolean, groupsChanged: boolean, restarted: boolean, domains: number, inForce: boolean, warnings?: object[] }>}
  */
 /**
@@ -976,8 +976,13 @@ const unconfirmedWidenings = new Map();
  * @param {string[]} widened
  * @param {number} written
  * @param {boolean} inForce
+ * @param {readonly string[]} touched the usernames the change that asked for
+ *   this rendering names (its route's subject), if it names any
+ * @returns {boolean} whether this rendering widened someone, or a user the
+ *   change touched still holds a widening not loaded — never another
+ *   user's pending one: an unrelated change is not answered 503 for it
  */
-function trackUnconfirmedWidenings(desired, held, widened, written, inForce) {
+function trackUnconfirmedWidenings(desired, held, widened, written, inForce, touched) {
   if (!inForce) {
     for (const username of widened) {
       const before = held.get(username)?.groups ?? [];
@@ -995,7 +1000,7 @@ function trackUnconfirmedWidenings(desired, held, widened, written, inForce) {
       unconfirmedWidenings.delete(username);
     }
   }
-  return unconfirmedWidenings.size > 0;
+  return widened.length > 0 || touched.some((u) => unconfirmedWidenings.has(u));
 }
 
 /**
@@ -1021,7 +1026,7 @@ export function forgetUnconfirmedWideningsForTests() {
   unconfirmedWidenings.clear();
 }
 
-export async function syncDomainAccess({ logger, sites, reportReload = true } = {}) {
+export async function syncDomainAccess({ logger, sites, reportReload = true, touched = [] } = {}) {
   const outcome = await withDomainRendering(
     async (domains) => {
       if (domains.length === 0) {
@@ -1102,10 +1107,18 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
         inForce = usersWriteInForce(written);
       }
       // A widening an earlier write made that Authelia has still not been
-      // seen to load counts too (unconfirmedWidenings).
+      // seen to load counts too (unconfirmedWidenings) — for the users the
+      // change names, not for anyone's.
       const widening = compared
-        ? trackUnconfirmedWidenings(compared.desired, compared.held, widened, written, inForce)
-        : widened.length > 0 || unconfirmedWidenings.size > 0;
+        ? trackUnconfirmedWidenings(
+            compared.desired,
+            compared.held,
+            widened,
+            written,
+            inForce,
+            touched,
+          )
+        : widened.length > 0 || touched.some((u) => hasUnconfirmedWidening(u));
       return {
         changed,
         groupsChanged,
@@ -1334,10 +1347,10 @@ async function recordRenderOutcome(failures, logger) {
  * audiences (a plugin's audience is its domain's members). Returns the
  * warnings.
  */
-async function settleMembership(logger, { effective = true } = {}) {
+async function settleMembership(logger, { effective = true, touched = [] } = {}) {
   const warnings = [];
   try {
-    warnings.push(...((await syncDomainAccess({ logger })).warnings ?? []));
+    warnings.push(...((await syncDomainAccess({ logger, touched })).warnings ?? []));
   } catch (err) {
     logger?.error({ err: err.message }, 'Rendering domain access failed');
     warnings.push(...(err.warnings ?? []), {
@@ -1455,7 +1468,10 @@ export async function addDomainMember(name, user, { kind = 'member', actor, logg
     }
     return { added: false, changed: false };
   }
-  const warnings = await settleMembership(logger, { effective: change.effective });
+  const warnings = await settleMembership(logger, {
+    effective: change.effective,
+    touched: [change.username],
+  });
   return { added: change.added, changed: change.changed, ...withWarnings(warnings) };
 }
 
@@ -1512,7 +1528,10 @@ export async function removeDomainMember(name, user, { actor, logger }) {
     };
   });
   if (!removed) return { removed: false };
-  const warnings = await settleMembership(logger, { effective: removed.effective });
+  const warnings = await settleMembership(logger, {
+    effective: removed.effective,
+    touched: [removed.username],
+  });
   return { removed: true, ...withWarnings(warnings) };
 }
 
@@ -1583,7 +1602,10 @@ export async function setUserDomains(userId, memberships, { actor, logger }) {
     }),
   );
   if (!change.changed) return { domains: wanted, changed: false };
-  const warnings = await settleMembership(logger, { effective: change.effective });
+  const warnings = await settleMembership(logger, {
+    effective: change.effective,
+    touched: [change.username],
+  });
   return { domains: wanted, changed: true, ...withWarnings(warnings) };
 }
 

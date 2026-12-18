@@ -86,7 +86,7 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
    * own hosts; an OIDC client it no longer grants waits for a rendering)
    * and one is tried again within seconds.
    */
-  const followChange = async (request, answer) => {
+  const followChange = async (request, answer, touched = []) => {
     if (answer.statusCode >= 400) return answer;
     await recomputeAudiences({ logger: request.log });
     // A host grant revoked ends the native grants it admitted: the whole
@@ -94,7 +94,7 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
     void scheduleNativeStandingCheck({ checkHostGrant: true, logger: request.log });
     let warnings;
     try {
-      warnings = (await syncDomainAccess({ logger: request.log })).warnings ?? [];
+      warnings = (await syncDomainAccess({ logger: request.log, touched })).warnings ?? [];
     } catch (err) {
       request.log.warn({ err: err.message }, 'Rendering domain access after a grant change failed');
       scheduleRenderRetry(request.log);
@@ -159,7 +159,7 @@ export default async function gatekeeperProxyRoutes(fastify, _opts) {
       if (!Number.isInteger(err.statusCode)) throw err;
       return { statusCode: err.statusCode, data: { error: err.message, code: err.code } };
     }
-    return followChange(request, answer);
+    return followChange(request, answer, usernames);
   };
 
   // --- Groups ---

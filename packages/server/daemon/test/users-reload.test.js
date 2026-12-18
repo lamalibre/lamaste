@@ -205,6 +205,11 @@ test('a membership given that Authelia has not loaded is marked a widening — 5
     (result.warnings ?? []).find((w) => w.code === 'authelia_reload_unconfirmed');
 
   try {
+    // V: a member Authelia has loaded, whose removal below names only V.
+    await lib.addDomainMember('other.reload.example.org', 'admin', {
+      actor: 'admin',
+      logger: quietLog,
+    });
     authelia.state.deaf = true;
     const given = await lib.addDomainMember('other.reload.example.org', 'coordinator', {
       actor: 'admin',
@@ -222,11 +227,20 @@ test('a membership given that Authelia has not loaded is marked a widening — 5
       logger: quietLog,
     });
     assert.equal(reloadWarning(askedAgain)?.widens, true, 'still a widening');
-    // So is a rendering that finds nothing to change meanwhile.
-    const rendered = await lib.syncDomainAccess({ logger: quietLog });
+    // So is a rendering for a change that names U and finds nothing to do.
+    const rendered = await lib.syncDomainAccess({ logger: quietLog, touched: ['coordinator'] });
     assert.equal(reloadWarning(rendered)?.widens, true, 'the rendering still widens');
+    // But a change that names only V — V's removal — is not answered 503
+    // for U's widening: the warning, no refusal.
+    const otherRemoved = await lib.removeDomainMember('other.reload.example.org', 'admin', {
+      actor: 'admin',
+      logger: quietLog,
+    });
+    assert.ok(reloadWarning(otherRemoved), 'not loaded either: the warning');
+    assert.notEqual(reloadWarning(otherRemoved)?.widens, true, 'V’s removal is not a widening');
+    assert.doesNotThrow(() => lib.assertNoUnconfirmedWidening(otherRemoved.warnings));
     // Once Authelia loads a write past it, asking again is a plain answer.
-    await freshAuthelia();
+    authelia.state.deaf = false;
     await lib.touchUsersFile();
     const loaded = await lib.addDomainMember('other.reload.example.org', 'coordinator', {
       actor: 'admin',
