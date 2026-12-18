@@ -215,6 +215,24 @@ test('a membership given that Authelia has not loaded is marked a widening — 5
       () => lib.assertNoUnconfirmedWidening(given.warnings),
       (err) => err.statusCode === 503 && err.code === 'authelia_reload_unconfirmed',
     );
+    // Asked again while Authelia has still not loaded it: the file already
+    // holds the group, but the answer is not a plain success.
+    const askedAgain = await lib.addDomainMember('other.reload.example.org', 'coordinator', {
+      actor: 'admin',
+      logger: quietLog,
+    });
+    assert.equal(reloadWarning(askedAgain)?.widens, true, 'still a widening');
+    // So is a rendering that finds nothing to change meanwhile.
+    const rendered = await lib.syncDomainAccess({ logger: quietLog });
+    assert.equal(reloadWarning(rendered)?.widens, true, 'the rendering still widens');
+    // Once Authelia loads a write past it, asking again is a plain answer.
+    await freshAuthelia();
+    await lib.touchUsersFile();
+    const loaded = await lib.addDomainMember('other.reload.example.org', 'coordinator', {
+      actor: 'admin',
+      logger: quietLog,
+    });
+    assert.equal(reloadWarning(loaded), undefined);
 
     await freshAuthelia();
     authelia.state.deaf = true;

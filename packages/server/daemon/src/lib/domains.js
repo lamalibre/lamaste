@@ -954,6 +954,73 @@ let renderFailing = false;
  * @param {{ logger?: import('pino').Logger, sites?: readonly object[], reportReload?: boolean }} [opts]
  * @returns {Promise<{ changed: boolean, groupsChanged: boolean, restarted: boolean, domains: number, inForce: boolean, warnings?: object[] }>}
  */
+/**
+ * Owned groups a rendering gave users in a write Authelia has not been seen
+ * to load: username → { groups, seq } (the write's number). The next
+ * rendering compares what it wants against the file, which already holds
+ * them — re-adding the same membership would look like no change and be
+ * answered as done while Authelia still refuses it. So they count as a
+ * widening until a write at or past `seq` is confirmed, or the user no
+ * longer is to hold them.
+ *
+ * @type {Map<string, { groups: Set<string>, seq: number }>}
+ */
+const unconfirmedWidenings = new Map();
+
+/**
+ * Keep the users `widened` gained groups in `written` (unconfirmed), drop
+ * what is confirmed or no longer wanted, and say whether any remain.
+ *
+ * @param {Map<string, string[]>} desired
+ * @param {Map<string, { active: boolean, groups: string[] }>} held what the file held before
+ * @param {string[]} widened
+ * @param {number} written
+ * @param {boolean} inForce
+ */
+function trackUnconfirmedWidenings(desired, held, widened, written, inForce) {
+  if (!inForce) {
+    for (const username of widened) {
+      const before = held.get(username)?.groups ?? [];
+      const gained = (desired.get(username) ?? []).filter((g) => !before.includes(g));
+      const entry = unconfirmedWidenings.get(username) ?? { groups: new Set(), seq: written };
+      for (const g of gained) entry.groups.add(g);
+      entry.seq = written;
+      unconfirmedWidenings.set(username, entry);
+    }
+  }
+  for (const [username, entry] of unconfirmedWidenings) {
+    const wanted = desired.get(username) ?? [];
+    for (const g of entry.groups) if (!wanted.includes(g)) entry.groups.delete(g);
+    if (entry.groups.size === 0 || usersWriteInForce(entry.seq)) {
+      unconfirmedWidenings.delete(username);
+    }
+  }
+  return unconfirmedWidenings.size > 0;
+}
+
+/**
+ * Whether `username` holds a widening Authelia has not been seen to load
+ * (see unconfirmedWidenings) — for a change that finds nothing to do
+ * because the file already says what it asks.
+ *
+ * @param {string | undefined} username
+ */
+export function hasUnconfirmedWidening(username) {
+  if (username === undefined) return false;
+  const entry = unconfirmedWidenings.get(username);
+  if (!entry) return false;
+  if (usersWriteInForce(entry.seq)) {
+    unconfirmedWidenings.delete(username);
+    return false;
+  }
+  return true;
+}
+
+/** Tests: forget the widenings tracked so far. */
+export function forgetUnconfirmedWideningsForTests() {
+  unconfirmedWidenings.clear();
+}
+
 export async function syncDomainAccess({ logger, sites, reportReload = true } = {}) {
   const outcome = await withDomainRendering(
     async (domains) => {
@@ -972,6 +1039,8 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
       let groupsChanged = false;
       let narrowed = [];
       let widened = [];
+      /** @type {{ desired: Map<string, string[]>, held: Map<string, object> } | null} */
+      let compared = null;
       try {
         const allDomains = await ownedGroupDomains();
         const owned = await desiredOwnedGroups({ domains, sites: siteList });
@@ -983,6 +1052,7 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
         ({ changed: groupsChanged } = await writeOwnedGroups(owned.desired, allDomains));
         narrowed = narrowingSince(owned.desired, owned.complete, held);
         widened = widenedSince(owned.desired, held);
+        compared = { desired: owned.desired, held };
         if (groupsChanged) logger?.info('Authelia users file groups updated');
       } catch (err) {
         narrowOwnedGroupsOnly();
@@ -1031,6 +1101,11 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
         }
         inForce = usersWriteInForce(written);
       }
+      // A widening an earlier write made that Authelia has still not been
+      // seen to load counts too (unconfirmedWidenings).
+      const widening = compared
+        ? trackUnconfirmedWidenings(compared.desired, compared.held, widened, written, inForce)
+        : widened.length > 0 || unconfirmedWidenings.size > 0;
       return {
         changed,
         groupsChanged,
@@ -1038,7 +1113,7 @@ export async function syncDomainAccess({ logger, sites, reportReload = true } = 
         domains: domains.length,
         failures,
         narrowed,
-        widened: widened.length > 0,
+        widened: widening,
         inForce,
       };
     },
@@ -1328,7 +1403,9 @@ export async function addDomainMember(name, user, { kind = 'member', actor, logg
       const current = db
         .prepare('SELECT kind FROM domain_members WHERE domain = ? AND user_id = ?')
         .get(name, userId)?.kind;
-      if (current === kind) return { userId, added: false, changed: false };
+      if (current === kind) {
+        return { userId, username: candidate.username, added: false, changed: false };
+      }
       await assertNoGroupsForExternal(candidate.username, [{ kind }]);
       const now = new Date().toISOString();
       const events =
@@ -1346,7 +1423,15 @@ export async function addDomainMember(name, user, { kind = 'member', actor, logg
       };
     }),
   );
-  if (!change.added && !change.changed) return { added: false, changed: false };
+  if (!change.added && !change.changed) {
+    // Already so in the file — but a write that gave it may not be loaded
+    // yet: asking again is not answered as done until it is.
+    if (hasUnconfirmedWidening(change.username)) {
+      const warning = await reportReloadUnconfirmed({ actor, logger });
+      return { added: false, changed: false, warnings: [{ ...warning, widens: true }] };
+    }
+    return { added: false, changed: false };
+  }
   const warnings = await settleMembership(logger, { effective: change.effective });
   return { added: change.added, changed: change.changed, ...withWarnings(warnings) };
 }
