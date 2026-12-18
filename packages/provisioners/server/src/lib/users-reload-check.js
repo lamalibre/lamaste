@@ -1,8 +1,11 @@
 /**
- * The redeploy's last check of how Authelia holds users.yml: the panel, at
- * start, writes the file and waits for Authelia's log to show it reloaded
- * (lamaste-serverd lib/authelia.js, the start-up touch), and reports the
- * outcome on its loopback health endpoint as `usersReload`. An Authelia
+ * The redeploy's check of how Authelia holds users.yml: the panel, at start
+ * and once a minute after, writes the file and waits for Authelia's log to
+ * show it reloaded (lamaste-serverd lib/authelia.js, its touches), and
+ * reports the outcome on its loopback health endpoint as `usersReload` —
+ * `reloaded` once any touch since it started saw the line. A touch left
+ * unconfirmed (Authelia restarting on a slow relay, its cooldown) is
+ * waited out: only no `reloaded` by the deadline fails. An Authelia
  * whose reload line the panel cannot read — a newer release kept on the
  * relay (lib/binaries.js keeps one) that logs it differently, a log moved
  * or rotated by rename — would leave every change of a user unconfirmed:
@@ -22,7 +25,11 @@ const POLL_MS = 2_000;
 export function classifyUsersReload(status) {
   switch (status) {
     case 'pending':
-      return { done: false, ok: false, message: 'The panel is still checking users.yml' };
+      return {
+        done: false,
+        ok: false,
+        message: 'The panel did not finish checking users.yml',
+      };
     case 'reloaded':
       return {
         done: true,
@@ -46,8 +53,10 @@ export function classifyUsersReload(status) {
       };
     case 'unconfirmed':
     case 'failed':
+      // Not yet: a later touch may still see the line. Its words are the
+      // deadline's, should none.
       return {
-        done: true,
+        done: false,
         ok: false,
         message:
           'The panel could not see Authelia reload users.yml in /var/log/authelia/authelia.log: every change of a user would stay unconfirmed. Check the Authelia version (Lamaste reads the reload line of the release it pins), that it logs there in its text format, and that the log is rotated with copytruncate',
@@ -92,7 +101,7 @@ export async function checkUsersReload({
     if (now() >= deadline) {
       return {
         ok: false,
-        message: `The panel did not finish checking users.yml within ${Math.round(timeoutMs / 1000)} s`,
+        message: `${verdict.message} (waited ${Math.round(timeoutMs / 1000)} s)`,
       };
     }
     await sleep(POLL_MS);

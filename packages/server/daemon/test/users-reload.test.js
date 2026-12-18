@@ -148,6 +148,8 @@ before(async () => {
   await app.register(users, { prefix: '/api' });
   const { default: invite } = await import('../src/routes/invite.js');
   await app.register(invite, { prefix: '/api/invite' });
+  const { default: health } = await import('../src/routes/health.js');
+  await app.register(health, { prefix: '/api' });
   await app.ready();
 });
 
@@ -292,6 +294,22 @@ test('a password an administrator sets that Authelia has not loaded is answered 
   assert.equal(set.headers['retry-after'], '60');
   assert.equal(set.json().code, 'authelia_reload_unconfirmed');
   assert.match(set.json().error, /old password still signs in/);
+});
+
+test('/api/health reports the touches: unconfirmed until one sees the reload, then reloaded, which a later unconfirmed one does not undo', async () => {
+  const health = async () => (await app.inject({ method: 'GET', url: '/api/health' })).json();
+  assert.equal((await health()).usersReload, 'pending');
+  authelia.state.deaf = true;
+  await lib.touchUsersFile();
+  assert.equal((await health()).usersReload, 'unconfirmed');
+  // The identity tick's touch, Authelia back.
+  authelia.state.deaf = false;
+  await lib.touchUsersFile();
+  assert.equal((await health()).usersReload, 'reloaded');
+  authelia.state.deaf = true;
+  await lib.touchUsersFile();
+  assert.equal((await health()).usersReload, 'reloaded');
+  await freshAuthelia();
 });
 
 test('a systemctl that cannot say whether Authelia runs confirms nothing: a disable not reloaded keeps its warning', async () => {

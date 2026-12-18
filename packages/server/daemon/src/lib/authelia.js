@@ -210,6 +210,7 @@ export function setAutheliaForTests(overrides) {
   confirmedSeq = 0;
   lastReloadSeenAt = null;
   lateReloadPossible = false;
+  usersReload = 'pending';
   ownedGroups = null;
   totpWriter = overrides?.writeTotp ?? writeRealTotp;
   userStorage = overrides?.userStorage ?? realUserStorage;
@@ -499,29 +500,43 @@ async function touchUsersFileLocked() {
  *
  * @returns {Promise<UsersWriteOutcome>}
  */
-export function touchUsersFile() {
-  return usersFileMutex.run(touchUsersFileLocked);
+export async function touchUsersFile() {
+  try {
+    const outcome = await usersFileMutex.run(touchUsersFileLocked);
+    recordUsersReload(outcome.reload);
+    return outcome;
+  } catch (err) {
+    recordUsersReload('failed');
+    throw err;
+  }
 }
 
 /**
- * How the start-up touch of users.yml ended — `pending` until it has, then
- * its `reload` (`reloaded`, `not-running`, `unwatched`, `unconfirmed`),
- * `failed` when it threw, `not-onboarded` before Authelia is configured.
+ * How the panel's touches of users.yml since it started have ended — the
+ * start-up touch and the identity tick's, once a minute: `pending` until
+ * the first has, then its `reload` (`reloaded`, `not-running`,
+ * `unwatched`, `unconfirmed`), `failed` when it threw, `not-onboarded`
+ * before Authelia is configured. Once a touch has seen Authelia reload the
+ * file, `reloaded` stands against later `unconfirmed` or `failed` ones: the
+ * panel has proved it reads this Authelia's reload line, and one dropped
+ * into a cooldown or cut short by a restart proves nothing about that.
  * `/api/health` carries it: create-lamaste's redeploy ends by requiring a
- * reload line the panel read, so an Authelia whose log the panel cannot
- * read (a newer release kept, its line changed) fails the update instead
- * of leaving every change of a user unconfirmed.
+ * reload line the panel read (waiting out an unconfirmed first touch until
+ * its deadline), so an Authelia whose log the panel cannot read (a newer
+ * release kept, its line changed) fails the update instead of leaving
+ * every change of a user unconfirmed.
  */
-let startupUsersReload = 'pending';
+let usersReload = 'pending';
 
-/** @param {string} status see {@link startupUsersReload} */
-export function recordStartupUsersReload(status) {
-  startupUsersReload = status;
+/** @param {string} status see {@link usersReload} */
+export function recordUsersReload(status) {
+  if (usersReload === 'reloaded' && (status === 'unconfirmed' || status === 'failed')) return;
+  usersReload = status;
 }
 
-/** The start-up touch's outcome ({@link recordStartupUsersReload}). */
-export function startupUsersReloadStatus() {
-  return startupUsersReload;
+/** How the touches have ended ({@link recordUsersReload}). */
+export function usersReloadStatus() {
+  return usersReload;
 }
 
 /** The number of the last write of users.yml the panel made (0: none since it started). */
