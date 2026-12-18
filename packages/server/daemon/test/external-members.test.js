@@ -692,73 +692,29 @@ function manualTimers() {
   };
 }
 
-test('every write of users.yml is touched once Authelia’s reload cooldown has passed — a hand edit gets the owned groups back', async () => {
-  const timers = manualTimers();
-  lib.setAutheliaForTests({
-    usersFile,
-    touchDelayMs: lib.USERS_FILE_TOUCH_DELAY_MS,
-    touchTimers: timers,
-    restart: async () => {
-      restarts += 1;
-    },
-    domainAccess: async () => ({ changed: false }),
-  });
-  try {
-    // A rendering that writes nothing schedules nothing …
-    await lib.syncDomainAccess({ logger: quietLog });
-    assert.equal(timers.pending, null, 'nothing written, nothing to touch');
-    // … one that gives a group back writes users.yml: touched later.
-    const stripped = { users: await usersNow() };
-    stripped.users.onur.groups = [];
-    await writeFile(usersFile, yaml.dump(stripped));
-    await lib.syncDomainAccess({ logger: quietLog });
-    assert.deepEqual(await groupsOf('onur'), [MEMBER]);
-    assert.equal(
-      timers.pending?.ms,
-      lib.USERS_FILE_TOUCH_DELAY_MS,
-      'the rendering’s write is touched',
-    );
-    await timers.fire();
-    const { ino: first } = await stat(usersFile);
-    await lib.writeUsers({ users: await usersNow() });
-    const { ino: written } = await stat(usersFile);
-    assert.notEqual(written, first, 'written by a rename');
-    assert.equal(timers.pending?.ms, lib.USERS_FILE_TOUCH_DELAY_MS, 'a touch after the cooldown');
-    // Another write before it fires: one touch, after the last write.
-    const firstTouch = timers.pending;
-    await lib.writeUsers({ users: await usersNow() });
-    const { ino: rewritten } = await stat(usersFile);
-    assert.notEqual(timers.pending, firstTouch, 'the earlier touch is replaced');
-    assert.equal((await stat(usersFile)).ino, rewritten, 'nothing touched before the timer fires');
-    await timers.fire();
-    const { ino: touched } = await stat(usersFile);
-    assert.notEqual(touched, rewritten, 'written again: Authelia reloads after its cooldown');
-    assert.equal(timers.pending, null, 'the touch schedules no other');
-    // Changed by something else meanwhile (a hand edit dropping a group of
-    // Lamaste's): touched all the same, the edit kept, the group back.
-    await lib.writeUsers({ users: await usersNow() });
-    const changed = { users: await usersNow() };
-    changed.users.onur.displayname = 'Onur V';
-    changed.users.onur.groups = [];
-    await writeFile(usersFile, yaml.dump(changed));
-    const { ino: theirs } = await stat(usersFile);
-    await timers.fire();
-    assert.notEqual((await stat(usersFile)).ino, theirs);
-    assert.equal((await usersNow()).onur.displayname, 'Onur V');
-    assert.deepEqual(await groupsOf('onur'), [MEMBER]);
-    // The touch the identity tick and the start do: the same, at once.
-    await writeFile(usersFile, yaml.dump(changed));
-    await lib.touchUsersFile();
-    assert.deepEqual(await groupsOf('onur'), [MEMBER]);
-  } finally {
-    lib.setAutheliaForTests({
-      usersFile,
-      restart: async () => {
-        restarts += 1;
-      },
-      domainAccess: async () => ({ changed: false }),
-    });
-  }
+test('the touch of the start and the identity tick: a hand edit gets the owned groups back, the edit kept', async () => {
+  await lib.syncDomainAccess({ logger: quietLog });
+  // A rendering that writes nothing writes nothing.
+  const { ino: first } = await stat(usersFile);
+  await lib.syncDomainAccess({ logger: quietLog });
+  assert.equal((await stat(usersFile)).ino, first, 'nothing written');
+  // Every write is a rename, confirmed before it returns.
+  const written = await lib.writeUsers({ users: await usersNow() });
+  assert.notEqual((await stat(usersFile)).ino, first, 'written by a rename');
+  assert.equal(written.reload, 'reloaded');
+  assert.ok(lib.usersWriteInForce(written.seq));
+  // Changed by something else (a hand edit dropping a group of Lamaste's):
+  // touched, the edit kept, the group back, the write confirmed.
+  const changed = { users: await usersNow() };
+  changed.users.onur.displayname = 'Onur V';
+  changed.users.onur.groups = [];
+  await writeFile(usersFile, yaml.dump(changed));
+  const { ino: theirs } = await stat(usersFile);
+  const touched = await lib.touchUsersFile();
+  assert.notEqual((await stat(usersFile)).ino, theirs);
+  assert.equal(touched.reload, 'reloaded');
+  assert.equal((await usersNow()).onur.displayname, 'Onur V');
+  assert.deepEqual(await groupsOf('onur'), [MEMBER]);
 });
 
 test('a write never drops a user it was not told to delete; a deleted username’s groups never reach whoever takes it next', async () => {

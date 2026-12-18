@@ -98,6 +98,7 @@ import { notifyAdminsBestEffort } from './notifications.js';
 import { findPlugin } from './plugins.js';
 import { readSites } from './state.js';
 import { listGrantsForUser } from './user-access.js';
+import { reloadUnconfirmedError } from './users-reload.js';
 
 /**
  * An inviter's standing counts until their invitation is accepted — at the
@@ -350,8 +351,10 @@ export async function completeGrants(
     invitation = await getInvitation(id);
     if (invitation.renderedAt === null) {
       // The site's host group: Authelia admits an external member only on
-      // a host that names them.
-      await syncDomainAccess({ logger });
+      // a host that names them. Complete only once Authelia has loaded it:
+      // until then the access is pending, and the repair renders again.
+      const rendered = await syncDomainAccess({ logger });
+      if (rendered.inForce === false) return { complete: false, stopped: null };
       await recordCompletion(id, 'rendered_at');
     }
     return { complete: true, stopped: null };
@@ -489,7 +492,8 @@ export async function disableRevokedAccount(invitation, { logger } = {}) {
           expect: (users) => !users[username] || users[username].disabled === true,
         },
       );
-      if (!outcome.persisted) return false;
+      // Not in force yet (Authelia has not loaded it): retried on the tick.
+      if (!outcome.persisted || !outcome.inForce) return false;
     } catch (err) {
       logger?.error(
         { err: err.message, invitationId: invitation.id },
@@ -630,6 +634,18 @@ async function createInvitedUser(invitation, { username, claimId, vet, create, l
       throw usernameUnavailableError();
     }
     throw err;
+  }
+  if (!outcome.inForce) {
+    // The account is in users.yml but Authelia has not loaded it: the
+    // person would be told "done" and refused at sign-in. The acceptance
+    // stops here, as a crash would leave it — the claim stays, recovery
+    // settles it by what exists, and the second factor never issued tells
+    // the administrators to reset it (settleFinished).
+    logger?.error(
+      { invitationId: invitation.id },
+      'An acceptance’s user is not loaded by Authelia — the acceptance stops',
+    );
+    throw reloadUnconfirmedError();
   }
   if (!outcome.persisted || outcome.warnings.some((w) => w.step === 'directory')) {
     logger?.warn(

@@ -326,7 +326,14 @@ serialized under one file lock and each is **followed by a touch** once
 0.6 s have passed (`touchUsersFile`: read again, the owned groups applied
 again, written), guaranteeing a reload after the cooldown with Lamaste's
 groups even if something else wrote the file meanwhile; the identity tick
-and the start touch it too. Authelia's own writes of the file (password
+and the start touch it too. _Since 5.0.0 the touch after a write is gone:
+a timed touch only shortened the window — a write that landed in a
+cooldown the panel had not caused was still answered as done (the race a
+user created right after another change met at sign-in). Every write now
+waits until Authelia's log shows the file reloaded after it, never lands in
+a cooldown the panel saw begin, and is written again when no reload came;
+a change Authelia has not loaded is never answered as done
+(`04-api-reference/users.md#authelia-has-not-loaded-the-change`)._ Authelia's own writes of the file (password
 change and reset) are disabled. A write never drops a user it was not told
 to delete, never adds owned groups to a user the last rendering did not
 know (created since, perhaps under a deleted user's username), and only

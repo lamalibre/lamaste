@@ -159,7 +159,7 @@ sudo journalctl --vacuum-time=14d    # drop what is older now
 
 **nginx**: shorten `rotate 14` in `/etc/logrotate.d/nginx` to keep fewer days, or `sudo truncate -s 0 /var/log/nginx/access.log.*` after an erasure that must reach them now. After the update that stopped logging queries, the rotated files from before (`/var/log/nginx/access.log.*`) keep their queries and referrers until logrotate ages them out — about two weeks with Ubuntu's defaults; remove them by hand (`sudo rm /var/log/nginx/access.log.*`) to be rid of them sooner. The error log is not covered: lower what it records only knowing that it is also where nginx reports its own failures.
 
-**Authelia's log file**: rotate it, e.g. `/etc/logrotate.d/authelia`:
+**Authelia's log file**: the panel reads it to confirm that Authelia loaded each change of `users.yml` ([Users API](../04-api-reference/users.md#authelia-has-not-loaded-the-change)), so keep it at `/var/log/authelia/authelia.log`, in the text format, at level `info` or finer (as the panel renders it), and rotate it with `copytruncate` — a rotation that renames the file only makes the panel wait out its bound once. Rotate it, e.g. `/etc/logrotate.d/authelia`:
 
 ```
 /var/log/authelia/authelia.log {

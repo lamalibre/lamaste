@@ -221,7 +221,7 @@ users:
 
 Lamaste manages this file through the panel server API. All writes are atomic: content is written to a temporary file first, then moved into place. This prevents Authelia from reading a partially written file.
 
-Authelia watches `users.yml` (`authentication_backend.file.watch: true`) and reloads it in place; with the watch it re-reads a user's details at each of their requests, so a change applies at the user's next request without a restart and without ending anyone else's session. It skips a reload within 0.5 s of the previous one, so the panel writes the file once more 0.6 s after its last write.
+Authelia watches `users.yml` (`authentication_backend.file.watch: true`) and reloads it in place; with the watch it re-reads a user's details at each of their requests, so a change applies at the user's next request without a restart and without ending anyone else's session. It drops a change that lands within 0.5 s of its previous reload, so the panel confirms every write before it answers: it waits until Authelia's log says the file was reloaded after the write (`lamaste-priv authelia-reload`), never writes inside a cooldown it saw begin, and writes the same file again when no reload came. A change Authelia has not loaded is never answered as done ([Users API](../04-api-reference/users.md#authelia-has-not-loaded-the-change)).
 
 ### Creating users programmatically
 

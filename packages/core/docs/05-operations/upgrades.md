@@ -191,6 +191,13 @@ An installed Authelia **newer** than the pin is kept, never downgraded: its data
 sudo systemctl status authelia
 ```
 
+**The reload lines.** The panel confirms every change of `users.yml` by two lines Authelia logs — `Reloaded successfully` and `Error occurred during reload`, from its users watcher (core `server/authelia-reload.ts`, the root helper `lamaste-priv authelia-reload`). Before an Authelia release becomes the pin:
+
+1. refresh the verbatim sources in `packages/core/lib/test/fixtures/authelia-<version>/` (its `SOURCES.md` lists them — `internal/service/file_watcher.go`, `internal/service/const.go` and `internal/authentication/file_user_provider.go` among them) and the lines seen on a relay running it (`authelia-<version>-users-reload.json`), then run the core tests: a release that logs a reload differently, or changes its cooldown, fails `authelia-reload.test.js`;
+2. update both patterns together (core and `lamaste-priv`; the shared case table `authelia-reload-line-cases.json` holds them to each other).
+
+`create-lamaste` refuses an Authelia binary — the pinned one or a newer one it keeps — that no longer carries both messages: the install stops rather than leave every change of a user unconfirmed.
+
 ### System Package Updates (apt)
 
 The underlying Ubuntu system should be kept up to date for security patches.

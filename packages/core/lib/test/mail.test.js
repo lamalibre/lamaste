@@ -373,6 +373,7 @@ test('the account contract: reset URLs per auth host, the consent’s redirect, 
 
 function baseConfig(domains = ['codelama.com.tr', 'b.test']) {
   return {
+    log: { level: 'info', file_path: '/var/log/authelia/authelia.log' },
     authentication_backend: {
       file: { path: '/etc/authelia/users.yml', watch: true },
       refresh_interval: 'always',

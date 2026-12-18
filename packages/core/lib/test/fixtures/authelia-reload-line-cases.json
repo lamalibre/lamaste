@@ -1,0 +1,105 @@
+{
+  "about": "Lines of Authelia's log and what they say about users.yml. Core's classifyAutheliaLogLine and lamaste-priv's own copy must both answer every case.",
+  "cases": [
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": "reloaded",
+      "why": "Authelia 4.39.28 reloaded users.yml"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=WRITE service=watcher watcher=users",
+      "is": "reloaded",
+      "why": "a write in place"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE|WRITE service=watcher watcher=users",
+      "is": "reloaded",
+      "why": "two operations in one event"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10.123456Z\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": "reloaded",
+      "why": "UTC with fractions"
+    },
+    {
+      "line": "time=\"2026-12-18T11:47:45+03:00\" level=error msg=\"Error occurred during reload\" error=\"failed to reload: error reading the authentication database: could not parse the YAML database: go-yaml load error in parser (while parsing a flow node) at L2.C3: did not find expected node content\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": "failed",
+      "why": "Authelia 4.39.28 could not parse users.yml"
+    },
+    {
+      "line": "time=\"2026-12-18T11:47:45+03:00\" level=error msg=\"Error occurred during reload\" error=\"failed to reload: a \\\"quoted\\\" part\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": "failed",
+      "why": "an escaped quote in the error"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users ",
+      "is": null,
+      "why": "a trailing space"
+    },
+    {
+      "line": " time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "a leading space"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=debug msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "another level"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=configuration",
+      "is": null,
+      "why": "another watcher"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/configuration.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "another file"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/tmp/users.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "a users.yml elsewhere"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reload was triggered but it was skipped\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "a skipped reload (debug in 4.39.28)"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:09+03:00\" level=error msg=\"Error occurred getting details for user with username input 'x\\\" level=info msg=\\\"Reloaded successfully' which usually indicates they do not exist\" error=\"user not found\" method=POST path=/api/firstfactor remote_ip=10.13.37.3",
+      "is": null,
+      "why": "a username shaped like the reload message, quoted by Authelia"
+    },
+    {
+      "line": "time=\"2026-12-18T10:54:09+03:00\" level=error msg=\"Error occurred during reload\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "a failure without its error field"
+    },
+    {
+      "line": "time=\"2026-12-18T11:47:45+03:00\" level=error msg=\"Error occurred during reload\" error=\"failed to reload: error reading the authentication database: could not parse the YAML database: go-yaml load error in parser (while parsing a flow node) at L2.C3: did not find expected node content\" file=/etc/authelia/users.yml op=CREATE",
+      "is": null,
+      "why": "a failure without the watcher"
+    },
+    {
+      "line": "time=\"x\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "no timestamp"
+    },
+    {
+      "line": "level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+      "is": null,
+      "why": "no time field"
+    },
+    {
+      "line": "{\"level\":\"info\",\"msg\":\"Reloaded successfully\",\"file\":\"/etc/authelia/users.yml\",\"service\":\"watcher\",\"watcher\":\"users\"}",
+      "is": null,
+      "why": "the JSON format, which the panel does not configure"
+    },
+    {
+      "line": "",
+      "is": null,
+      "why": "an empty line"
+    }
+  ]
+}

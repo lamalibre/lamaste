@@ -1,0 +1,8 @@
+{
+  "authelia": "4.39.28",
+  "about": "The lines Authelia 4.39.28's text log writes when it reloads users.yml, and when that fails — as seen on a relay. Lamaste confirms that Authelia loaded a users.yml it wrote by them (core server/authelia-reload.ts, lamaste-priv authelia-reload). The code that writes them is in authelia-4.39.28/internal/service/file_watcher.go (handleEvent) and internal/authentication/file_user_provider.go (Reload, the half-second cooldown).",
+  "logged": {
+    "reloaded": "time=\"2026-12-18T10:54:10+03:00\" level=info msg=\"Reloaded successfully\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users",
+    "failed": "time=\"2026-12-18T11:47:45+03:00\" level=error msg=\"Error occurred during reload\" error=\"failed to reload: error reading the authentication database: could not parse the YAML database: go-yaml load error in parser (while parsing a flow node) at L2.C3: did not find expected node content\" file=/etc/authelia/users.yml op=CREATE service=watcher watcher=users"
+  }
+}

@@ -80,6 +80,9 @@ import {
   readUsersRaw,
   reloadAuthelia,
   takeUsersFileDirty,
+  touchUsersFile,
+  usersWriteInForce,
+  usersWriteSeq,
   updateDomainAccess,
   writeOwnedGroups,
 } from './authelia.js';
@@ -88,6 +91,7 @@ import { deviceCodeClients, desiredOwnedGroups, narrowingSince } from './owned-g
 import { getStateDb } from './state-db.js';
 import { readSites, readTunnels, withSitesLock } from './state.js';
 import { withUsersLock } from './users-lock.js';
+import { reportReloadUnconfirmed } from './users-reload.js';
 
 const STATE_DIR = process.env.LAMALIBRE_LAMASTE_STATE_DIR || '/etc/lamalibre/lamaste';
 
@@ -924,6 +928,13 @@ let renderFailing = false;
  * is always attempted — one failing never keeps another at older, more
  * permissive members. Nothing before onboarding made a domain.
  *
+ * The write of users.yml in step 1 waits until Authelia reloaded it, as
+ * every write does (lib/authelia.js). When it is still not in force after
+ * the rendering (no reload seen, no restart since), users.yml is written
+ * once more; still not: the answer carries an `authelia_reload_unconfirmed`
+ * warning, reported as lib/users-reload.js says — unless `reportReload` is
+ * false (`changeUsers`, which reports it for the whole change).
+ *
  * Then, outside the rendering's lock, each enabled user who lost an owned
  * group is followed: audited (`directory.access.narrowed`, by id), and their
  * registry tokens revoked when they no longer reach the registry's sign-in
@@ -935,14 +946,21 @@ let renderFailing = false;
  * (`domain.render.failed`) and notified to the administrators, its end
  * audited (`domain.render.recovered`).
  *
- * @param {{ logger?: import('pino').Logger, sites?: readonly object[] }} [opts]
- * @returns {Promise<{ changed: boolean, groupsChanged: boolean, restarted: boolean, domains: number, warnings?: object[] }>}
+ * @param {{ logger?: import('pino').Logger, sites?: readonly object[], reportReload?: boolean }} [opts]
+ * @returns {Promise<{ changed: boolean, groupsChanged: boolean, restarted: boolean, domains: number, inForce: boolean, warnings?: object[] }>}
  */
-export async function syncDomainAccess({ logger, sites } = {}) {
+export async function syncDomainAccess({ logger, sites, reportReload = true } = {}) {
   const outcome = await withDomainRendering(
     async (domains) => {
       if (domains.length === 0) {
-        return { changed: false, groupsChanged: false, restarted: false, domains: 0, failures: [] };
+        return {
+          changed: false,
+          groupsChanged: false,
+          restarted: false,
+          domains: 0,
+          failures: [],
+          inForce: true,
+        };
       }
       const siteList = sites ?? (await readSites());
       const failures = [];
@@ -995,13 +1013,35 @@ export async function syncDomainAccess({ logger, sites } = {}) {
         failures.push({ step: 'restart', message: err.message });
       }
       await recordRenderOutcome(failures, logger);
-      return { changed, groupsChanged, restarted, domains: domains.length, failures, narrowed };
+      // Whether Authelia holds users.yml as this rendering left it.
+      const written = usersWriteSeq();
+      let inForce = usersWriteInForce(written);
+      if (!inForce) {
+        try {
+          await touchUsersFile();
+        } catch (err) {
+          logger?.warn({ err: err.message }, 'Writing users.yml again failed');
+        }
+        inForce = usersWriteInForce(written);
+      }
+      return {
+        changed,
+        groupsChanged,
+        restarted,
+        domains: domains.length,
+        failures,
+        narrowed,
+        inForce,
+      };
     },
     { logger },
   );
 
   const { failures, narrowed = [], ...result } = outcome;
   const warnings = [];
+  if (!result.inForce && reportReload) {
+    warnings.push(await reportReloadUnconfirmed({ actor: 'lamaste', logger }));
+  }
   if (result.restarted) {
     const { bustGatekeeperSessions } = await import('./gatekeeper-client.js');
     const busted = await bustGatekeeperSessions();

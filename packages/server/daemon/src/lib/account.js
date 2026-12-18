@@ -84,6 +84,7 @@ import {
 import { activeDomainNames, domainsOfUser } from './domains.js';
 import { canSendMailFor, sendMail } from './mail.js';
 import { getStateDb } from './state-db.js';
+import { AUTHELIA_RELOAD_UNCONFIRMED } from './users-reload.js';
 
 const MINUTE_MS = 60_000;
 
@@ -228,7 +229,13 @@ async function eligibleUser(users, known, domain, { forReset = false } = {}) {
 /**
  * Write `passwordHash` as `username`'s password through `changeUsers`,
  * checked again under the users lock (the user may have gone or been
- * disabled since): 410 `reset_invalid` / 403 when not.
+ * disabled since): 410 `reset_invalid` / 403 when not. Returns the
+ * `authelia_reload_unconfirmed` warning when Authelia has not loaded the
+ * new password (reported to the administrators by `changeUsers`): the
+ * answer still succeeds — the old password stops working only then, the
+ * new one starts — and says so.
+ *
+ * @returns {Promise<Array<{ step: string, code?: string, message: string }>>}
  */
 async function writePassword(username, passwordHash, { actor, refusal, forReset = false, logger }) {
   const outcome = await changeUsers(
@@ -252,6 +259,9 @@ async function writePassword(username, passwordHash, { actor, refusal, forReset 
   for (const warning of outcome.warnings) {
     logger?.warn({ step: warning.step }, 'A password change left a warning');
   }
+  return outcome.inForce
+    ? []
+    : outcome.warnings.filter((w) => w.code === AUTHELIA_RELOAD_UNCONFIRMED);
 }
 
 /**
@@ -496,7 +506,7 @@ export async function finishPasswordReset(body, { host, logger }) {
     if (!verdict.ok || !acceptTotpStep(db, user.userId, verdict.step, new Date())) throw failed();
 
     const passwordHash = await hashPassword(body.password);
-    await writePassword(user.username, passwordHash, {
+    const warnings = await writePassword(user.username, passwordHash, {
       actor: `user:${user.userId}`,
       refusal: resetInvalid,
       forReset: true,
@@ -513,7 +523,7 @@ export async function finishPasswordReset(body, { host, logger }) {
       logger,
     );
     noticeAfterAnswer(user, domain, logger);
-    return { ok: true };
+    return { ok: true, ...(warnings.length > 0 ? { warnings } : {}) };
   });
 }
 
@@ -575,7 +585,7 @@ export async function changeOwnPassword(body, { host, caller, logger }) {
       });
     }
     const passwordHash = await hashPassword(body.newPassword);
-    await writePassword(user.username, passwordHash, {
+    const warnings = await writePassword(user.username, passwordHash, {
       actor: `user:${user.userId}`,
       refusal: forbidden,
       logger,
@@ -591,6 +601,6 @@ export async function changeOwnPassword(body, { host, caller, logger }) {
     await endSessionsAfterPassword(user.userId, logger);
     // Mailed when the domain sends mail; nothing otherwise (§7).
     noticeAfterAnswer(user, domain, logger);
-    return { ok: true };
+    return { ok: true, ...(warnings.length > 0 ? { warnings } : {}) };
   });
 }

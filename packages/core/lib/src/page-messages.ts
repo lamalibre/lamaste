@@ -191,6 +191,8 @@ export const PAGE_MESSAGES_EN = {
   'error.grant_reserve': 'No more people can be added by invitation right now.',
   'error.gatekeeper_unavailable': 'The service is not answering — try again shortly.',
   'error.authelia_storage_unavailable': 'The service is not answering — try again shortly.',
+  'error.authelia_reload_unconfirmed':
+    'Your account was created, but signing in is not ready for it yet. Do not use this link again: an administrator has been told and will finish setting it up.',
   'error.not_found': 'Invitation not found.',
   // `not_found` answering a new invitation: the application, not an invitation
   'error.not_found.create': 'Application not found.',
@@ -491,6 +493,8 @@ export const PAGE_MESSAGES_TR: Readonly<Record<PageMessageKey, string>> = Object
     'Hizmet şu anda yanıt vermiyor. Lütfen biraz sonra yeniden deneyin.',
   'error.authelia_storage_unavailable':
     'Hizmet şu anda yanıt vermiyor. Lütfen biraz sonra yeniden deneyin.',
+  'error.authelia_reload_unconfirmed':
+    'Hesabınız oluşturuldu, ancak oturum açma henüz hazır değil. Bu bağlantıyı yeniden kullanmayın: bir yönetici bilgilendirildi ve kurulumu tamamlayacak.',
   'error.not_found': 'Davet bulunamadı.',
   'error.not_found.create': 'Uygulama bulunamadı.',
   'error.tooManyRequests': 'Çok fazla istek gönderildi. Lütfen biraz bekleyip yeniden deneyin.',
@@ -679,6 +683,7 @@ const INVITE_REFUSAL_KEYS = [
   'error.invalid_request',
   'error.gatekeeper_unavailable',
   'error.authelia_storage_unavailable',
+  'error.authelia_reload_unconfirmed',
   'error.tooManyRequests',
   'error.generic',
 ] as const satisfies readonly PageMessageKey[];
