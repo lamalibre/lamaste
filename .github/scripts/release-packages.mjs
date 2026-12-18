@@ -15,7 +15,11 @@ export const VERSION_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 /** The file name of the release manifest attached to the GitHub Release. */
 export const MANIFEST = 'release-manifest.json';
 
-/** @returns {{ name: string, version: string, dir: string }[]} sorted by name */
+/**
+ * @returns {{ name: string, version: string, dir: string,
+ *   dependencies: Record<string, Record<string, string>> }[]} sorted by name;
+ *   `dependencies` holds the installed fields' `@lamalibre/*` entries
+ */
 export function releasePackages() {
   const files = execFileSync('git', ['ls-files', '*package.json', 'package.json'], {
     encoding: 'utf8',
@@ -27,9 +31,62 @@ export function releasePackages() {
     const pkg = JSON.parse(readFileSync(file, 'utf8'));
     if (typeof pkg.name !== 'string' || !pkg.name.startsWith('@lamalibre/')) continue;
     if (pkg.private === true || pkg.publishConfig?.registry) continue;
-    found.push({ name: pkg.name, version: pkg.version, dir: path.dirname(file) });
+    found.push({
+      name: pkg.name,
+      version: pkg.version,
+      dir: path.dirname(file),
+      dependencies: internalDependencyFields(pkg),
+    });
   }
   return found.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** The dependency fields npm installs from, in the order they are checked. */
+export const INSTALLED_DEPENDENCY_FIELDS = [
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+];
+
+/**
+ * @param {Record<string, unknown>} pkg a parsed package.json
+ * @returns {Record<string, Record<string, string>>} the installed fields'
+ *   `@lamalibre/*` entries
+ */
+function internalDependencyFields(pkg) {
+  /** @type {Record<string, Record<string, string>>} */
+  const fields = {};
+  for (const field of INSTALLED_DEPENDENCY_FIELDS) {
+    const entries = Object.entries(pkg[field] ?? {}).filter(([n]) => n.startsWith('@lamalibre/'));
+    if (entries.length > 0) fields[field] = Object.fromEntries(entries);
+  }
+  return fields;
+}
+
+/**
+ * Every release package's dependency on another release package must have
+ * the floor `^<version>`, exactly: a redeploy keeps an installed tree's
+ * lockfile and node_modules (create-lamaste `deployServerdPackage`), so a
+ * floor below the release lets npm keep an older copy that lacks what the
+ * release needs — serverd then fails at start on a missing export.
+ *
+ * @param {{ name: string, dependencies?: Record<string, Record<string, string>> }[]} packages
+ * @param {string} version
+ * @returns {string[]} one message per wrong range; empty when all hold
+ */
+export function dependencyFloorErrors(packages, version) {
+  const released = new Set(packages.map((p) => p.name));
+  const wanted = `^${version}`;
+  const errors = [];
+  for (const { name, dependencies = {} } of packages) {
+    for (const field of INSTALLED_DEPENDENCY_FIELDS) {
+      for (const [dep, range] of Object.entries(dependencies[field] ?? {})) {
+        if (!released.has(dep) || range === wanted) continue;
+        errors.push(`${name} ${field} ${dep} is "${range}", not "${wanted}"`);
+      }
+    }
+  }
+  return errors;
 }
 
 /** npm's `dist.integrity` of a tarball's bytes. */

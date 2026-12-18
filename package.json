@@ -14,7 +14,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "npm run --workspaces --if-present test"
+    "test": "node --test .github/scripts/test/*.test.mjs && npm run --workspaces --if-present test"
   },
   "engines": {
     "node": ">=20.4.0"

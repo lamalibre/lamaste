@@ -6,7 +6,8 @@
 //
 //   node .github/scripts/pack-release.mjs <version> --out <dir>
 //
-// Every release package (release-packages.mjs) must be at <version>. Each is
+// Every release package (release-packages.mjs) must be at <version>, and
+// every dependency of one on another must be exactly `^<version>`. Each is
 // packed with `npm pack --workspace` (its prepack runs: create-lamaste
 // bundles its vendor/, agentd its panel); the integrity npm reports must
 // match the bytes written. <dir> receives the tarballs and
@@ -22,6 +23,7 @@ import path from 'node:path';
 import {
   MANIFEST,
   VERSION_RE,
+  dependencyFloorErrors,
   integrityOf,
   releasePackages,
   shasumOf,
@@ -52,6 +54,14 @@ const wrong = packages.filter((p) => p.version !== version);
 if (wrong.length > 0) {
   for (const p of wrong)
     console.log(`::error::${p.name} (${p.dir}) is at ${p.version}, not ${version}`);
+  process.exit(1);
+}
+
+// A release package's dependency on another is `^<version>`, exactly (see
+// dependencyFloorErrors: a redeploy keeps the installed tree).
+const floors = dependencyFloorErrors(packages, version);
+if (floors.length > 0) {
+  for (const message of floors) console.log(`::error::${message}`);
   process.exit(1);
 }
 
