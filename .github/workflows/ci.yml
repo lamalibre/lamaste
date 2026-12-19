@@ -206,6 +206,8 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
           - os: macos-latest
@@ -219,19 +221,19 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-          components: clippy
+      - name: Install the pinned stable (rust-toolchain.toml) and the target
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+          rustc --version
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: packages/tls/helper
-          key: ${{ matrix.target }}
+          key: ${{ matrix.os }}-${{ matrix.target }}
 
       - name: musl
         if: runner.os == 'Linux'
@@ -246,6 +248,8 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # `sandbox` reports how much of Landlock this kernel enforces: `partial`
+      # on ubuntu-24.04's 6.8 (no scoping before 6.12).
       - name: The binary is static (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -253,10 +257,11 @@ jobs:
           file "$bin"
           file "$bin" | grep -Eq 'statically linked|static-pie linked'
           "$bin" --version
+          uname -r
           "$bin" sandbox
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version-file: '.nvmrc'
           cache: 'npm'
@@ -275,22 +280,22 @@ jobs:
       # The P12 rule is the union of what every supported Node accepts: each
       # Node must still give the verdicts recorded in the manifest.
       - name: P12 verdicts, Node 20
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '20'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - name: P12 verdicts, Node 22
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - name: P12 verdicts, Node 24
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - name: P12 verdicts, Node 26
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '26'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
@@ -306,22 +311,27 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: cargo deny
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: packages/tls/helper/Cargo.toml
 
-      - name: Install the pinned nightly (fuzz/rust-toolchain.toml) and cargo-fuzz
+      - name: Install the pinned nightly (fuzz/rust-toolchain.toml) and the pinned cargo-fuzz
         run: |
           rustup toolchain install
-          cargo install cargo-fuzz --locked
+          cargo install cargo-fuzz --version 0.13.2 --locked
         working-directory: packages/tls/helper/fuzz
 
+      # cargo-fuzz has no --locked: the lockfile is checked complete and
+      # current before the run (cargo refuses with --locked otherwise), and
+      # unchanged after it.
       - name: Fuzz each parser for a minute
         run: |
+          cargo metadata --locked --format-version 1 > /dev/null
           for target in frame p12 certificate pem; do
             cargo fuzz run "$target" -- -max_total_time=60
           done
+          git diff --exit-code -- Cargo.lock
         working-directory: packages/tls/helper/fuzz
