@@ -4,9 +4,9 @@
 /// How the filesystem and network sandbox was applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sandbox {
-    /// Landlock enforces every right requested.
+    /// Landlock enforces every right the helper's confinement rests on.
     Full,
-    /// Landlock enforces some of them (an older kernel ABI).
+    /// Landlock enforces some of them (an older kernel ABI: before 7.1).
     Partial,
     /// Landlock is not available.
     None,
@@ -63,12 +63,17 @@ mod platform {
         }
     }
 
+    /// The rights the helper's confinement rests on, each handled and none granted but the one
+    /// connect: every filesystem right through ABI 9 (7.1), whose `ResolveUnix` keeps a confined
+    /// helper, root's included, from connecting to a pathname socket such as systemd's; TCP bind
+    /// and connect (ABI 4); and the signal and abstract-socket scopes (ABI 6). `full` means the
+    /// kernel enforces all of them. ABI 10's UDP rights are not among them: the helper may already
+    /// connect over TCP to its port on any address, so they would confine nothing more.
     pub fn sandbox(port: u16) -> Sandbox {
-        let abi = ABI::V10;
         let result = Ruleset::default()
-            .handle_access(AccessFs::from_all(abi))
-            .and_then(|r| r.handle_access(AccessNet::from_all(abi)))
-            .and_then(|r| r.scope(Scope::from_all(abi)))
+            .handle_access(AccessFs::from_all(ABI::V9))
+            .and_then(|r| r.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp))
+            .and_then(|r| r.scope(Scope::from_all(ABI::V6)))
             .and_then(|r| r.create())
             .and_then(|r| {
                 if port == 0 { Ok(r) } else { r.add_rule(NetPort::new(port, AccessNet::ConnectTcp)) }
