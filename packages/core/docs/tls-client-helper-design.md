@@ -340,7 +340,7 @@ Over the helper's stdio, version 1:
 
      | #   | Check                                                                        | Failure code | `reason`                                                                                                                                                                  |
      | --- | ---------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-     | 1   | The certificate parses                                                       | `tls`        | `bad_certificate`                                                                                                                                                         |
+     | 1   | The certificate parses                                                       | `tls`        | `bad_certificate`, `x509_v1`                                                                                                                                              |
      | 2   | When `pinSha256` is given: the SPKI SHA-256 equals it                        | `pin`        | —                                                                                                                                                                         |
      | 3   | It is a self-signed anchor byte for byte, or chains to one, for `serverAuth` | `untrusted`  | `self_signed`, `self_signed_in_chain`, `unknown_issuer`, `ca_as_end_entity`, `purpose`, `bad_signature`, `name_constraints`, `path_length`, `critical_extension`, `chain` |
      | 4   | It is inside its validity period                                             | `expired`    | `expired`, `not_yet_valid`                                                                                                                                                |
@@ -801,6 +801,11 @@ what changes for a caller who opts into nothing, which is all of the following:
     (`untrusted` / `ca_as_end_entity`). No Lamaste panel has such a certificate (the IP panel's is
     self-signed, domain panels have Let's Encrypt's), so only an SDK caller whose own CA issues
     CA certificates to servers would see it.
+  - **An X.509 v1 server certificate** (`tls` / `x509_v1`), decided in review. Node accepts a
+    self-signed v1 anchor as the server's certificate, and a v1 leaf under a v1 root; webpki reads
+    v3 only, and accepting v1 would take a certificate path of the crate's own for a deprecated
+    format. Lamaste's panels are v3. A v1 root that issues a v3 server certificate is no
+    narrowing: it passes. `tests/verifier.rs` covers the three.
   - **A P12 iteration count above 10,000,000** (`identity` / `p12_iterations`), decided in the
     fourth review.
   - **Found in implementation and accepted in review:** the old SGC usages in place of

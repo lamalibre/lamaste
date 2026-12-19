@@ -40,6 +40,8 @@ const OPENSSL_SUPPORTED_EXTENSIONS: &[&str] = &[
 /// What the verifier needs from one certificate.
 #[derive(Debug)]
 pub struct CertInfo<'a> {
+    /// The version field's value: 0 for X.509 v1 (the field absent, or written as 0), 2 for v3.
+    pub version: u64,
     pub issuer: &'a [u8],
     pub subject: &'a [u8],
     /// Seconds since the Unix epoch.
@@ -88,7 +90,15 @@ pub fn parse(der: &[u8]) -> Result<CertInfo<'_>, Malformed> {
     outer.finish()?;
 
     let mut fields = tbs.children();
-    fields.optional(asn1::context_constructed(0))?;
+    let version = match fields.optional(asn1::context_constructed(0))? {
+        Some(wrapper) => {
+            let mut inner = wrapper.children();
+            let value = inner.element()?.expect(asn1::TAG_INTEGER)?.uint()?;
+            inner.finish()?;
+            value
+        }
+        None => 0,
+    };
     fields.element()?.expect(asn1::TAG_INTEGER)?;
     fields.element()?.expect(asn1::TAG_SEQUENCE)?;
     let issuer = fields.element()?.expect(asn1::TAG_SEQUENCE)?;
@@ -147,6 +157,7 @@ pub fn parse(der: &[u8]) -> Result<CertInfo<'_>, Malformed> {
     times.finish()?;
 
     Ok(CertInfo {
+        version,
         issuer: issuer.raw,
         subject: subject.raw,
         not_before,

@@ -484,3 +484,37 @@ fn row_3_an_anchor_with_explicit_curve_parameters_is_untrusted() {
         assert_eq!(check_chain(&root, &leaf), untrusted("bad_signature"), "server explicit {leaf_explicit}");
     }
 }
+
+/// X.509 v1 certificates (`openssl req -x509 -x509v1`), as PEM files in `dir` made by `openssl`:
+/// `self1` self-signed, `root1` a root, `leaf1` a v1 leaf it issues, `leaf3` a v3 leaf it issues.
+fn v1_certificates(dir: &std::path::Path) {
+    ec_key(dir, "root", false);
+    ec_key(dir, "leaf", false);
+    openssl(dir, &["req", "-x509", "-x509v1", "-new", "-key", "leaf.key", "-subj", "/CN=panel.example.test", "-days", "3650", "-out", "self1.pem"]);
+    openssl(dir, &["req", "-x509", "-x509v1", "-new", "-key", "root.key", "-subj", "/CN=root", "-days", "3650", "-out", "root1.pem"]);
+    openssl(dir, &["req", "-x509", "-x509v1", "-new", "-key", "leaf.key", "-subj", "/CN=panel.example.test", "-CA", "root1.pem", "-CAkey", "root.key", "-days", "3650", "-out", "leaf1.pem"]);
+    openssl(dir, &["req", "-new", "-key", "leaf.key", "-subj", "/CN=panel.example.test", "-out", "leaf.csr"]);
+    std::fs::write(dir.join("leaf3.ext"), "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:panel.example.test\n").unwrap();
+    openssl(dir, &["x509", "-req", "-in", "leaf.csr", "-CA", "root1.pem", "-CAkey", "root.key", "-set_serial", "3", "-days", "3650", "-extfile", "leaf3.ext", "-out", "leaf3.pem"]);
+}
+
+/// Node accepts an X.509 v1 server certificate; webpki reads v3 only. Refusing it is an accepted
+/// narrowing, `tls` / `x509_v1` on both paths. A v1 root that issues a v3 server certificate is
+/// no narrowing: it passes.
+#[test]
+fn row_1_an_x509_v1_server_certificate_is_refused_as_such() {
+    let dir = std::env::temp_dir().join(format!("lamaste-tls-v1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    v1_certificates(&dir);
+    let (self1, root1, leaf1, leaf3) = (der(&dir, "self1"), der(&dir, "root1"), der(&dir, "leaf1"), der(&dir, "leaf3"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let x509_v1 = Err(Failure::because(Code::Tls, "x509_v1"));
+    let server = name("panel.example.test");
+    // The anchor itself, byte for byte (the exact-match path).
+    assert_eq!(verifier(&[&self1], None).check(&self1, &[], &server, now()), x509_v1);
+    // A v1 leaf under a v1 root (the chain path).
+    assert_eq!(verifier(&[&root1], None).check(&leaf1, &[], &server, now()), x509_v1);
+    // A v3 leaf under the same v1 root.
+    assert_eq!(verifier(&[&root1], None).check(&leaf3, &[], &server, now()), Ok(()));
+}

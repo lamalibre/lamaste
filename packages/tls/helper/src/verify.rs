@@ -77,6 +77,9 @@ impl Verifier {
         // within OpenSSL's).
         let parsed = webpki::EndEntityCert::try_from(end_entity).map_err(|error| match error {
             webpki::Error::UnsupportedCriticalExtension => Failure::because(Code::Untrusted, "critical_extension"),
+            // X.509 v1: OpenSSL accepts it, webpki (v3 only) does not. An accepted narrowing,
+            // named so that it can be told from a certificate that does not parse.
+            webpki::Error::UnsupportedCertVersion if info.version == 0 => Failure::because(Code::Tls, "x509_v1"),
             _ => bad_certificate,
         })?;
 
