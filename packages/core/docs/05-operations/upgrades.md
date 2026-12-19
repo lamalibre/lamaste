@@ -73,7 +73,7 @@ sudo lamaste-server tls-check
 lamaste-agent tls-check
 ```
 
-`verified` means the helper is in use. `absent:<reason>` means the machine keeps 5.0's behaviour (curl behind its probe, with one warning); `refused:<reason>` means the install is damaged and Lamaste will not present a certificate until it is reinstalled. [The TLS Client and `tls-check`](tls-client.md) lists each reason with its remedy. An agent installed with `--omit=optional` gets no helper: reinstall it without that flag.
+`verified` means the helper is in use. `absent:<reason>` means the machine keeps 5.0's behaviour (curl behind its probe, with one warning); `refused:<reason>` means the install is damaged and Lamaste will not present a certificate until it is reinstalled. [The TLS Client and `tls-check`](tls-client.md) lists each reason with its remedy. An agent installed with `--omit=optional` gets no helper: reinstall it without that flag. On an agent whose web panel is enabled (`lamaste-agent panel --enable`), run `lamaste-agent update` after installing 5.1: it rewrites the panel's service so `lamaste-agentd` may write its copy of the helper (`~/.lamalibre/lamaste/tls-helper`); until then the panel's daemon reports `absent:cache` and keeps curl.
 
 `lamaste-server curl-check` keeps 5.0's report for the 5.0 cloud provisioner; use `tls-check` for the new one.
 

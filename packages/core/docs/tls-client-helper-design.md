@@ -1114,7 +1114,9 @@ Each item is one reviewable pull request into `develop`, in order:
    Node's client. `01-concepts/security-model.md`: the helper as the transport of every
    certificate-presenting call, `lamaste-server` through it (the connect address grants no
    trust), curl and Node's client as the `absent` paths, the residual. `05-operations/upgrades.md`
-   _Upgrading to 5.1_. The CHANGELOG's _Security_ entry, with `refused:*` and `tls-check`.
+   _Upgrading to 5.1_. The CHANGELOG's _Security_ entry, with `refused:*` and `tls-check`. The
+   review's ruling on keychain identities was a code change first (#56): they run `/usr/bin/curl`
+   by that exact path, probe and call (`KEYCHAIN_CURL`).
 
 ## Open points for review
 
