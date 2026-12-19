@@ -10,8 +10,12 @@
 // every dependency of one on another must be exactly `^<version>`. Each is
 // packed with `npm pack --workspace` (its prepack runs: create-lamaste
 // bundles its vendor/, agentd its panel); the integrity npm reports must
-// match the bytes written. <dir> receives the tarballs and
-// release-manifest.json:
+// match the bytes written. A package outside the workspaces (the TLS
+// helper's platform packages) is packed as a folder. The helper's packages
+// are then checked on their packed bytes (tlsReleaseErrors): the client
+// carries the digests.json the release job wrote, each platform package its
+// one binary with the digest listed. <dir> receives the tarballs and
+// release-manifest.json, its packages in publish order (publishOrder):
 //
 //   { "version": "4.14.0", "packages": [ { "name", "version", "file",
 //     "integrity", "shasum", "size" } ] }
@@ -23,11 +27,15 @@ import path from 'node:path';
 import {
   MANIFEST,
   VERSION_RE,
+  TLS_CLIENT,
   dependencyFloorErrors,
   integrityOf,
+  isWorkspaceDir,
+  publishOrder,
   releasePackages,
   shasumOf,
   tarballManifest,
+  tlsReleaseErrors,
 } from './release-packages.mjs';
 
 let version;
@@ -65,14 +73,18 @@ if (floors.length > 0) {
   process.exit(1);
 }
 
+const { workspaces = [] } = JSON.parse(readFileSync('package.json', 'utf8'));
 const manifest = { version, packages: [] };
-for (const { name, dir } of packages) {
+const tarballs = new Map();
+for (const { entry } of publishOrder(packages)) {
+  const { name, dir } = entry;
+  // A folder is named with ./ so that npm never reads it as a GitHub user/repo.
+  const target = isWorkspaceDir(dir, workspaces) ? `--workspace=${dir}` : `./${dir}`;
   // stdout is npm's JSON; prepack scripts report on stderr.
-  const stdout = execFileSync(
-    'npm',
-    ['pack', `--workspace=${dir}`, '--pack-destination', out, '--json'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
-  );
+  const stdout = execFileSync('npm', ['pack', target, '--pack-destination', out, '--json'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
   const [packed] = JSON.parse(stdout);
   const file = path.join(out, packed.filename);
   const bytes = readFileSync(file);
@@ -86,6 +98,7 @@ for (const { name, dir } of packages) {
     console.log(`::error::${packed.filename} carries ${inside.name}@${inside.version}`);
     process.exit(1);
   }
+  tarballs.set(name, bytes);
   manifest.packages.push({
     name,
     version,
@@ -96,5 +109,16 @@ for (const { name, dir } of packages) {
   });
   console.log(`packed ${name}@${version} ${packed.filename} ${integrity}`);
 }
+const client = packages.find((p) => p.name === TLS_CLIENT);
+if (client === undefined) {
+  console.log(`::error::${TLS_CLIENT} is not a release package`);
+  process.exit(1);
+}
+const tls = tlsReleaseErrors(tarballs, readFileSync(path.join(client.dir, 'digests.json')));
+if (tls.length > 0) {
+  for (const message of tls) console.log(`::error::${message}`);
+  process.exit(1);
+}
+
 writeFileSync(path.join(out, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
 console.log(`${manifest.packages.length} packages and ${MANIFEST} in ${out}`);

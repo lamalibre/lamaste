@@ -27,3 +27,6 @@ dev/panel.json
 packages/provisioners/server/vendor/
 local-gate/
 packages/tools/e2e-desktop/src-tauri/target/debug
+# lamaste-tls: written by release CI and by workspace builds from the binaries they built
+packages/tls/client/digests.json
+packages/tls/platforms/*/bin/

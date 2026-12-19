@@ -37,6 +37,7 @@ import {
   MANIFEST,
   VERSION_RE,
   integrityOf,
+  publishOrder,
   releasePackages,
   tarballManifest,
 } from './release-packages.mjs';
@@ -169,54 +170,69 @@ const publishrc = path.join(work, 'npmrc');
 writeFileSync(publishrc, `//${feriaHost}/:_authToken=${feriaToken}\n`, { mode: 0o600 });
 
 try {
-  for (const entry of listed.values()) {
-    const { name, integrity } = entry;
-    const feria = await packument(name);
-    const held = feria?.versions?.[version]?.dist?.integrity;
-    if (held === integrity) {
-      console.log(`= ${name}@${version} already on Feria`);
+  // The helper's platform packages, then its client, then the rest: a tier
+  // starts only when every package of the tiers before it is on Feria, so a
+  // client is never available without the helper packages it depends on.
+  let failedTier = null;
+  for (const { entry, tier } of publishOrder([...listed.values()])) {
+    if (failedTier !== null && tier > failedTier) {
+      errors.push(`${entry.name}@${version} not published: a package it may depend on was not`);
       continue;
     }
-    if (held !== undefined) {
-      errors.push(`${name}@${version} is on Feria with a different integrity — not replacing it`);
-      continue;
-    }
-    const tag = distTag(feria?.['dist-tags']?.latest);
-    if (dryRun) {
-      console.log(`~ ${name}@${version} would be published to Feria (tag ${tag})`);
-      continue;
-    }
-    // Absolute on purpose: npm reads a bare "dir/x.tgz" as a GitHub user/repo.
-    const file = path.join(work, entry.file);
-    writeFileSync(file, tarballs.get(name));
-    execFileSync(
-      'npm',
-      [
-        'publish',
-        file,
-        '--registry',
-        `${FERIA}/`,
-        '--userconfig',
-        publishrc,
-        '--tag',
-        tag,
-        '--access',
-        'public',
-        '--ignore-scripts',
-      ],
-      { stdio: ['ignore', 'ignore', 'inherit'] },
-    );
-    const after = await packument(name);
-    if (after?.versions?.[version]?.dist?.integrity !== integrity) {
-      errors.push(
-        `${name}@${version}: Feria does not report the release's integrity after publishing`,
-      );
-      continue;
-    }
-    console.log(`+ ${name}@${version} published to Feria (tag ${tag})`);
+    const failures = errors.length;
+    await publishOne(entry);
+    if (errors.length > failures) failedTier ??= tier;
   }
 } finally {
   rmSync(work, { recursive: true, force: true });
+}
+
+/** Publishes one package of the release, or records why it was not. */
+async function publishOne(entry) {
+  const { name, integrity } = entry;
+  const feria = await packument(name);
+  const held = feria?.versions?.[version]?.dist?.integrity;
+  if (held === integrity) {
+    console.log(`= ${name}@${version} already on Feria`);
+    return;
+  }
+  if (held !== undefined) {
+    errors.push(`${name}@${version} is on Feria with a different integrity — not replacing it`);
+    return;
+  }
+  const tag = distTag(feria?.['dist-tags']?.latest);
+  if (dryRun) {
+    console.log(`~ ${name}@${version} would be published to Feria (tag ${tag})`);
+    return;
+  }
+  // Absolute on purpose: npm reads a bare "dir/x.tgz" as a GitHub user/repo.
+  const file = path.join(work, entry.file);
+  writeFileSync(file, tarballs.get(name));
+  execFileSync(
+    'npm',
+    [
+      'publish',
+      file,
+      '--registry',
+      `${FERIA}/`,
+      '--userconfig',
+      publishrc,
+      '--tag',
+      tag,
+      '--access',
+      'public',
+      '--ignore-scripts',
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit'] },
+  );
+  const after = await packument(name);
+  if (after?.versions?.[version]?.dist?.integrity !== integrity) {
+    errors.push(
+      `${name}@${version}: Feria does not report the release's integrity after publishing`,
+    );
+    return;
+  }
+  console.log(`+ ${name}@${version} published to Feria (tag ${tag})`);
 }
 
 if (errors.length > 0) {

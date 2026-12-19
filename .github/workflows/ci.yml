@@ -259,8 +259,12 @@ jobs:
       - name: Unit tests, release profile
         run: cargo test --release --locked
 
+      # At the client's version, as release CI builds it: the client refuses a
+      # helper whose --version names another.
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          LAMASTE_TLS_VERSION="$(jq -r .version ../client/package.json)" \
+            cargo build --release --locked --target ${{ matrix.target }}
 
       # `sandbox` must report what this kernel's Landlock ABI implies: `full`
       # from ABI 9 (Linux 7.1), `partial` from ABI 1, `none` without Landlock.
@@ -297,6 +301,32 @@ jobs:
         env:
           LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
           LAMASTE_TLS_KEYCHAIN_TEST: ${{ runner.os == 'macOS' && '1' || '' }}
+
+      # @lamalibre/lamaste-tls with the built binary in this platform's package
+      # (npm ci links only the package of this platform).
+      - name: Build the client, the binary in its platform package
+        run: |
+          node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
+          npm run build -w packages/tls/client
+          test -L "node_modules/@lamalibre/lamaste-tls-$(node -p 'process.platform + "-" + process.arch')"
+        working-directory: .
+        env:
+          LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
+
+      - name: The client through the binary, selection and integrity
+        run: npm run test:helper -w packages/tls/client
+        working-directory: .
+        env:
+          LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
+
+      # The root rule, a copy owned by another account and a noexec home.
+      - name: Selection and integrity as root (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo env "PATH=$PATH" "LAMASTE_TLS_HELPER=$PWD/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls" \
+            "LAMASTE_TLS_TEST_OPENSSL=$LAMASTE_TLS_TEST_OPENSSL" \
+            "$(command -v node)" --test --test-timeout=120000 packages/tls/client/test/root/root.test.js
+        working-directory: .
 
       # The P12 rule is the union of what every supported Node accepts: each
       # Node must still give the verdicts recorded in the manifest.

@@ -1,8 +1,9 @@
 # Built-in Connection Client (`lamaste-tls`) — Design Document
 
 > **Status:** approved after three reviews (see _Review record_). The helper crate
-> (`packages/tls/helper`, _Delivery_ step 2) is implemented as described here; steps 3–7 are not
-> yet. Each implementing pull request updates this note.
+> (`packages/tls/helper`, _Delivery_ step 2) and `@lamalibre/lamaste-tls` with its platform
+> packages and their release (step 3) are implemented as described here; steps 4–7 are not yet.
+> Each implementing pull request updates this note.
 > **Target:** Lamaste 5.1.0 (a minor release, see _Versioning_), on `develop` (based on `a48e8df`,
 > the 5.0.0 release merge). No version is bumped, tagged or published here.
 > **Issue:** #21, _Verify the panel inside the TLS handshake in Node clients_.
@@ -72,7 +73,19 @@ packages/tls/
 - **`@lamalibre/lamaste-tls`** has no runtime dependencies. It lists the four platform packages
   as `optionalDependencies` at its own exact version (the pattern esbuild uses), with `os` / `cpu`
   set on each, so npm installs only the matching one. No install scripts: `--ignore-scripts` holds
-  everywhere.
+  everywhere. `runRequest` alone needs undici: it is an **optional peer dependency** (`^7.8.0`,
+  the SDKs' range), loaded on the first `runRequest` call, so the connector and
+  `connectThroughHelper` pull nothing in. Its consumers already depend on undici.
+- **In this repository** the client is a workspace (`packages/*/*`); the platform packages are
+  not, since npm refuses to install a workspace whose `os` / `cpu` do not match. The root
+  package.json (private) lists them as `file:` `optionalDependencies` instead: the lockfile
+  records all four, and `npm ci` links the one of this machine, so the client resolves it as an
+  install would. `digests.json` and the platforms' `bin/` are git-ignored. `npm run build` writes
+  `digests.json` from whatever binaries are present (none: it lists none, and the client answers
+  `refused:digest`); `node packages/tls/client/scripts/digests.mjs install-host` builds the helper
+  for this machine at the client's version, puts it in its platform package and writes the
+  digests. The client's tests need that binary and run as `npm run test:helper -w
+packages/tls/client`, in the `tls-helper` CI job rather than the workspace-wide `npm test`.
 - **Consumers**:
   - core `@lamalibre/lamaste`, for the CLIs, `lamaste-agentd` and the provisioners;
   - `@lamalibre/lamaste-tickets`;
@@ -556,7 +569,19 @@ Each of these has a defined outcome and a test in PR 3:
   `Duplex` from a custom connector (_Review record_). The SDKs' whole undici range is covered by the
   tests.
 - `runRequest(options)`: one HTTP request for the CLIs, replacing their certificate-presenting
-  curl calls. It uses undici through the connector, so the CLIs keep one HTTP stack.
+  curl calls. It uses undici through the connector, so the CLIs keep one HTTP stack. A deadline
+  for the whole request (60 s by default) and a cap on the response body (16 MiB by default).
+- `locateTlsHelper()`: the verdict of _How a client selects the helper_ —
+  `{ status: 'verified', path, digest, version, protocol, platform, installPath }`, or
+  `{ status: 'absent' | 'refused', reason, detail }`. Callers choose their transport from it;
+  `connectThroughHelper` uses it unless given a verified helper.
+
+Every failure is a `TlsHelperError`: `code` is `'ERR_LAMASTE_TLS'`, `lamasteTlsCode` the helper's
+status code (`untrusted`, `pin`, …), a process-boundary code (`helper_timeout`, `helper_exit`,
+`helper_protocol`, `truncated`) or `absent` / `refused`; `reason`, `errno`, `exitCode`, `signal`
+and (for `absent` / `refused`) the verdict as `helper` carry the rest. The Node `err.code` each
+maps to, the same as Node's own client gives, is the SDKs' dispatcher's (step 4), not the
+package's.
 
 ## Attack surface
 
@@ -717,7 +742,9 @@ basicConstraints=…`, OpenSSL 1.1.1 (the macOS Intel runner's PATH openssl) wri
      and a copy pruned between verification and spawn (`ENOENT`, written again);
    - an npm install **made under umask 002**, which must be accepted.
 
-   On Linux, the root rule runs under `sudo`.
+   On Linux, the root rule runs under `sudo` (`test/root/root.test.js`, with a copy owned by
+   another account and a `noexec` home on a tmpfs mounted for the test); the file fails when it
+   is not run as root on Linux, so it can never pass empty.
 
 5. **macOS keychain (both macOS runners, `test/keychain.test.js`):** a temporary keychain added to
    the runner's search list, with an identity imported `-x`. A `keychain` identity completes the
@@ -739,8 +766,11 @@ no hosted runner was available, it is re-run, not skipped.
 `release.yml` gains a `tls-helper` matrix job (the four targets above), which runs before the
 current pack job:
 
-1. Build `--locked --release` with a stripped binary and `--remap-path-prefix`.
-2. Run the tests against the built binary.
+1. Build `--locked --release` with a stripped binary and `--remap-path-prefix` (the workspace,
+   `~/.cargo`, `~/.rustup`), at the tag's version. The job checks `--version`, that no path of the
+   runner is left in the binary, and on Linux that it is static.
+2. Run the tests against the built binary: the helper's behaviour (test 2) and the client's
+   suite (tests 3 and 4), and on Linux the root cases under `sudo`.
 3. Attest provenance (`actions/attest-build-provenance`).
 4. Upload the binary as an artifact.
 
@@ -754,7 +784,9 @@ The pack job then:
    `digests.json` it packs is the one it just wrote, and that each digest matches the binary in its
    platform package.
 4. Checks every platform package carries exactly its one binary.
-5. Packs as today.
+5. Packs as today, the platform packages as folders (they are not workspaces), and checks the
+   packed bytes again: the client's `digests.json` is the one written, and each platform tarball's
+   `bin/` holds `lamaste-tls` alone, executable, with the listed digest.
 
 `release-manifest.json` lists the five new packages like any other. `feria.yml` publishes them
 unchanged. Publishing is ordered so that no client package is ever available before its helper
@@ -867,6 +899,14 @@ Each item is one reviewable pull request into `develop`, in order:
    - selection and integrity tests;
    - the release workflow (build matrix, attestation check, `digests.json`, publish order);
    - `release-packages.mjs`.
+
+   **Implemented.** `release-packages.mjs` holds a dependency on the helper's packages to the
+   exact `<version>` (every other internal one stays `^<version>`), orders publishing (platform
+   packages, the client, the rest) and checks the packed bytes (`tlsReleaseErrors`).
+   `publish-to-feria.mjs` publishes a tier only when every package of the tiers before it is on
+   Feria. A version bump must also bump the client's exact `optionalDependencies`, or packing
+   refuses the release.
+
 4. **The SDKs' dispatchers** (tickets, identity): the helper when installed, today's path when
    absent (`'auto'`), `tlsClient: 'helper'`, a refusal when it is refused, `lamasteTlsClient`. Docs
    list what each mode guarantees.

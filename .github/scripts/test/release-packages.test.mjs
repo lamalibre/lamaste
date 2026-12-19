@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { dependencyFloorErrors, releasePackages } from '../release-packages.mjs';
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+
+import {
+  TLS_PLATFORMS,
+  dependencyFloorErrors,
+  isWorkspaceDir,
+  publishOrder,
+  releasePackages,
+  tarballEntries,
+  tarballManifest,
+  tlsReleaseErrors,
+} from '../release-packages.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const packRelease = path.join(root, '.github/scripts/pack-release.mjs');
@@ -88,4 +100,201 @@ test('pack-release refuses a release whose floors are below it, before packing a
     rmSync(repo, { recursive: true, force: true });
     rmSync(out, { recursive: true, force: true });
   }
+});
+
+test('a dependency on the TLS helper’s packages is the exact <version>', () => {
+  const packages = [
+    { name: '@lamalibre/lamaste-tls-linux-x64' },
+    { name: '@lamalibre/lamaste-tls-darwin-arm64' },
+    {
+      name: '@lamalibre/lamaste-tls',
+      dependencies: {
+        optionalDependencies: {
+          '@lamalibre/lamaste-tls-linux-x64': '5.1.0',
+          '@lamalibre/lamaste-tls-darwin-arm64': '^5.1.0',
+        },
+      },
+    },
+    {
+      name: '@lamalibre/lamaste-tickets',
+      dependencies: { dependencies: { '@lamalibre/lamaste-tls': '^5.1.0' } },
+    },
+    {
+      name: '@lamalibre/lamaste',
+      dependencies: { dependencies: { '@lamalibre/lamaste-tls': '5.1.0' } },
+    },
+  ];
+  assert.deepEqual(dependencyFloorErrors(packages, '5.1.0'), [
+    '@lamalibre/lamaste-tls optionalDependencies @lamalibre/lamaste-tls-darwin-arm64 is "^5.1.0", not "5.1.0"',
+    '@lamalibre/lamaste-tickets dependencies @lamalibre/lamaste-tls is "^5.1.0", not "5.1.0"',
+  ]);
+});
+
+test('publish order: the helper’s platform packages, then its client, then the rest', () => {
+  const names = [
+    '@lamalibre/create-lamaste',
+    '@lamalibre/lamaste-tls',
+    '@lamalibre/lamaste',
+    '@lamalibre/lamaste-tls-linux-x64',
+    '@lamalibre/lamaste-tickets',
+    '@lamalibre/lamaste-tls-darwin-arm64',
+  ];
+  assert.deepEqual(
+    publishOrder(names.map((name) => ({ name }))).map(({ entry, tier }) => [entry.name, tier]),
+    [
+      ['@lamalibre/lamaste-tls-darwin-arm64', 0],
+      ['@lamalibre/lamaste-tls-linux-x64', 0],
+      ['@lamalibre/lamaste-tls', 1],
+      ['@lamalibre/create-lamaste', 2],
+      ['@lamalibre/lamaste', 2],
+      ['@lamalibre/lamaste-tickets', 2],
+    ],
+  );
+});
+
+test('workspaces: the root globs, one segment per *', () => {
+  const globs = ['packages/*/*'];
+  assert.equal(isWorkspaceDir('packages/tls/client', globs), true);
+  assert.equal(isWorkspaceDir('packages/tls/platforms/linux-x64', globs), false);
+  assert.equal(isWorkspaceDir('packages/core', globs), false);
+});
+
+test('this repository releases the helper’s five packages, the platforms outside the workspaces', () => {
+  const packages = releasePackages();
+  const tls = packages.filter((p) => p.name.startsWith('@lamalibre/lamaste-tls'));
+  assert.deepEqual(tls.map((p) => p.name).sort(), [
+    '@lamalibre/lamaste-tls',
+    ...TLS_PLATFORMS.map((key) => `@lamalibre/lamaste-tls-${key}`),
+  ]);
+  const { workspaces } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+  for (const p of tls) {
+    assert.equal(isWorkspaceDir(p.dir, workspaces), p.name === '@lamalibre/lamaste-tls', p.dir);
+  }
+  const client = tls.find((p) => p.name === '@lamalibre/lamaste-tls');
+  assert.deepEqual(
+    Object.keys(client.dependencies.optionalDependencies).sort(),
+    TLS_PLATFORMS.map((key) => `@lamalibre/lamaste-tls-${key}`),
+  );
+});
+
+/** A gzipped ustar archive of `entries` ({ path, bytes, mode }), as npm packs one. */
+function tgz(entries) {
+  const blocks = [];
+  for (const { path: name, bytes, mode = 0o644 } of entries) {
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100, 'utf8');
+    header.write(`${mode.toString(8).padStart(7, '0')}\0`, 100, 8);
+    header.write('0000000\0', 108, 8);
+    header.write('0000000\0', 116, 8);
+    header.write(`${bytes.length.toString(8).padStart(11, '0')}\0`, 124, 12);
+    header.write('00000000000\0', 136, 12);
+    header.write('0', 156, 1);
+    header.write('ustar\0' + '00', 257, 8);
+    header.fill(0x20, 148, 156);
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8);
+    blocks.push(header, bytes, Buffer.alloc((512 - (bytes.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(blocks));
+}
+
+function helperRelease() {
+  const binaries = Object.fromEntries(
+    TLS_PLATFORMS.map((key) => [key, Buffer.from(`lamaste-tls for ${key}`)]),
+  );
+  const digests = Object.fromEntries(
+    TLS_PLATFORMS.map((key) => [key, createHash('sha256').update(binaries[key]).digest('hex')]),
+  );
+  const digestsBytes = Buffer.from(`${JSON.stringify(digests, null, 2)}\n`);
+  const tarballs = new Map();
+  tarballs.set(
+    '@lamalibre/lamaste-tls',
+    tgz([
+      { path: 'package/package.json', bytes: Buffer.from('{"name":"@lamalibre/lamaste-tls"}') },
+      { path: 'package/digests.json', bytes: digestsBytes },
+    ]),
+  );
+  for (const key of TLS_PLATFORMS) {
+    tarballs.set(
+      `@lamalibre/lamaste-tls-${key}`,
+      tgz([
+        { path: 'package/package.json', bytes: Buffer.from('{}') },
+        { path: 'package/bin/lamaste-tls', bytes: binaries[key], mode: 0o755 },
+      ]),
+    );
+  }
+  return { binaries, digestsBytes, tarballs };
+}
+
+test('the tarball reader: paths, modes and bytes', () => {
+  const archive = tgz([
+    { path: 'package/package.json', bytes: Buffer.from('{"name":"x","version":"1.0.0"}') },
+    { path: 'package/bin/tool', bytes: Buffer.alloc(700, 7), mode: 0o755 },
+  ]);
+  const entries = tarballEntries(archive);
+  assert.deepEqual(
+    entries.map((e) => [e.path, e.type, e.mode, e.bytes.length]),
+    [
+      ['package/package.json', 'file', 0o644, 30],
+      ['package/bin/tool', 'file', 0o755, 700],
+    ],
+  );
+  assert.deepEqual(tarballManifest(archive), { name: 'x', version: '1.0.0' });
+});
+
+test('the helper’s packed bytes: the written digests.json, one binary each, its digest', () => {
+  const good = helperRelease();
+  assert.deepEqual(tlsReleaseErrors(good.tarballs, good.digestsBytes), []);
+
+  const other = helperRelease();
+  const rewritten = Buffer.from(other.digestsBytes.toString().replace(/\n$/, ''));
+  assert.deepEqual(tlsReleaseErrors(other.tarballs, rewritten), [
+    '@lamalibre/lamaste-tls carries another digests.json than the one written',
+  ]);
+
+  const swapped = helperRelease();
+  swapped.tarballs.set(
+    '@lamalibre/lamaste-tls-linux-x64',
+    tgz([{ path: 'package/bin/lamaste-tls', bytes: swapped.binaries['linux-arm64'], mode: 0o755 }]),
+  );
+  assert.match(
+    tlsReleaseErrors(swapped.tarballs, swapped.digestsBytes).join(),
+    /linux-x64 bin\/lamaste-tls is [0-9a-f]{64}, digests.json lists/,
+  );
+
+  const extra = helperRelease();
+  extra.tarballs.set(
+    '@lamalibre/lamaste-tls-darwin-x64',
+    tgz([
+      { path: 'package/bin/lamaste-tls', bytes: extra.binaries['darwin-x64'], mode: 0o755 },
+      { path: 'package/bin/other', bytes: Buffer.from('x'), mode: 0o755 },
+    ]),
+  );
+  assert.match(
+    tlsReleaseErrors(extra.tarballs, extra.digestsBytes).join(),
+    /darwin-x64 must carry bin\/lamaste-tls alone/,
+  );
+
+  const notExecutable = helperRelease();
+  notExecutable.tarballs.set(
+    '@lamalibre/lamaste-tls-darwin-arm64',
+    tgz([{ path: 'package/bin/lamaste-tls', bytes: notExecutable.binaries['darwin-arm64'] }]),
+  );
+  assert.match(
+    tlsReleaseErrors(notExecutable.tarballs, notExecutable.digestsBytes).join(),
+    /darwin-arm64 bin\/lamaste-tls is mode 644, not executable/,
+  );
+
+  const missing = helperRelease();
+  missing.tarballs.delete('@lamalibre/lamaste-tls-linux-arm64');
+  const partial = JSON.parse(missing.digestsBytes);
+  delete partial['linux-arm64'];
+  assert.deepEqual(
+    tlsReleaseErrors(missing.tarballs, Buffer.from(JSON.stringify(partial))).slice(0, 1),
+    [
+      'digests.json lists darwin-arm64, darwin-x64, linux-x64, not darwin-arm64, darwin-x64, linux-arm64, linux-x64',
+    ],
+  );
 });

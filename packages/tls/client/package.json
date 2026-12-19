@@ -1,0 +1,49 @@
+{
+  "name": "@lamalibre/lamaste-tls",
+  "version": "5.0.0",
+  "description": "Lamaste's built-in connection client: verifies the server inside the TLS handshake, before a client certificate is sent, through the lamaste-tls helper.",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lamalibre/lamaste.git",
+    "directory": "packages/tls/client"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "digests.json"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/digests.mjs write",
+    "test:helper": "node --test --test-timeout=120000 test/*.test.js",
+    "helper": "node scripts/digests.mjs install-host"
+  },
+  "optionalDependencies": {
+    "@lamalibre/lamaste-tls-darwin-arm64": "5.0.0",
+    "@lamalibre/lamaste-tls-darwin-x64": "5.0.0",
+    "@lamalibre/lamaste-tls-linux-arm64": "5.0.0",
+    "@lamalibre/lamaste-tls-linux-x64": "5.0.0"
+  },
+  "peerDependencies": {
+    "undici": "^7.8.0"
+  },
+  "peerDependenciesMeta": {
+    "undici": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.18",
+    "undici": "^7.25.0",
+    "undici-lowest": "npm:undici@7.8.0"
+  },
+  "engines": {
+    "node": ">=20.4.0"
+  }
+}

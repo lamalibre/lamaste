@@ -29,5 +29,11 @@
     "prettier": "3.8.3",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.33.0"
+  },
+  "optionalDependencies": {
+    "@lamalibre/lamaste-tls-darwin-arm64": "file:packages/tls/platforms/darwin-arm64",
+    "@lamalibre/lamaste-tls-darwin-x64": "file:packages/tls/platforms/darwin-x64",
+    "@lamalibre/lamaste-tls-linux-arm64": "file:packages/tls/platforms/linux-arm64",
+    "@lamalibre/lamaste-tls-linux-x64": "file:packages/tls/platforms/linux-x64"
   }
 }
