@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -86,11 +87,22 @@ test('a refused helper refuses the call, and no path reaches curl, a keychain id
   }
 });
 
-test('the deprecated curl paths refuse a refused helper too, before any curl runs', async () => {
+test('the deprecated curl paths refuse a refused helper before anything connects', async () => {
   // A curl on the PATH that leaves a mark if anything runs it — the probe included.
   const dir = mkdtempSync(path.join(tmpdir(), 'lamaste-deprecated-curl-'));
   const mark = path.join(dir, 'curl-ran');
   writeFileSync(path.join(dir, 'curl'), `#!/bin/sh\ntouch '${mark}'\nexit 1\n`, { mode: 0o755 });
+  // An IP panel with a pin and no stored certificate: panelTrust would fetch the certificate
+  // through the pin, anonymously. The listener counts every connection made to it.
+  let connections = 0;
+  const listener = net.createServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const url = `https://127.0.0.1:${listener.address().port}`;
+  const source = { panelServerPubkeySha256: `${'A'.repeat(43)}=` };
   const savedPath = process.env.PATH;
   process.env.PATH = `${dir}${path.delimiter}${savedPath}`;
   try {
@@ -102,15 +114,12 @@ test('the deprecated curl paths refuse a refused helper too, before any curl run
         assert.equal(err.reason, reason);
         return true;
       };
-      await assert.rejects(
-        authenticatedPanelCurlTls('https://panel.example.test', null, dir, { locate }),
-        isRefused,
-      );
+      await assert.rejects(authenticatedPanelCurlTls(url, source, dir, { locate }), isRefused);
       let ran = false;
       await assert.rejects(
         runWithPanelCurlTls(
-          'https://panel.example.test',
-          null,
+          url,
+          source,
           dir,
           async () => {
             ran = true;
@@ -122,8 +131,10 @@ test('the deprecated curl paths refuse a refused helper too, before any curl run
       assert.equal(ran, false, reason);
     }
     assert.equal(existsSync(mark), false, 'curl ran');
+    assert.equal(connections, 0, 'a connection was made to the panel');
   } finally {
     process.env.PATH = savedPath;
+    listener.close();
   }
 });
 

@@ -953,6 +953,12 @@ what changes for a caller who opts into nothing, which is all of the following:
   match this release. Its digest is wrong, its version is wrong, or it will not answer its version.
   That is a damaged or tampered install of a Lamaste package, the class of fault 5.0.0 already
   refuses rather than runs (its curl probe). `tls-check` names it, and reinstalling fixes it.
+- **`lamaste-agentd`'s forwarded routes answer as the panel did.** Its tunnel routes
+  (`POST /api/tunnels`, `PATCH` and `DELETE /api/tunnels/:id`) and certificate rotation
+  (`POST /api/certificate/rotate`) now pass the panel's status and error on. Before, any refusal
+  from the panel (curl `-f`, exit 22) was a `500` carrying curl's message. A caller that treated
+  every failure as one kind still sees a failure; one that reads the status now sees the panel's
+  (`404`, `409`, …). A call that gets no answer from the panel is still a `500`.
 - **The dependency tree** gains `@lamalibre/lamaste-tls` and one optional platform package, from
   the same release and registry.
 - **New, and opt-in only:** `tlsClient: 'helper'` and `tls-check`. `curl-check` stays as an alias.
