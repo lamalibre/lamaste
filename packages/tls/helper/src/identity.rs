@@ -5,9 +5,7 @@ use crate::frame::{Identity, MAX_PEM_CHAIN_CERTS};
 use crate::p12::{self, P12Error};
 use crate::status::{Code, Failure};
 use rustls::client::ResolvesClientCert;
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
 use rustls::sign::{CertifiedKey, SigningKey};
 use rustls::SignatureScheme;
 use std::sync::Arc;
@@ -17,7 +15,7 @@ fn refused(reason: &'static str) -> Failure {
 }
 
 /// Loads the identity, or `None` for `identity: none`.
-pub fn load(identity: &Identity, provider: &CryptoProvider) -> Result<Option<Arc<CertifiedKey>>, Failure> {
+pub fn load(identity: &Identity) -> Result<Option<Arc<CertifiedKey>>, Failure> {
     match identity {
         Identity::None => Ok(None),
         Identity::Pem { cert_chain, key } => {
@@ -25,13 +23,22 @@ pub fn load(identity: &Identity, provider: &CryptoProvider) -> Result<Option<Arc
             for block in pem_blocks(cert_chain.as_bytes(), &["CERTIFICATE"]) {
                 let (_, der) = block.map_err(|_| refused("bad_certificate"))?;
                 cert::parse(&der).map_err(|_| refused("bad_certificate"))?;
-                chain.push(CertificateDer::from(der));
+                chain.push(CertificateDer::from(der.to_vec()));
             }
             if chain.is_empty() || chain.len() > MAX_PEM_CHAIN_CERTS {
                 return Err(refused("bad_certificate"));
             }
-            let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).map_err(|_| refused("bad_key"))?;
-            let signing = provider.key_provider.load_private_key(key).map_err(|_| refused("bad_key"))?;
+            // The first private key block, decoded into a zeroizing buffer and only borrowed.
+            let (label, der) = pem_blocks(key.as_bytes(), &[PKCS8_LABEL, PKCS1_LABEL, SEC1_LABEL])
+                .next()
+                .and_then(Result::ok)
+                .ok_or(refused("bad_key"))?;
+            let key = match label.as_str() {
+                PKCS8_LABEL => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(&der[..])),
+                PKCS1_LABEL => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(&der[..])),
+                _ => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(&der[..])),
+            };
+            let signing = signing_key(&key)?;
             if !key_matches(&*signing, &chain[0]) {
                 return Err(refused("key_mismatch"));
             }
@@ -45,10 +52,11 @@ pub fn load(identity: &Identity, provider: &CryptoProvider) -> Result<Option<Arc
                     P12Error::Unsupported => "p12_unsupported",
                     P12Error::Malformed => "p12_malformed",
                     P12Error::NoKey => "no_key",
+                    P12Error::TooManyIterations => "p12_iterations",
                 })
             })?;
-            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(parsed.key.to_vec()));
-            let signing = provider.key_provider.load_private_key(key).map_err(|_| refused("bad_key"))?;
+            // Borrowed from the zeroizing buffer p12::parse returned: no other copy is made.
+            let signing = signing_key(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(&parsed.key[..])))?;
             // As OpenSSL's PKCS12_parse: the certificate is the first one matching the key; the
             // others follow it as the chain, in file order.
             let certs: Vec<CertificateDer<'static>> = parsed.certs.into_iter().map(CertificateDer::from).collect();
@@ -59,6 +67,16 @@ pub fn load(identity: &Identity, provider: &CryptoProvider) -> Result<Option<Arc
         }
         Identity::Keychain { label } => keychain(label).map(Some),
     }
+}
+
+const PKCS8_LABEL: &str = "PRIVATE KEY";
+const PKCS1_LABEL: &str = "RSA PRIVATE KEY";
+const SEC1_LABEL: &str = "EC PRIVATE KEY";
+
+/// The signing key, from a borrowed DER key. ring's own loader, as the provider's `key_provider`
+/// would call it — which takes the key by value, so the caller's buffer could not be zeroized.
+fn signing_key(key: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>, Failure> {
+    rustls::crypto::ring::sign::any_supported_type(key).map_err(|_| refused("bad_key"))
 }
 
 /// Whether the key's public half is the certificate's.

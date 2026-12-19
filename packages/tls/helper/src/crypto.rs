@@ -124,31 +124,35 @@ fn hmac_with<D: Digest + BlockSizeUser + Clone>(key: &[u8], data: &[u8]) -> Vec<
 fn pkcs12_kdf<D: Digest + BlockSizeUser>(password: &[u8], salt: &[u8], id: u8, iterations: u32, len: usize) -> Zeroizing<Vec<u8>> {
     let v = <D as BlockSizeUser>::block_size();
     let u = <D as Digest>::output_size();
-    let fill = |source: &[u8]| -> Vec<u8> {
-        if source.is_empty() {
-            return Vec::new();
-        }
-        let total = v * source.len().div_ceil(v);
-        source.iter().copied().cycle().take(total).collect()
-    };
-    let mut i_block = Zeroizing::new(fill(salt));
-    i_block.extend_from_slice(&fill(password));
+    // Every buffer below holds the password or material derived from it: each is zeroizing and
+    // sized once, so no reallocation leaves a copy behind.
+    let filled = |source: &[u8]| if source.is_empty() { 0 } else { v * source.len().div_ceil(v) };
+    let mut i_block = Zeroizing::new(Vec::with_capacity(filled(salt) + filled(password)));
+    for source in [salt, password] {
+        i_block.extend(source.iter().copied().cycle().take(filled(source)));
+    }
     let d_block = vec![id; v];
     let mut out = Zeroizing::new(Vec::with_capacity(len + u));
+    let mut a = Zeroizing::new(vec![0u8; u]);
+    let mut b = Zeroizing::new(vec![0u8; v]);
     while out.len() < len {
         let mut hasher = D::new();
         Digest::update(&mut hasher, &d_block);
         Digest::update(&mut hasher, &*i_block);
-        let mut a = hasher.finalize().to_vec();
+        hasher.finalize_into((&mut a[..]).try_into().expect("A is one digest long"));
         for _ in 1..iterations {
-            a = D::digest(&a).to_vec();
+            let mut hasher = D::new();
+            Digest::update(&mut hasher, &*a);
+            hasher.finalize_into((&mut a[..]).try_into().expect("A is one digest long"));
         }
         out.extend_from_slice(&a);
         if out.len() >= len {
             break;
         }
         // B = A repeated to v bytes; each v-byte block of I becomes (I_j + B + 1) mod 2^(8v).
-        let b: Vec<u8> = a.iter().copied().cycle().take(v).collect();
+        for (k, byte) in b.iter_mut().enumerate() {
+            *byte = a[k % u];
+        }
         for chunk in i_block.chunks_mut(v) {
             let mut carry: u16 = 1;
             for k in (0..v).rev() {

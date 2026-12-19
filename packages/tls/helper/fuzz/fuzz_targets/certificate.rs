@@ -6,6 +6,6 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(info) = lamaste_tls::cert::parse(data) {
         let _ = info.is_self_issued();
         let _ = info.permits_server_auth();
-        let _ = lamaste_tls::cert::common_name(info.subject);
+        let _ = lamaste_tls::cert::common_names(info.subject);
     }
 });

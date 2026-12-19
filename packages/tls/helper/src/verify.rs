@@ -68,19 +68,21 @@ impl Verifier {
     ) -> Result<(), Failure> {
         let bad_certificate = Failure::because(Code::Tls, "bad_certificate");
         let info = cert::parse(end_entity).map_err(|_| bad_certificate)?;
-        let parsed = webpki::EndEntityCert::try_from(end_entity).map_err(|_| bad_certificate)?;
-
         if let Some(pin) = self.pin
             && Sha256::digest(info.spki).as_slice() != pin
         {
             return Err(Failure::new(Code::Pin));
         }
+        // webpki refuses, when parsing, a critical extension it does not handle (its set is
+        // within OpenSSL's).
+        let parsed = webpki::EndEntityCert::try_from(end_entity).map_err(|error| match error {
+            webpki::Error::UnsupportedCriticalExtension => Failure::because(Code::Untrusted, "critical_extension"),
+            _ => bad_certificate,
+        })?;
 
         let now_secs = now.as_secs() as i64;
         if self.self_signed.iter().any(|a| a.as_slice() == end_entity.as_ref()) {
-            if !info.permits_server_auth() {
-                return Err(Failure::because(Code::Untrusted, "purpose"));
-            }
+            leaf_rules(&info)?;
             if now_secs < info.not_before {
                 return Err(Failure::because(Code::Expired, "not_yet_valid"));
             }
@@ -113,12 +115,27 @@ impl Verifier {
                 {
                     return Err(classify(&other, &info, intermediates));
                 }
+                leaf_rules(&info)?;
                 return Err(Failure::because(Code::Expired, time_reason(&error).unwrap_or("expired")));
             }
             Err(error) => return Err(classify(&error, &info, intermediates)),
         }
+        leaf_rules(&info)?;
         check_name(&parsed, &info, server_name)
     }
+}
+
+/// What OpenSSL checks on the server's own certificate once the chain is trusted, on either path:
+/// no critical extension it does not handle, and the SSL server purpose (extKeyUsage, nsCertType,
+/// keyUsage). webpki checks extKeyUsage on a chain, not the other two.
+fn leaf_rules(info: &CertInfo<'_>) -> Result<(), Failure> {
+    if info.unhandled_critical {
+        return Err(Failure::because(Code::Untrusted, "critical_extension"));
+    }
+    if !info.permits_server_auth() {
+        return Err(Failure::because(Code::Untrusted, "purpose"));
+    }
+    Ok(())
 }
 
 fn time_reason(error: &webpki::Error) -> Option<&'static str> {
@@ -169,10 +186,10 @@ fn check_name(parsed: &webpki::EndEntityCert<'_>, info: &CertInfo<'_>, server_na
     if parsed.verify_is_valid_for_subject_name(server_name).is_ok() {
         return Ok(());
     }
+    // Every commonName, as Node's checkServerIdentity tries each.
     if let ServerName::DnsName(name) = server_name
         && !info.has_dns_san
-        && let Some(cn) = cert::common_name(info.subject)
-        && host_matches(name.as_ref(), &cn)
+        && cert::common_names(info.subject).iter().any(|cn| host_matches(name.as_ref(), cn))
     {
         return Ok(());
     }

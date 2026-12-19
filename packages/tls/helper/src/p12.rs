@@ -38,7 +38,14 @@ pub enum P12Error {
     Decrypt,
     /// No private key in the file.
     NoKey,
+    /// An iteration count above `MAX_ITERATIONS`.
+    TooManyIterations,
 }
+
+/// The largest iteration count accepted, for a key derivation or a MAC: above it, one file could
+/// hold the helper for hours. OpenSSL and Node have no such cap (an accepted narrowing; OpenSSL
+/// writes 2048, and PBMAC1 files 10,000 or so).
+pub const MAX_ITERATIONS: u64 = 10_000_000;
 
 impl From<Malformed> for P12Error {
     fn from(_: Malformed) -> Self {
@@ -352,8 +359,11 @@ impl Pbkdf2 {
 
 fn iterations(element: Element<'_>) -> Result<u32, P12Error> {
     let value = element.uint()?;
-    if value == 0 || value > u64::from(u32::MAX) {
+    if value == 0 {
         return Err(P12Error::Malformed);
+    }
+    if value > MAX_ITERATIONS {
+        return Err(P12Error::TooManyIterations);
     }
     Ok(value as u32)
 }
@@ -421,4 +431,30 @@ pub fn fuzz(data: &[u8]) {
     let _ = parse(data, "pw");
     let _ = parse(data, "");
     let _ = Reader::new(data).next_element();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn integer(value: u64) -> Vec<u8> {
+        let mut body: Vec<u8> = value.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
+        if body.first().is_none_or(|b| b & 0x80 != 0) {
+            body.insert(0, 0);
+        }
+        let mut der = vec![asn1::TAG_INTEGER, body.len() as u8];
+        der.extend(body);
+        der
+    }
+
+    #[test]
+    fn iteration_counts_are_capped() {
+        let count = |value| iterations(asn1::parse_one(&integer(value)).unwrap());
+        assert_eq!(count(1), Ok(1));
+        assert_eq!(count(2048), Ok(2048));
+        assert_eq!(count(MAX_ITERATIONS), Ok(10_000_000));
+        assert_eq!(count(MAX_ITERATIONS + 1), Err(P12Error::TooManyIterations));
+        assert_eq!(count(u64::from(u32::MAX) + 1), Err(P12Error::TooManyIterations));
+        assert_eq!(count(0), Err(P12Error::Malformed));
+    }
 }

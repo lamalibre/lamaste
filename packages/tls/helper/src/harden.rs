@@ -55,8 +55,9 @@ mod platform {
             libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
             let parent = libc::getppid();
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-            // The parent may have died before the signal was armed.
-            if libc::getppid() != parent || parent == 1 {
+            // The parent may have died before the signal was armed: we were then reparented. A
+            // parent that is PID 1 is not taken as dead — the caller may be a container's init.
+            if libc::getppid() != parent {
                 libc::_exit(1);
             }
         }
@@ -91,10 +92,9 @@ mod platform {
     pub fn early() {
         // SAFETY: plain libc calls; the thread only waits on the kqueue and exits.
         unsafe {
+            // A parent that is PID 1 is not taken as dead (launchd may be the real parent); one that
+            // dies before the watch is armed fails it with ESRCH, or reparents us, checked below.
             let parent = libc::getppid();
-            if parent == 1 {
-                libc::_exit(1);
-            }
             let queue = libc::kqueue();
             if queue < 0 {
                 return;
@@ -109,6 +109,9 @@ mod platform {
             };
             if libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
                 // ESRCH: the parent is already gone.
+                libc::_exit(1);
+            }
+            if libc::getppid() != parent {
                 libc::_exit(1);
             }
             std::thread::spawn(move || {

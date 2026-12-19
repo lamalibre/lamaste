@@ -98,6 +98,19 @@ pub fn protocol_name(conn: &ClientConnection) -> &'static str {
     }
 }
 
+/// Hands what rustls has queued to the socket, until it is all written or the socket is full.
+fn flush(conn: &mut ClientConnection, stream: &mut TcpStream) -> io::Result<()> {
+    while conn.wants_write() {
+        match conn.write_tls(stream) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Plaintext from stdin to TLS and from TLS to stdout until one side ends. Returns the exit code.
 ///
 /// RFC 8446 §6.1: while the helper has not sent its own `close_notify`, the peer closing TCP
@@ -114,16 +127,16 @@ pub fn pump(mut conn: ClientConnection, stream: TcpStream, _verifier: Arc<Verifi
     let mut stdout = io::stdout().lock();
     let mut buffer = vec![0u8; 16 * 1024];
     let mut stdin_open = true;
+    // Our close_notify is queued once stdin ends, and sent only once rustls has handed every
+    // queued byte to the socket: before that, the peer going away is still truncation.
+    let mut close_queued = false;
     let mut sent_close = false;
 
     loop {
-        while conn.wants_write() {
-            match conn.write_tls(&mut stream) {
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => return if sent_close { EXIT_CLEAN } else { EXIT_TRUNCATED },
-            }
+        if flush(&mut conn, &mut stream).is_err() {
+            return if sent_close { EXIT_CLEAN } else { EXIT_TRUNCATED };
         }
+        sent_close |= close_queued && !conn.wants_write();
 
         // Read stdin only while rustls's outgoing buffer is small, so a slow peer pushes back.
         let want_stdin = stdin_open && !conn.wants_write();
@@ -154,7 +167,7 @@ pub fn pump(mut conn: ClientConnection, stream: TcpStream, _verifier: Arc<Verifi
             } else if n == 0 {
                 stdin_open = false;
                 conn.send_close_notify();
-                sent_close = true;
+                close_queued = true;
             } else if conn.writer().write_all(&buffer[..n as usize]).is_err() {
                 return EXIT_ERROR;
             }
@@ -203,6 +216,11 @@ pub fn pump(mut conn: ClientConnection, stream: TcpStream, _verifier: Arc<Verifi
                 return EXIT_CLEAN;
             }
             if tcp_closed {
+                // A close_notify queued in this round may still go out (the peer may have only
+                // half-closed); a socket that refuses it leaves the stream truncated.
+                if flush(&mut conn, &mut stream).is_ok() {
+                    sent_close |= close_queued && !conn.wants_write();
+                }
                 return if sent_close { EXIT_CLEAN } else { EXIT_TRUNCATED };
             }
         }

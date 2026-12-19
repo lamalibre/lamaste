@@ -5,6 +5,7 @@
 
 use base64::Engine;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::io::Read;
 use std::net::IpAddr;
 use zeroize::Zeroizing;
@@ -30,13 +31,14 @@ pub const MAX_TIMEOUT_MS: u32 = 300_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawFrame {
+struct RawFrame<'a> {
     v: u32,
     connect: RawConnect,
     #[serde(rename = "serverName")]
     server_name: String,
     trust: RawTrust,
-    identity: RawIdentity,
+    #[serde(borrow)]
+    identity: &'a RawValue,
     #[serde(default)]
     alpn: Vec<String>,
     #[serde(rename = "timeoutsMs")]
@@ -68,22 +70,22 @@ struct RawSystem {
     dirs: Vec<String>,
 }
 
+/// The identity object. It is not a tagged enum: serde would buffer it (secrets included) in its
+/// own copies to find the tag. The secrets stay raw JSON, borrowed from the zeroizing frame
+/// buffer, and are unescaped by `secret_string` straight into zeroizing buffers.
 #[derive(Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-enum RawIdentity {
-    #[serde(rename = "pem")]
-    Pem {
-        #[serde(rename = "certChain")]
-        cert_chain: Zeroizing<String>,
-        key: Zeroizing<String>,
-    },
-    #[serde(rename = "p12")]
-    P12 { data: Zeroizing<String>, password: Zeroizing<String> },
-    #[serde(rename = "keychain")]
-    Keychain { label: String },
-    // A struct variant, so that `deny_unknown_fields` applies to it as well.
-    #[serde(rename = "none")]
-    None {},
+#[serde(deny_unknown_fields)]
+struct RawIdentity<'a> {
+    kind: String,
+    #[serde(rename = "certChain", borrow)]
+    cert_chain: Option<&'a RawValue>,
+    #[serde(borrow)]
+    key: Option<&'a RawValue>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+    #[serde(borrow)]
+    password: Option<&'a RawValue>,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +163,72 @@ fn within(text: &str, max: usize) -> Result<(), Invalid> {
     if text.is_empty() || encoded_len(text) > max { Err(Invalid) } else { Ok(()) }
 }
 
+/// A JSON string token (already checked by serde_json as part of the frame), unescaped into a
+/// buffer allocated once at the token's length: an unescaped string is never longer, so nothing is
+/// reallocated and no copy is left behind.
+fn secret_string(raw: &RawValue) -> Result<Zeroizing<String>, Invalid> {
+    let inner = raw.get().as_bytes().strip_prefix(b"\"").and_then(|t| t.strip_suffix(b"\"")).ok_or(Invalid)?;
+    let mut out = Zeroizing::new(Vec::with_capacity(inner.len()));
+    let mut i = 0;
+    while let Some(&byte) = inner.get(i) {
+        i += 1;
+        if byte < 0x20 || byte == b'"' {
+            return Err(Invalid);
+        }
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        let escape = *inner.get(i).ok_or(Invalid)?;
+        i += 1;
+        let c = match escape {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let high = hex4(inner, &mut i)?;
+                let code = match high {
+                    0xD800..=0xDBFF => {
+                        if inner.get(i..i + 2) != Some(b"\\u") {
+                            return Err(Invalid);
+                        }
+                        i += 2;
+                        let low = hex4(inner, &mut i)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(Invalid);
+                        }
+                        0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+                    }
+                    0xDC00..=0xDFFF => return Err(Invalid),
+                    code => code,
+                };
+                char::from_u32(code).ok_or(Invalid)?
+            }
+            _ => return Err(Invalid),
+        };
+        out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes());
+    }
+    std::str::from_utf8(&out).map_err(|_| Invalid)?;
+    // Moves the checked buffer; `out` keeps an empty vector.
+    let text = String::from_utf8(std::mem::take(&mut *out)).map_err(|_| Invalid)?;
+    Ok(Zeroizing::new(text))
+}
+
+fn hex4(bytes: &[u8], i: &mut usize) -> Result<u32, Invalid> {
+    let digits = bytes.get(*i..*i + 4).ok_or(Invalid)?;
+    *i += 4;
+    let text = std::str::from_utf8(digits).map_err(|_| Invalid)?;
+    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Invalid);
+    }
+    u32::from_str_radix(text, 16).map_err(|_| Invalid)
+}
+
 /// Parses and checks a frame.
 pub fn parse(bytes: &[u8]) -> Result<Config, Invalid> {
     if bytes.len() > MAX_FRAME {
@@ -235,17 +303,24 @@ pub fn parse(bytes: &[u8]) -> Result<Config, Invalid> {
         }
     };
 
-    let identity = match raw.identity {
-        RawIdentity::Pem { cert_chain, key } => {
+    let identity: RawIdentity<'_> = serde_json::from_str(raw.identity.get()).map_err(|_| Invalid)?;
+    let RawIdentity { kind, cert_chain, key, data, password, label } = identity;
+    let identity = match (kind.as_str(), cert_chain, key, data, password, label) {
+        ("pem", Some(cert_chain), Some(key), None, None, None) => {
+            let cert_chain = secret_string(cert_chain)?;
+            let key = secret_string(key)?;
             within(&cert_chain, MAX_PEM_CHAIN)?;
             within(&key, MAX_PEM_KEY)?;
             Identity::Pem { cert_chain, key }
         }
-        RawIdentity::P12 { data, password } => {
+        ("p12", None, None, Some(data), Some(password), None) => {
+            let data = secret_string(data)?;
+            let password = secret_string(password)?;
             if data.is_empty() || data.len() > MAX_P12.div_ceil(3) * 4 {
                 return Err(Invalid);
             }
-            let decoded = Zeroizing::new(engine.decode(data.as_bytes()).map_err(|_| Invalid)?);
+            let mut decoded = Zeroizing::new(Vec::with_capacity(data.len().div_ceil(4) * 3));
+            engine.decode_vec(data.as_bytes(), &mut decoded).map_err(|_| Invalid)?;
             if decoded.len() > MAX_P12 {
                 return Err(Invalid);
             }
@@ -255,11 +330,12 @@ pub fn parse(bytes: &[u8]) -> Result<Config, Invalid> {
             }
             Identity::P12 { data: decoded, password }
         }
-        RawIdentity::Keychain { label } => {
+        ("keychain", None, None, None, None, Some(label)) => {
             within(&label, MAX_KEYCHAIN_LABEL)?;
             Identity::Keychain { label }
         }
-        RawIdentity::None {} => Identity::None,
+        ("none", None, None, None, None, None) => Identity::None,
+        _ => return Err(Invalid),
     };
 
     if raw.alpn.len() > MAX_ALPN {
@@ -332,6 +408,62 @@ mod tests {
         assert!(check(&frame).is_err());
         let text = serde_json::to_string(&base()).unwrap().replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
         assert!(parse(text.as_bytes()).is_err());
+        let text = serde_json::to_string(&base())
+            .unwrap()
+            .replacen("\"kind\":\"none\"", "\"kind\":\"none\",\"kind\":\"none\"", 1);
+        assert!(parse(text.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn an_identity_carries_exactly_its_kind_s_fields() {
+        for identity in [
+            json!({ "kind": "pem", "certChain": "c" }),
+            json!({ "kind": "pem", "key": "k" }),
+            json!({ "kind": "pem", "certChain": "c", "key": "k", "password": "p" }),
+            json!({ "kind": "p12", "data": "AA==" }),
+            json!({ "kind": "p12", "data": "AA==", "password": "", "label": "x" }),
+            json!({ "kind": "keychain" }),
+            json!({ "kind": "keychain", "label": "x", "key": "k" }),
+            json!({ "kind": "pem", "certChain": null, "key": "k" }),
+            json!({ "kind": "other" }),
+            json!({ "certChain": "c", "key": "k" }),
+            json!("none"),
+        ] {
+            let mut frame = base();
+            frame["identity"] = identity.clone();
+            assert!(check(&frame).is_err(), "{identity}");
+        }
+        let mut frame = base();
+        frame["identity"] = json!({ "kind": "keychain", "label": "x" });
+        assert!(matches!(check(&frame).unwrap().identity, Identity::Keychain { .. }));
+    }
+
+    #[test]
+    fn secrets_unescape_as_serde_json_does() {
+        for text in [
+            "",
+            "-----BEGIN PRIVATE KEY-----\nMIIB/+==\n-----END PRIVATE KEY-----\n",
+            "quote \" backslash \\ slash / tab \t controls \u{1}\u{8}\u{c}\u{1f}",
+            "ğüş 漢字 😀 \u{7f} \u{2028}",
+        ] {
+            let raw = serde_json::to_string(text).unwrap();
+            let value: Box<RawValue> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(&*secret_string(&value).unwrap(), text);
+        }
+        // Escapes serde_json does not write but JSON allows.
+        for (json, text) in [
+            (r#""\/\u0041\ud83d\ude00\u00e9""#, "/A😀é"),
+            (r#""a\u000ab""#, "a\nb"),
+        ] {
+            let value: Box<RawValue> = serde_json::from_str(json).unwrap();
+            assert_eq!(&*secret_string(&value).unwrap(), text);
+        }
+        for json in [r#""\ud83d""#, r#""\ude00""#, r#""\ud83d\u0041""#, r#""\x""#, r#""\u12""#, "1", "null"] {
+            // Refused by serde_json when the frame is parsed, or here.
+            if let Ok(value) = serde_json::from_str::<Box<RawValue>>(json) {
+                assert!(secret_string(&value).is_err(), "{json}");
+            }
+        }
     }
 
     #[test]

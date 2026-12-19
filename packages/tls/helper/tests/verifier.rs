@@ -5,9 +5,12 @@ use lamaste_tls::status::{Code, Failure};
 use lamaste_tls::trust;
 use lamaste_tls::verify::Verifier;
 use rcgen::{
-    PublicKeyData, BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    SanType, date_time_ymd,
+    PublicKeyData, BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType, SigningKey, date_time_ymd,
 };
+use rustls::client::danger::ServerCertVerifier;
+use rustls::internal::msgs::codec::Codec;
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 
@@ -242,4 +245,129 @@ fn row_5_the_common_name_counts_only_without_a_dns_name() {
     assert_eq!(check(&v, &with_san, &[], "panel.example.test"), Err(Failure::new(Code::Name)));
     let ip_cn = leaf(&root, params("203.0.113.10", &[]));
     assert_eq!(check(&v, &ip_cn, &[], "203.0.113.10"), Err(Failure::new(Code::Name)));
+}
+
+fn self_signed(p: CertificateParams) -> Made {
+    let key = KeyPair::generate().unwrap();
+    let der = p.self_signed(&key).unwrap().der().clone();
+    Made { der, key, params: p }
+}
+
+fn extension(oid: &[u64], content: Vec<u8>, critical: bool) -> CustomExtension {
+    let mut extension = CustomExtension::from_oid_content(oid, content);
+    extension.set_criticality(critical);
+    extension
+}
+
+#[test]
+fn row_3_key_usage_must_allow_a_tls_server_on_either_path() {
+    // OpenSSL's SSL-server rule at the leaf: when keyUsage is present it has digitalSignature,
+    // keyEncipherment or keyAgreement.
+    for (usages, expected) in [
+        (vec![KeyUsagePurpose::KeyCertSign], untrusted("purpose")),
+        (vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign], untrusted("purpose")),
+        (vec![KeyUsagePurpose::DigitalSignature], Ok(())),
+        (vec![KeyUsagePurpose::KeyEncipherment], Ok(())),
+        (vec![KeyUsagePurpose::KeyAgreement, KeyUsagePurpose::KeyCertSign], Ok(())),
+    ] {
+        let mut p = params("203.0.113.10", &["203.0.113.10"]);
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = usages.clone();
+        let anchor = self_signed(p);
+        assert_eq!(check(&verifier(&[&anchor.der], None), &anchor, &[], "203.0.113.10"), expected, "{usages:?}");
+
+        let root = ca("root");
+        let mut p = params("panel.example.test", &["panel.example.test"]);
+        p.key_usages = usages.clone();
+        let server = leaf(&root, p);
+        assert_eq!(check(&verifier(&[&root.der], None), &server, &[], "panel.example.test"), expected, "{usages:?}");
+    }
+}
+
+#[test]
+fn row_3_ns_cert_type_must_name_an_ssl_server() {
+    const NS_CERT_TYPE: &[u64] = &[2, 16, 840, 1, 113_730, 1, 1];
+    // BIT STRING: SSL client only (0x80), then SSL server (0x40).
+    for (bits, expected) in [(vec![0x03, 0x02, 0x07, 0x80], untrusted("purpose")), (vec![0x03, 0x02, 0x06, 0x40], Ok(()))] {
+        let mut p = params("203.0.113.10", &["203.0.113.10"]);
+        p.custom_extensions = vec![extension(NS_CERT_TYPE, bits, false)];
+        let anchor = self_signed(p);
+        assert_eq!(check(&verifier(&[&anchor.der], None), &anchor, &[], "203.0.113.10"), expected);
+    }
+}
+
+#[test]
+fn row_3_a_critical_extension_openssl_does_not_handle_is_untrusted() {
+    let unknown = || extension(&[1, 3, 6, 1, 4, 1, 99_999, 1], vec![0x05, 0x00], true);
+    let mut p = params("203.0.113.10", &["203.0.113.10"]);
+    p.custom_extensions = vec![unknown()];
+    let anchor = self_signed(p);
+    assert_eq!(check(&verifier(&[&anchor.der], None), &anchor, &[], "203.0.113.10"), untrusted("critical_extension"));
+
+    let root = ca("root");
+    let mut p = params("panel.example.test", &["panel.example.test"]);
+    p.custom_extensions = vec![unknown()];
+    let server = leaf(&root, p);
+    assert_eq!(check(&verifier(&[&root.der], None), &server, &[], "panel.example.test"), untrusted("critical_extension"));
+
+    // The same extension not marked critical is ignored.
+    let mut p = params("203.0.113.10", &["203.0.113.10"]);
+    p.custom_extensions = vec![extension(&[1, 3, 6, 1, 4, 1, 99_999, 1], vec![0x05, 0x00], false)];
+    let anchor = self_signed(p);
+    assert_eq!(check(&verifier(&[&anchor.der], None), &anchor, &[], "203.0.113.10"), Ok(()));
+}
+
+#[test]
+fn row_5_any_common_name_counts() {
+    // Node's checkServerIdentity tries every CN, not only the last.
+    let root = ca("root");
+    let v = verifier(&[&root.der], None);
+    let mut p = params("first.example.test", &[]);
+    p.distinguished_name.push(DnType::CustomDnType(vec![2, 5, 4, 3]), "panel.example.test");
+    let two_cns = leaf(&root, p);
+    assert_eq!(check(&v, &two_cns, &[], "first.example.test"), Ok(()));
+    assert_eq!(check(&v, &two_cns, &[], "panel.example.test"), Ok(()));
+    assert_eq!(check(&v, &two_cns, &[], "other.example.test"), Err(Failure::new(Code::Name)));
+}
+
+fn signed(scheme: SignatureScheme, signature: Vec<u8>) -> DigitallySignedStruct {
+    let mut bytes = u16::from(scheme).to_be_bytes().to_vec();
+    bytes.extend((signature.len() as u16).to_be_bytes());
+    bytes.extend(signature);
+    DigitallySignedStruct::read_bytes(&bytes).unwrap()
+}
+
+#[test]
+fn row_6_a_handshake_signature_that_fails_is_tls() {
+    let root = ca("root");
+    let server = leaf(&root, params("panel.example.test", &["panel.example.test"]));
+    let message = b"the transcript the server signs";
+    let signature = server.key.sign(message).unwrap();
+    // rcgen's default key: ECDSA P-384.
+    let scheme = SignatureScheme::ECDSA_NISTP384_SHA384;
+
+    let v = verifier(&[&root.der], None);
+    assert!(v.verify_tls13_signature(message, &server.der, &signed(scheme, signature.clone())).is_ok());
+    assert!(v.verify_tls12_signature(message, &server.der, &signed(scheme, signature.clone())).is_ok());
+    assert_eq!(v.failure(), None);
+
+    // Another message, another key, a damaged signature.
+    let other = ca("other");
+    for (message, certificate, signature) in [
+        (&b"another transcript"[..], &server.der, signature.clone()),
+        (&message[..], &other.der, signature.clone()),
+        (&message[..], &server.der, signature.iter().map(|b| b ^ 1).collect()),
+    ] {
+        for tls13 in [true, false] {
+            let v = verifier(&[&root.der], None);
+            let dss = signed(scheme, signature.clone());
+            let result = if tls13 {
+                v.verify_tls13_signature(message, certificate, &dss).map(|_| ())
+            } else {
+                v.verify_tls12_signature(message, certificate, &dss).map(|_| ())
+            };
+            assert!(result.is_err());
+            assert_eq!(v.failure(), Some(Failure::because(Code::Tls, "handshake_signature")));
+        }
+    }
 }

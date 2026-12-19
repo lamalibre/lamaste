@@ -12,6 +12,7 @@ use rustls::crypto::{CryptoProvider, ring};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use std::io::Write;
+use std::os::fd::FromRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,14 +89,18 @@ fn provider(identity: &Identity) -> CryptoProvider {
 
 fn prepare_and_handshake() -> Result<(ClientConnection, std::net::TcpStream, Arc<Verifier>), Failure> {
     let config_error = Failure::new(Code::Config);
-    let bytes = frame::read(&mut std::io::stdin().lock()).map_err(|_| config_error)?;
+    // Straight from fd 0: std's stdin would keep part of the frame (secrets included) in its static
+    // buffer for the life of the process, and take bytes sent after it that the pump must read.
+    // SAFETY: fd 0 is open for the whole process; ManuallyDrop never closes it.
+    let mut stdin = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
+    let bytes = frame::read(&mut *stdin).map_err(|_| config_error)?;
     let config = frame::parse(&bytes).map_err(|_| config_error)?;
     drop(bytes);
 
     let provider = Arc::new(provider(&config.identity));
     let anchors = trust::load(&config.trust)?;
     let verifier = Arc::new(Verifier::new(anchors, config.pin_sha256, provider.signature_verification_algorithms));
-    let certified = identity::load(&config.identity, &provider)?;
+    let certified = identity::load(&config.identity)?;
 
     let versions: &[&'static rustls::SupportedProtocolVersion] = if certified.is_some() {
         &[&rustls::version::TLS13]

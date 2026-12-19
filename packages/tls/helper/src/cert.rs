@@ -2,11 +2,40 @@
 //! subjectAltName are webpki's; this reads what webpki does not expose.
 
 use crate::asn1::{self, Element, Malformed, Reader};
+use zeroize::Zeroizing;
 
 const OID_EKU: &str = "2.5.29.37";
 const OID_SAN: &str = "2.5.29.17";
 const OID_CN: &str = "2.5.4.3";
 const OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+const OID_KEY_USAGE: &str = "2.5.29.15";
+const OID_NS_CERT_TYPE: &str = "2.16.840.1.113730.1.1";
+
+/// keyUsage bits (first octet) an SSL server's certificate needs one of when the extension is
+/// present: digitalSignature, keyEncipherment, keyAgreement (OpenSSL's `KU_TLS`).
+const KU_TLS: u8 = 0x80 | 0x20 | 0x08;
+/// The nsCertType bit for an SSL server.
+const NS_SSL_SERVER: u8 = 0x40;
+
+/// The extensions OpenSSL handles, and so accepts marked critical (`X509_supported_extension`,
+/// the same list in 3.0 and in master): any other critical extension fails verification.
+const OPENSSL_SUPPORTED_EXTENSIONS: &[&str] = &[
+    OID_NS_CERT_TYPE,
+    OID_KEY_USAGE,
+    OID_SAN,
+    "2.5.29.19",          // basicConstraints
+    "2.5.29.32",          // certificatePolicies
+    "2.5.29.31",          // cRLDistributionPoints
+    OID_EKU,
+    "1.3.6.1.5.5.7.1.7",  // sbgp-ipAddrBlock
+    "1.3.6.1.5.5.7.1.8",  // sbgp-autonomousSysNum
+    "1.3.6.1.5.5.7.48.1.5", // id-pkix-ocsp-nocheck
+    "2.5.29.36",          // policyConstraints
+    "1.3.6.1.5.5.7.1.14", // proxyCertInfo
+    "2.5.29.30",          // nameConstraints
+    "2.5.29.33",          // policyMappings
+    "2.5.29.54",          // inhibitAnyPolicy
+];
 
 /// What the verifier needs from one certificate.
 #[derive(Debug)]
@@ -22,6 +51,12 @@ pub struct CertInfo<'a> {
     pub eku: Option<Vec<String>>,
     /// Whether subjectAltName carries a dNSName.
     pub has_dns_san: bool,
+    /// The first octet of keyUsage, when the extension is present.
+    pub key_usage: Option<u8>,
+    /// The first octet of nsCertType, when the extension is present.
+    pub ns_cert_type: Option<u8>,
+    /// Whether an extension OpenSSL does not handle is marked critical.
+    pub unhandled_critical: bool,
 }
 
 impl CertInfo<'_> {
@@ -30,12 +65,17 @@ impl CertInfo<'_> {
         self.issuer == self.subject
     }
 
-    /// When the extension is present, it names serverAuth (OpenSSL's rule for an SSL server).
+    /// OpenSSL's purpose check for an SSL server's own certificate (`check_purpose_ssl_server`
+    /// at the leaf), each rule only when its extension is present: extKeyUsage names serverAuth
+    /// (OpenSSL also takes the old SGC usages; not accepted here), nsCertType has the SSL server
+    /// bit, keyUsage has digitalSignature, keyEncipherment or keyAgreement.
     pub fn permits_server_auth(&self) -> bool {
-        match &self.eku {
+        let eku = match &self.eku {
             None => true,
             Some(usages) => usages.iter().any(|u| u == OID_SERVER_AUTH),
-        }
+        };
+        eku && self.ns_cert_type.is_none_or(|bits| bits & NS_SSL_SERVER != 0)
+            && self.key_usage.is_none_or(|bits| bits & KU_TLS != 0)
     }
 }
 
@@ -59,6 +99,9 @@ pub fn parse(der: &[u8]) -> Result<CertInfo<'_>, Malformed> {
     fields.optional(asn1::context(2))?;
     let mut eku = None;
     let mut has_dns_san = false;
+    let mut key_usage = None;
+    let mut ns_cert_type = None;
+    let mut unhandled_critical = false;
     if let Some(wrapper) = fields.optional(asn1::context_constructed(3))? {
         let mut outer = wrapper.children();
         let list = outer.element()?.expect(asn1::TAG_SEQUENCE)?;
@@ -67,10 +110,15 @@ pub fn parse(der: &[u8]) -> Result<CertInfo<'_>, Malformed> {
         while let Some(extension) = extensions.next_element()? {
             let mut parts = extension.expect(asn1::TAG_SEQUENCE)?.children();
             let oid = parts.element()?.oid()?;
-            parts.optional(asn1::TAG_BOOLEAN)?;
+            let critical = parts.optional(asn1::TAG_BOOLEAN)?.is_some_and(|b| b.body.iter().any(|v| *v != 0));
             let value = parts.element()?.expect(asn1::TAG_OCTET_STRING)?;
             parts.finish()?;
+            if critical && !OPENSSL_SUPPORTED_EXTENSIONS.contains(&oid.as_str()) {
+                unhandled_critical = true;
+            }
             match oid.as_str() {
+                OID_KEY_USAGE => key_usage = Some(first_octet(value.body)?),
+                OID_NS_CERT_TYPE => ns_cert_type = Some(first_octet(value.body)?),
                 OID_EKU => {
                     let mut usages = Vec::new();
                     let mut items = asn1::parse_one(value.body)?.expect(asn1::TAG_SEQUENCE)?.children();
@@ -106,13 +154,26 @@ pub fn parse(der: &[u8]) -> Result<CertInfo<'_>, Malformed> {
         spki: spki.raw,
         eku,
         has_dns_san,
+        key_usage,
+        ns_cert_type,
+        unhandled_critical,
     })
 }
 
-/// The last commonName in a subject, as OpenSSL takes it for a host-name fallback.
-pub fn common_name(subject: &[u8]) -> Option<String> {
-    let name = asn1::parse_one(subject).ok()?;
-    let mut found = None;
+/// The first octet of a BIT STRING extension value (0 when it has no bits).
+fn first_octet(value: &[u8]) -> Result<u8, Malformed> {
+    let bits = asn1::parse_one(value)?.expect(asn1::TAG_BIT_STRING)?;
+    match bits.body {
+        [] => Err(Malformed),
+        [_unused] => Ok(0),
+        [_unused, first, ..] => Ok(*first),
+    }
+}
+
+/// Every commonName in a subject, in order (Node matches a host name against each).
+pub fn common_names(subject: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(name) = asn1::parse_one(subject) else { return found };
     let mut rdns = name.children();
     while let Ok(Some(rdn)) = rdns.next_element() {
         let mut attributes = rdn.children();
@@ -122,7 +183,7 @@ pub fn common_name(subject: &[u8]) -> Option<String> {
             if oid.oid().ok().as_deref() != Some(OID_CN) {
                 continue;
             }
-            found = directory_string(value);
+            found.extend(directory_string(value));
         }
     }
     found
@@ -195,8 +256,12 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Iterates over PEM blocks with one of `labels`, yielding the decoded contents.
-pub fn pem_blocks<'a>(text: &'a [u8], labels: &'a [&'a str]) -> impl Iterator<Item = Result<(String, Vec<u8>), Malformed>> + 'a {
+/// Iterates over PEM blocks with one of `labels`, yielding the decoded contents. A block may be a
+/// private key: its base64 and its contents live only in buffers sized once and zeroized on drop.
+pub fn pem_blocks<'a>(
+    text: &'a [u8],
+    labels: &'a [&'a str],
+) -> impl Iterator<Item = Result<(String, Zeroizing<Vec<u8>>), Malformed>> + 'a {
     let mut rest = text;
     std::iter::from_fn(move || {
         loop {
@@ -218,12 +283,14 @@ pub fn pem_blocks<'a>(text: &'a [u8], labels: &'a [&'a str]) -> impl Iterator<It
             if !labels.iter().any(|l| *l == label) {
                 continue;
             }
-            let compact: Vec<u8> = body.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+            let mut compact = Zeroizing::new(Vec::with_capacity(body.len()));
+            compact.extend(body.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+            let mut decoded = Zeroizing::new(Vec::with_capacity(compact.len().div_ceil(4) * 3));
             use base64::Engine;
             return Some(
                 base64::engine::general_purpose::STANDARD
-                    .decode(&compact)
-                    .map(|bytes| (label, bytes))
+                    .decode_vec(&*compact, &mut decoded)
+                    .map(|()| (label, decoded))
                     .map_err(|_| Malformed),
             );
         }

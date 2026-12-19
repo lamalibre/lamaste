@@ -7,7 +7,11 @@ use crate::status::{Code, Failure};
 use rustls::pki_types::CertificateDer;
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
-use security_framework::item::{ItemClass, ItemSearchOptions, Reference, SearchResult};
+use core_foundation::base::{CFType, TCFType};
+use core_foundation::string::CFString;
+use security_framework::identity::SecIdentity;
+use security_framework::item::{ItemClass, ItemSearchOptions, Limit, SearchResult};
+use security_framework_sys::item::{kSecAttrLabel, kSecValueRef};
 use security_framework::key::{Algorithm, SecKey};
 use std::sync::Arc;
 
@@ -25,25 +29,40 @@ enum Kind {
 
 pub fn load(label: &str) -> Result<Arc<CertifiedKey>, Failure> {
     let not_found = Failure::because(Code::Identity, "keychain_not_found");
-    let results = ItemSearchOptions::new()
-        .class(ItemClass::identity())
-        .label(label)
-        .load_refs(true)
-        .limit(1i64)
-        .search()
-        .map_err(|_| not_found)?;
-    let identity = results
-        .into_iter()
-        .find_map(|r| match r {
-            SearchResult::Ref(Reference::Identity(identity)) => Some(identity),
-            _ => None,
-        })
-        .ok_or(not_found)?;
+    let identity = find_identity(label).ok_or(not_found)?;
     let certificate = identity.certificate().map_err(|_| not_found)?.to_der();
     let key = identity.private_key().map_err(|_| not_found)?;
     let kind = key_kind(&certificate).ok_or(Failure::because(Code::Identity, "bad_key"))?;
     let signing: Arc<dyn SigningKey> = Arc::new(KeychainKey { key, kind });
     Ok(Arc::new(CertifiedKey::new(vec![CertificateDer::from(certificate)], signing)))
+}
+
+/// The first identity whose label is exactly `label`. The keychain's own label match is not
+/// exact for identities (a query for "a b" was answered with the identity labelled "a"), so
+/// every candidate comes back with its attributes and the label is compared here.
+fn find_identity(label: &str) -> Option<SecIdentity> {
+    let results = ItemSearchOptions::new()
+        .class(ItemClass::identity())
+        .label(label)
+        .load_refs(true)
+        .load_attributes(true)
+        .limit(Limit::All)
+        .search()
+        .ok()?;
+    results.into_iter().find_map(|result| {
+        let SearchResult::Dict(attributes) = result else { return None };
+        // SAFETY: the keys are the framework's constant CFStrings; the values found are retained
+        // by `attributes`, which outlives them, and are type-checked before use.
+        let (found, value) = unsafe {
+            let found = attributes.find(kSecAttrLabel.cast())?;
+            let value = attributes.find(kSecValueRef.cast())?;
+            (CFType::wrap_under_get_rule(*found), CFType::wrap_under_get_rule(*value))
+        };
+        if found.downcast::<CFString>()? != label {
+            return None;
+        }
+        value.downcast::<SecIdentity>()
+    })
 }
 
 fn key_kind(certificate: &[u8]) -> Option<Kind> {

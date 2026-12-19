@@ -94,6 +94,88 @@ test('the peer closing TCP without close_notify is truncation: exit 3', async ()
   assert.equal(result.code, 3);
 });
 
+test('our close_notify, then the peer closing TCP without one, ends cleanly', async () => {
+  // The TLS layer runs over a TCP socket the test holds, so the close is TCP's alone: no
+  // close_notify can come from the server.
+  let sawClose = false;
+  const s = await listen(
+    net.createServer((raw) => {
+      const socket = new tls.TLSSocket(raw, {
+        isServer: true,
+        secureContext: tls.createSecureContext({
+          cert: panel.cert,
+          key: panel.key,
+          ca: clients.cert,
+        }),
+        requestCert: true,
+        rejectUnauthorized: true,
+      });
+      socket.on('error', () => {});
+      socket.on('data', () => socket.write('bye'));
+      socket.on('end', () => {
+        sawClose = true;
+        raw.destroy();
+      });
+    }),
+  );
+  const result = await runHelper(config(s.address().port), {
+    afterOk: (child) => {
+      child.stdin.write('go');
+      child.stdout.on('data', () => child.stdin.end());
+    },
+  });
+  assert.equal(sawClose, true, 'the server received our close_notify');
+  assert.equal(result.stdout.toString(), 'bye');
+  assert.equal(result.code, 0);
+});
+
+test('bytes written right after the frame reach the peer', async () => {
+  const s = await server((socket) => socket.on('data', (d) => socket.end(d)));
+  const body = Buffer.from(JSON.stringify(config(s.address().port)));
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(body.length);
+  const { spawn } = await import('node:child_process');
+  const child = spawn(HELPER, ['connect'], {
+    env: {},
+    cwd: '/',
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  child.stdin.on('error', () => {});
+  // One write: the frame and what follows it arrive together.
+  child.stdin.end(Buffer.concat([prefix, body, Buffer.from('early')]));
+  const { out, code } = await new Promise((resolve) => {
+    let data = Buffer.alloc(0);
+    child.stdout.on('data', (c) => (data = Buffer.concat([data, c])));
+    child.on('close', (code) => resolve({ out: data, code }));
+  });
+  const length = out.readUInt32BE(0);
+  assert.equal(JSON.parse(out.subarray(4, 4 + length).toString()).ok, true);
+  assert.equal(out.subarray(4 + length).toString(), 'early');
+  assert.equal(code, 0);
+});
+
+test('a frame body cut short is config', async () => {
+  const body = Buffer.from(JSON.stringify(config(1)));
+  const cut = body.subarray(0, body.length - 10);
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(body.length);
+  const { spawn } = await import('node:child_process');
+  const child = spawn(HELPER, ['connect'], {
+    env: {},
+    cwd: '/',
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  child.stdin.on('error', () => {});
+  child.stdin.end(Buffer.concat([prefix, cut]));
+  const { out, code } = await new Promise((resolve) => {
+    let data = Buffer.alloc(0);
+    child.stdout.on('data', (c) => (data = Buffer.concat([data, c])));
+    child.on('close', (code) => resolve({ out: data, code }));
+  });
+  assert.deepEqual(JSON.parse(out.subarray(4).toString()), { v: 1, ok: false, code: 'config' });
+  assert.equal(code, 1);
+});
+
 test('a refused connection is connect with its errno', async () => {
   const s = net.createServer();
   await new Promise((r) => s.listen(0, '127.0.0.1', r));
