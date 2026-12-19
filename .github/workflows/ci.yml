@@ -199,6 +199,7 @@ jobs:
   # which must record no client certificate whenever the helper does not trust
   # it, and must record one in the control runs.
   tls-helper:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -265,7 +266,7 @@ jobs:
         working-directory: .
 
       - name: Behaviour of the built binary
-        run: node --test packages/tls/helper/test/*.test.js
+        run: node --test --test-timeout=120000 packages/tls/helper/test/*.test.js
         working-directory: .
         env:
           LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
@@ -297,6 +298,7 @@ jobs:
   # The helper's dependencies (licences, advisories, sources, no C TLS
   # library) and a short fuzz run of every parser it feeds untrusted bytes.
   tls-helper-supply-chain:
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     defaults:
       run:

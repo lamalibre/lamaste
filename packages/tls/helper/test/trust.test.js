@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import tls from 'node:tls';
-import { Pki, frame, runHelper, scratch } from './support.js';
+import { Pki, frame, listen, runHelper, scratch } from './support.js';
 
 const pki = new Pki();
 const root = pki.ca('root');
@@ -13,23 +13,21 @@ const other = pki.ca('other');
 const panel = pki.issue(root, 'panel', { san: 'DNS:panel.test' });
 const dir = scratch();
 
-function listen() {
-  return new Promise((resolve) => {
-    const s = tls.createServer({ cert: panel.cert, key: panel.key }, (socket) => {
+function panelServer() {
+  return listen(
+    tls.createServer({ cert: panel.cert, key: panel.key }, (socket) => {
       socket.on('error', () => {});
       socket.end();
-    });
-    s.listen(0, '127.0.0.1', () => resolve(s));
-  });
+    }),
+  );
 }
 
 async function connectWith(system) {
-  const s = await listen();
+  const s = await panelServer();
   const result = await runHelper(
     frame({ port: s.address().port, serverName: 'panel.test', system }),
     { afterOk: () => {} },
   );
-  s.close();
   return result.status;
 }
 
@@ -88,7 +86,7 @@ test('no certificate at all is config/trust_empty', async () => {
 });
 
 test('the environment is not read: SSL_CERT_FILE does not widen trust', async () => {
-  const s = await listen();
+  const s = await panelServer();
   const result = await runHelper(
     frame({ port: s.address().port, serverName: 'panel.test', system: { files: [otherOnly] } }),
     {
@@ -96,6 +94,5 @@ test('the environment is not read: SSL_CERT_FILE does not widen trust', async ()
       env: { SSL_CERT_FILE: bundle, SSL_CERT_DIR: hashed, CURL_CA_BUNDLE: bundle },
     },
   );
-  s.close();
   assert.equal(result.status.code, 'untrusted');
 });

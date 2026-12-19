@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import test from 'node:test';
 import tls from 'node:tls';
-import { HELPER, Pki, frame, runHelper } from './support.js';
+import { HELPER, Pki, frame, listen, runHelper } from './support.js';
 import { execFileSync } from 'node:child_process';
 
 const pki = new Pki();
@@ -16,8 +16,8 @@ const identity = { kind: 'pem', certChain: agent.cert, key: agent.key };
 
 /** A TLS server; `onSecure(socket)` runs once a client is connected and verified. */
 function server(onSecure, options = {}) {
-  return new Promise((resolve) => {
-    const s = tls.createServer(
+  return listen(
+    tls.createServer(
       {
         cert: panel.cert,
         key: panel.key,
@@ -31,9 +31,8 @@ function server(onSecure, options = {}) {
         socket.on('error', () => {});
         onSecure(socket);
       },
-    );
-    s.listen(0, '127.0.0.1', () => resolve(s));
-  });
+    ),
+  );
 }
 
 const config = (port, extra = {}) =>
@@ -65,7 +64,6 @@ test('echo: plaintext both ways, the peer verified the client, ALPN reported, ex
       setTimeout(() => child.stdin.end('world'), 50);
     },
   });
-  s.close();
   assert.deepEqual(result.status, { v: 1, ok: true, protocol: 'TLSv1.3', alpn: 'h2' });
   assert.equal(result.stdout.toString(), 'hello world');
   assert.equal(result.code, 0);
@@ -81,7 +79,6 @@ test('the peer closing with close_notify ends cleanly, after its data', async ()
   const result = await runHelper(config(s.address().port), {
     afterOk: (child) => child.stdin.write('go'),
   });
-  s.close();
   assert.equal(result.stdout.toString(), 'bye');
   assert.equal(result.code, 0);
 });
@@ -93,7 +90,6 @@ test('the peer closing TCP without close_notify is truncation: exit 3', async ()
   const result = await runHelper(config(s.address().port), {
     afterOk: (child) => child.stdin.write('go'),
   });
-  s.close();
   assert.equal(result.stdout.toString(), 'partial');
   assert.equal(result.code, 3);
 });
@@ -109,14 +105,11 @@ test('a refused connection is connect with its errno', async () => {
 });
 
 test('a server that never answers the handshake is timeout', async () => {
-  const sockets = [];
-  const s = net.createServer((socket) => sockets.push(socket));
-  await new Promise((r) => s.listen(0, '127.0.0.1', r));
+  // Accepts and never answers; the connection is closed after the test.
+  const s = await listen(net.createServer());
   const result = await runHelper(
     config(s.address().port, { timeouts: { connect: 2000, handshake: 300 } }),
   );
-  for (const socket of sockets) socket.destroy();
-  s.close();
   assert.deepEqual(result.status, { v: 1, ok: false, code: 'timeout' });
 });
 
@@ -126,7 +119,6 @@ test('the addresses are tried in order within one connect budget', async () => {
   const result = await runHelper(config(s.address().port, { addresses: ['::1', '127.0.0.1'] }), {
     afterOk: () => {},
   });
-  s.close();
   assert.equal(result.status?.ok, true, JSON.stringify(result.status));
 });
 

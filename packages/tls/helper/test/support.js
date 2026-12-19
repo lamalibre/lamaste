@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { afterEach } from 'node:test';
 import { fileURLToPath } from 'node:url';
 // The probe's listener and trace reader, as the curl probe uses them (built core).
 import { LISTENER, readProbeTrace } from '../../../core/lib/dist/curl-probe.js';
@@ -22,8 +23,40 @@ import { LISTENER, readProbeTrace } from '../../../core/lib/dist/curl-probe.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 /** The helper under test: `LAMASTE_TLS_HELPER`, else the crate's release build. */
-export const HELPER =
-  process.env.LAMASTE_TLS_HELPER ?? path.join(here, '..', 'target', 'release', 'lamaste-tls');
+// Absolute: the helper is spawned with `/` as its working directory.
+export const HELPER = path.resolve(
+  process.env.LAMASTE_TLS_HELPER ?? path.join(here, '..', 'target', 'release', 'lamaste-tls'),
+);
+
+// Everything a test opens (servers, their connections, listener processes) is torn down after
+// it, whether it passed or failed: one left open would keep the test file from ever ending.
+const openResources = new Set();
+afterEach(async () => {
+  const closers = [...openResources];
+  openResources.clear();
+  await Promise.all(closers.map((close) => close()));
+});
+
+/** Listens on an ephemeral loopback port; the server and its connections close after the test. */
+export async function listen(server, host = '127.0.0.1') {
+  const sockets = new Set();
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, host, resolve);
+  });
+  openResources.add(
+    () =>
+      new Promise((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
+  );
+  return server;
+}
 assert.ok(
   existsSync(HELPER),
   `no helper at ${HELPER}: build it (cargo build --release --locked) or set LAMASTE_TLS_HELPER`,
@@ -277,6 +310,12 @@ export async function startListener({ cert, key }, protocol = 'TLSv1.3') {
   const listener = spawn(process.execPath, ['-e', LISTENER], { stdio: ['pipe', 'pipe', traceFd] });
   closeSync(traceFd);
   const exited = new Promise((resolve) => listener.on('exit', (code) => resolve(code)));
+  openResources.add(async () => {
+    if (listener.exitCode === null && listener.signalCode === null) {
+      listener.kill('SIGKILL');
+      await exited;
+    }
+  });
   listener.stdin.write(`${JSON.stringify({ cert, key, nonce, protocol })}\n`);
   const port = await new Promise((resolve, reject) => {
     let out = '';

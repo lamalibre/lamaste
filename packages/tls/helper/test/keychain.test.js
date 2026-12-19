@@ -11,7 +11,7 @@ import net from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import tls from 'node:tls';
-import { Pki, frame, runHelper, scratch } from './support.js';
+import { Pki, frame, listen, runHelper, scratch } from './support.js';
 
 const enabled = process.platform === 'darwin' && process.env.LAMASTE_TLS_KEYCHAIN_TEST === '1';
 
@@ -77,22 +77,22 @@ test(
     );
 
     let peer = null;
-    const server = tls.createServer(
-      {
-        cert: panel.cert,
-        key: panel.key,
-        ca: clients.cert,
-        requestCert: true,
-        rejectUnauthorized: true,
-      },
-      (socket) => {
-        peer = socket.getPeerCertificate().subject?.CN;
-        socket.on('error', () => {});
-        socket.end();
-      },
+    const server = await listen(
+      tls.createServer(
+        {
+          cert: panel.cert,
+          key: panel.key,
+          ca: clients.cert,
+          requestCert: true,
+          rejectUnauthorized: true,
+        },
+        (socket) => {
+          peer = socket.getPeerCertificate().subject?.CN;
+          socket.on('error', () => {});
+          socket.end();
+        },
+      ),
     );
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    t.after(() => server.close());
     const port = server.address().port;
 
     const ok = await runHelper(
