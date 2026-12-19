@@ -7,7 +7,9 @@
  *   private copy that runs, its digest and version), absent or refused, and
  *   on Linux how much of its sandbox (Landlock) the kernel applies;
  * - the curl on the PATH (or `--curl <path>`), probed afresh, never from a
- *   kept verdict (core `probeCurl`);
+ *   kept verdict (core `probeCurl`), and `/usr/bin/curl` when that is another
+ *   file: a keychain identity's calls run macOS's own curl, the only one its
+ *   key's access list admits;
  * - which transport a P12 identity and a keychain identity would take.
  *
  * Exits 1 when a call would be refused: for a P12 identity, and on macOS for
@@ -64,6 +66,12 @@ export async function runTlsCheck(args, { json }) {
           outcomes: probed.outcomes,
           libraries: probed.libraries,
         },
+        // The curl a keychain identity's calls run: macOS's own, whatever the PATH says.
+        keychainCurl: {
+          path: report.keychainCurl.curlPath,
+          problem: report.keychainCurl.problem,
+          refusal: report.keychainCurl.refusal,
+        },
         p12: report.p12,
         keychain: report.keychain,
       }),
@@ -111,6 +119,17 @@ export async function runTlsCheck(args, { json }) {
           : chalk.red(probed.refusal)
       }`,
     );
+    if (report.keychainCurl !== probed) {
+      console.log(chalk.bold('The keychain identity’s curl'));
+      console.log(`  path:     ${report.keychainCurl.curlPath}`);
+      console.log(
+        `  verdict:  ${
+          report.keychainCurl.refusal === null
+            ? chalk.green('verifies the server inside the TLS handshake')
+            : chalk.red(report.keychainCurl.refusal)
+        }`,
+      );
+    }
     console.log(chalk.bold('Calls that present the agent certificate'));
     console.log(`  P12:      ${describeDecision(report.p12)}`);
     console.log(`  keychain: ${describeDecision(report.keychain)}`);

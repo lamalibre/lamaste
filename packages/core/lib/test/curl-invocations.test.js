@@ -36,7 +36,9 @@ const BUILDERS = new Set([
 const SITES = {
   // The default binary handed to `assertCurlVerifiesInHandshake`.
   'packages/core/lib/src/agent/panel-curl-tls.ts verifiedAgentCurl': 1,
-  'packages/core/lib/src/tls-transport.ts chooseTlsTransport': 2,
+  'packages/core/lib/src/tls-transport.ts chooseTlsTransport': 1,
+  // The curl a non-helper call probes and runs: `curl` on the PATH, or KEYCHAIN_CURL.
+  'packages/core/lib/src/tls-transport.ts curlFor': 1,
   // `tls-check`'s probe of the curl on the PATH, and the transport's name in its report.
   'packages/core/lib/src/tls-transport.ts checkTlsTransports': 2,
   // The transport's name (`kind: 'curl'`, `transport: 'curl'`), not a program run.
