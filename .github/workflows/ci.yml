@@ -245,12 +245,19 @@ jobs:
       - name: Unit tests, the verifier's table, the P12 fixtures
         run: cargo test --locked
 
+      # Again in the release profile the binary is built with: ring's
+      # signature code differs by CPU and optimisation.
+      - name: Unit tests, release profile
+        run: cargo test --release --locked
+
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      # `sandbox` reports how much of Landlock this kernel enforces: `partial`
-      # on ubuntu-24.04's 6.8 (no scoping before 6.12).
-      - name: The binary is static (Linux)
+      # `sandbox` must report what this kernel's Landlock ABI implies: `full`
+      # from ABI 9 (Linux 7.1), `partial` from ABI 1, `none` without Landlock.
+      # The ABI is the kernel's own answer to landlock_create_ruleset (syscall
+      # 444 on x86_64 and aarch64) with LANDLOCK_CREATE_RULESET_VERSION.
+      - name: The binary is static, and its sandbox is what the kernel allows (Linux)
         if: runner.os == 'Linux'
         run: |
           bin=target/${{ matrix.target }}/release/lamaste-tls
@@ -258,7 +265,12 @@ jobs:
           file "$bin" | grep -Eq 'statically linked|static-pie linked'
           "$bin" --version
           uname -r
-          "$bin" sandbox
+          abi=$(python3 -c 'import ctypes; print(ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1))')
+          echo "Landlock ABI $abi"
+          if [ "$abi" -ge 9 ]; then want=full; elif [ "$abi" -ge 1 ]; then want=partial; else want=none; fi
+          got=$("$bin" sandbox)
+          echo "$got"
+          test "$got" = "sandbox $want"
 
       - name: Setup Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -275,8 +287,9 @@ jobs:
       - name: Name the OpenSSL the tests use
         working-directory: .
         run: |
+          echo "openssl on PATH: $(command -v openssl): $(openssl version)"
           if [ "$RUNNER_OS" = macOS ]; then bin="$(brew --prefix openssl@3)/bin/openssl"; else bin="$(command -v openssl)"; fi
-          "$bin" version
+          echo "the tests use: $bin: $("$bin" version)"
           echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV"
 
       - name: Behaviour of the built binary

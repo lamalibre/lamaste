@@ -371,3 +371,57 @@ fn row_6_a_handshake_signature_that_fails_is_tls() {
         }
     }
 }
+
+/// A CA, an intermediate and a leaf, each key of `alg`: a chain verifies for every signature
+/// algorithm a panel's chain carries. The P-256, P-384 and RSA code in ring differs by CPU (on
+/// x86_64 it takes ADX/BMI2 paths where the CPU has them), and CI runs this on each runner in the
+/// release profile too.
+fn chain_of(keys: [KeyPair; 3]) {
+    let [root_key, mid_key, leaf_key] = keys;
+    let mut root_params = params("root", &[]);
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root = Made { der: root_params.self_signed(&root_key).unwrap().der().clone(), key: root_key, params: root_params };
+    let mut mid_params = params("intermediate", &[]);
+    mid_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mid = Made {
+        der: mid_params.signed_by(&mid_key, &Issuer::from_params(&root.params, &root.key)).unwrap().der().clone(),
+        key: mid_key,
+        params: mid_params,
+    };
+    let leaf_params = params("panel.example.test", &["panel.example.test"]);
+    let server = Made {
+        der: leaf_params.signed_by(&leaf_key, &Issuer::from_params(&mid.params, &mid.key)).unwrap().der().clone(),
+        key: leaf_key,
+        params: leaf_params,
+    };
+    let v = verifier(&[&root.der], None);
+    assert_eq!(check(&v, &server, &[&mid], "panel.example.test"), Ok(()));
+    // Under another root of the same name the intermediate's signature is checked and fails, so
+    // the pass above is the signatures'. A broken verification gives `bad_signature`, never
+    // `unknown_issuer`: webpki reports the signature once an issuer's name matches.
+    assert_eq!(check(&verifier(&[&ca("root").der], None), &server, &[&mid], "panel.example.test"), untrusted("bad_signature"));
+}
+
+fn generated(alg: &'static rcgen::SignatureAlgorithm) -> [KeyPair; 3] {
+    std::array::from_fn(|_| KeyPair::generate_for(alg).unwrap())
+}
+
+fn rsa(alg: &'static rcgen::SignatureAlgorithm) -> [KeyPair; 3] {
+    // Test-only keys: ring signs RSA but cannot generate it.
+    let pems = [
+        include_str!("fixtures/rsa-2048-1.pem"),
+        include_str!("fixtures/rsa-2048-2.pem"),
+        include_str!("fixtures/rsa-2048-3.pem"),
+    ];
+    pems.map(|pem| KeyPair::from_pem_and_sign_algo(pem, alg).unwrap())
+}
+
+#[test]
+fn a_chain_verifies_for_each_signature_algorithm() {
+    chain_of(generated(&rcgen::PKCS_ECDSA_P256_SHA256));
+    chain_of(generated(&rcgen::PKCS_ECDSA_P384_SHA384));
+    chain_of(generated(&rcgen::PKCS_ED25519));
+    chain_of(rsa(&rcgen::PKCS_RSA_SHA256));
+    chain_of(rsa(&rcgen::PKCS_RSA_SHA384));
+    chain_of(rsa(&rcgen::PKCS_RSA_SHA512));
+}

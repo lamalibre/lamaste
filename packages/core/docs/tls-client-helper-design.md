@@ -373,12 +373,17 @@ Over the helper's stdio, version 1:
        which macOS stores on the private key, and it is matched exactly. The keychain applies no
        label filter to an identity query, and an identity's attributes are its certificate's
        (labelled with its subject), so the helper finds the key by label and the identity by its
-       certificate's public-key hash, which equals the key's application label;
+       certificate's public-key hash, which equals the key's application label. Exactly one
+       identity must match: two or more (a label on keys of different certificates, or one key
+       with several certificates, such as an old one kept beside its renewal) are refused rather
+       than one picked. As on the PEM and P12 paths, the certificate's public key must be the
+       private key's;
      - `none`: for a certificate-free fetch.
 
      A failure here is `identity`, with reason `bad_certificate`, `bad_key`, `key_mismatch`,
      `no_key`, `p12_password`, `p12_decrypt`, `p12_unsupported`, `p12_malformed`,
-     `p12_iterations`, `keychain_not_found` or (outside macOS) `keychain_unsupported`.
+     `p12_iterations`, `keychain_not_found`, `keychain_ambiguous` or (outside macOS)
+     `keychain_unsupported`.
 
    **The frame limit** is **2 MiB (2,097,152 bytes)**, and it holds every field at its cap:
 
@@ -429,8 +434,8 @@ Over the helper's stdio, version 1:
   Landlock).
 - **Verbs.** `lamaste-tls --version` prints `lamaste-tls <protocol> <version>`; `connect` is the
   above; `sandbox` hardens itself as `connect` would and prints `sandbox full|partial|none|unsupported`,
-  so that `tls-check` can report how much Landlock the kernel enforces (`partial` on
-  ubuntu-24.04's 6.8 kernel, which has no Landlock scoping). Anything else exits 64.
+  so that `tls-check` can report how much Landlock the kernel enforces (`full` from Linux 7.1,
+  `partial` before; see _Attack surface_). Anything else exits 64.
 - **The frame is read straight from fd 0**, not through Rust's buffered stdin, which would keep
   part of it (secrets included) in a static buffer for the life of the process and take bytes the
   caller sends right after the frame, which belong to the plaintext stream.
@@ -591,12 +596,20 @@ Each of these has a defined outcome and a test in PR 3:
     was armed) ends the helper. A parent that is PID 1 is not taken as dead: the caller may be a
     container's init, as with `docker run … node app.js`;
   - once the config is read and the trust store and identity loaded, a Landlock ruleset that
-    handles every filesystem access right and grants none, handles TCP bind and connect and grants
-    only a connect to the frame's port, and scopes signals and abstract UNIX sockets to the
-    process. It is best effort: each right is enforced where the kernel's Landlock ABI has it
-    (filesystem from 5.13, network from 6.7, scoping from 6.12). `lamaste-tls sandbox` reports
-    whether it is `full`, `partial` or `none`, and `tls-check` shows it. On ubuntu-24.04's 6.8
-    kernel it is `partial`: filesystem and network are enforced, scoping is not.
+    handles the rights the helper's confinement rests on and grants none but one connect:
+    - every filesystem right, including `ResolveUnix` (ABI 9), without which a confined helper,
+      root's included, could still connect to a pathname socket such as systemd's;
+    - TCP bind and connect, granting only a connect to the frame's port;
+    - the signal and abstract UNIX socket scopes.
+
+    UDP (ABI 10) is not handled: the helper may already connect over TCP to its port on any
+    address, so denying UDP would confine nothing more. It is best effort: each right is enforced
+    where the kernel's Landlock ABI has it (filesystem from 5.13, network from 6.7, scoping from
+    6.12, `ResolveUnix` from 7.1). `lamaste-tls sandbox` reports `full` when the kernel enforces
+    them all (ABI 9, Linux 7.1), `partial` when it enforces some, `none` without Landlock, and
+    `tls-check` shows it. GitHub's Ubuntu runners, 24.04 and 26.04 alike, run 7.0 kernels (ABI
+    8): `partial`, every right but `ResolveUnix`. CI reads the kernel's ABI itself and fails
+    unless `sandbox` reports what that ABI implies.
 
   **macOS:** `RLIMIT_CORE 0`, and the parent watched with kqueue (`NOTE_EXIT`), registered and
   then re-checked as on Linux; PID 1 (launchd) is a parent like any other.
@@ -705,7 +718,9 @@ and runs:
 5. **macOS keychain (both macOS runners, `test/keychain.test.js`):** a temporary keychain added to
    the runner's search list, with an identity imported `-x`. A `keychain` identity completes the
    handshake and the server sees its certificate. A longer label, a prefix of it and the
-   certificate's subject are each `identity` / `keychain_not_found`. It changes the user's keychain search list for its run, so it runs only
+   certificate's subject are each `identity` / `keychain_not_found`; two identities under one
+   label, and one key with a second certificate, are each `identity` / `keychain_ambiguous`. It
+   changes the user's keychain search list for its run, so it runs only
    where `LAMASTE_TLS_KEYCHAIN_TEST=1` is set, as CI sets it on its disposable runners.
 
 The **release workflow** runs tests 2 and 4 again on each platform against the exact binary it
@@ -785,10 +800,12 @@ what changes for a caller who opts into nothing, which is all of the following:
     (`untrusted` / `ca_as_end_entity`). No Lamaste panel has such a certificate (the IP panel's is
     self-signed, domain panels have Let's Encrypt's), so only an SDK caller whose own CA issues
     CA certificates to servers would see it.
-  - **Narrowings decided in the fourth review:** a P12 iteration count above 10,000,000
-    (`identity` / `p12_iterations`), the old SGC usages in place of `serverAuth`, and a critical
-    extension OpenSSL handles but webpki does not (`untrusted` / `critical_extension`).
-  - **An EC key with explicit curve parameters** (as LibreSSL 3.3, macOS's `/usr/bin/openssl`,
+  - **A P12 iteration count above 10,000,000** (`identity` / `p12_iterations`), decided in the
+    fourth review.
+  - **Found in implementation and accepted in review:** the old SGC usages in place of
+    `serverAuth` (`untrusted` / `purpose`), and a critical extension OpenSSL handles but webpki
+    does not (`untrusted` / `critical_extension`).
+  - **Found in implementation, for review: an EC key with explicit curve parameters** (as LibreSSL 3.3, macOS's `/usr/bin/openssl`,
     writes it from `-newkey ec`) is `identity` / `bad_key`: ring signs only with named curves.
     Node loads such a key; RFC 5480 forbids the form in certificates, and no Lamaste producer
     writes it. A server certificate or anchor with explicit parameters is no narrowing: Node's
