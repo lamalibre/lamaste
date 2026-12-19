@@ -485,17 +485,50 @@ fn row_3_an_anchor_with_explicit_curve_parameters_is_untrusted() {
     }
 }
 
-/// X.509 v1 certificates (`openssl req -x509 -x509v1`), as PEM files in `dir` made by `openssl`:
-/// `self1` self-signed, `root1` a root, `leaf1` a v1 leaf it issues, `leaf3` a v3 leaf it issues.
-fn v1_certificates(dir: &std::path::Path) {
-    ec_key(dir, "root", false);
-    ec_key(dir, "leaf", false);
-    openssl(dir, &["req", "-x509", "-x509v1", "-new", "-key", "leaf.key", "-subj", "/CN=panel.example.test", "-days", "3650", "-out", "self1.pem"]);
-    openssl(dir, &["req", "-x509", "-x509v1", "-new", "-key", "root.key", "-subj", "/CN=root", "-days", "3650", "-out", "root1.pem"]);
-    openssl(dir, &["req", "-x509", "-x509v1", "-new", "-key", "leaf.key", "-subj", "/CN=panel.example.test", "-CA", "root1.pem", "-CAkey", "root.key", "-days", "3650", "-out", "leaf1.pem"]);
-    openssl(dir, &["req", "-new", "-key", "leaf.key", "-subj", "/CN=panel.example.test", "-out", "leaf.csr"]);
-    std::fs::write(dir.join("leaf3.ext"), "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:panel.example.test\n").unwrap();
-    openssl(dir, &["x509", "-req", "-in", "leaf.csr", "-CA", "root1.pem", "-CAkey", "root.key", "-set_serial", "3", "-days", "3650", "-extfile", "leaf3.ext", "-out", "leaf3.pem"]);
+/// DER: `tag`, its length, `content`.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n @ 0..=0x7f => out.push(n as u8),
+        n @ 0x80..=0xff => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// A name with one commonName, as a UTF8String.
+fn cn_name(cn: &str) -> Vec<u8> {
+    let attribute = [tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0c, cn.as_bytes())].concat();
+    tlv(0x30, &tlv(0x31, &tlv(0x30, &attribute)))
+}
+
+/// A certificate written by hand, since no tool writes X.509 v1 everywhere (OpenSSL 3.0 has no
+/// `-x509v1`, and 3.x adds its configuration's extensions to a self-signed one, which makes it
+/// v3). `extensions` (the content of the Extensions SEQUENCE) makes it v3, `None` v1: no version
+/// field, no extensions. ECDSA P-256 with SHA-256 (both keys P-256), valid from 2020 to 2049.
+fn hand_written(subject: &str, key: &KeyPair, issuer: &str, issuer_key: &KeyPair, serial: u8, extensions: Option<&[u8]>) -> CertificateDer<'static> {
+    let algorithm = tlv(0x30, &tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+    let validity = tlv(0x30, &[tlv(0x17, b"200101000000Z"), tlv(0x17, b"491231235959Z")].concat());
+    let mut tbs = Vec::new();
+    if extensions.is_some() {
+        tbs.extend(tlv(0xa0, &tlv(0x02, &[0x02])));
+    }
+    tbs.extend(tlv(0x02, &[serial]));
+    tbs.extend(&algorithm);
+    tbs.extend(cn_name(issuer));
+    tbs.extend(validity);
+    tbs.extend(cn_name(subject));
+    // id-ecPublicKey, prime256v1, the uncompressed point.
+    let curve = [tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]), tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])].concat();
+    tbs.extend(tlv(0x30, &[tlv(0x30, &curve), tlv(0x03, &[&[0u8][..], key.der_bytes()].concat())].concat()));
+    if let Some(extensions) = extensions {
+        tbs.extend(tlv(0xa3, &tlv(0x30, extensions)));
+    }
+    let tbs = tlv(0x30, &tbs);
+    let signature = issuer_key.sign(&tbs).unwrap();
+    let signature = tlv(0x03, &[&[0u8][..], &signature].concat());
+    CertificateDer::from(tlv(0x30, &[tbs, algorithm, signature].concat()))
 }
 
 /// Node accepts an X.509 v1 server certificate; webpki reads v3 only. Refusing it is an accepted
@@ -503,14 +536,22 @@ fn v1_certificates(dir: &std::path::Path) {
 /// no narrowing: it passes.
 #[test]
 fn row_1_an_x509_v1_server_certificate_is_refused_as_such() {
-    let dir = std::env::temp_dir().join(format!("lamaste-tls-v1-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    v1_certificates(&dir);
-    let (self1, root1, leaf1, leaf3) = (der(&dir, "self1"), der(&dir, "root1"), der(&dir, "leaf1"), der(&dir, "leaf3"));
-    std::fs::remove_dir_all(&dir).unwrap();
+    let p256 = || KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let (root_key, leaf_key) = (p256(), p256());
+    let host = "panel.example.test";
+    let self1 = hand_written(host, &leaf_key, host, &leaf_key, 1, None);
+    let root1 = hand_written("root", &root_key, "root", &root_key, 1, None);
+    let leaf1 = hand_written(host, &leaf_key, "root", &root_key, 2, None);
+    // basicConstraints (critical, empty: not a CA) and subjectAltName dNSName.
+    let san = tlv(0x30, &tlv(0x82, host.as_bytes()));
+    let v3_extensions = [
+        tlv(0x30, &[tlv(0x06, &[0x55, 0x1d, 0x13]), tlv(0x01, &[0xff]), tlv(0x04, &tlv(0x30, &[]))].concat()),
+        tlv(0x30, &[tlv(0x06, &[0x55, 0x1d, 0x11]), tlv(0x04, &san)].concat()),
+    ]
+    .concat();
+    let leaf3 = hand_written(host, &leaf_key, "root", &root_key, 3, Some(&v3_extensions));
     let x509_v1 = Err(Failure::because(Code::Tls, "x509_v1"));
-    let server = name("panel.example.test");
+    let server = name(host);
     // The anchor itself, byte for byte (the exact-match path).
     assert_eq!(verifier(&[&self1], None).check(&self1, &[], &server, now()), x509_v1);
     // A v1 leaf under a v1 root (the chain path).
