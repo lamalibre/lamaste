@@ -265,7 +265,7 @@ jobs:
         working-directory: .
 
       - name: Behaviour of the built binary
-        run: node --test packages/tls/helper/test/
+        run: node --test packages/tls/helper/test/*.test.js
         working-directory: .
         env:
           LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls

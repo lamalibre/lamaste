@@ -72,17 +72,27 @@ test('echo: plaintext both ways, the peer verified the client, ALPN reported, ex
   assert.equal(peer, 'agent');
 });
 
+// The server answers only once it has read the client's first bytes. Node 22's server, ending the
+// connection while its TLS 1.3 session tickets were still being written, put no close_notify on
+// the wire (Node logged it as sent; OpenSSL's s_client also saw a bare EOF). By the time it has
+// read from the client, the tickets have long gone out.
 test('the peer closing with close_notify ends cleanly, after its data', async () => {
-  const s = await server((socket) => socket.end('bye'));
-  const result = await runHelper(config(s.address().port), { afterOk: () => {} });
+  const s = await server((socket) => socket.once('data', () => socket.end('bye')));
+  const result = await runHelper(config(s.address().port), {
+    afterOk: (child) => child.stdin.write('go'),
+  });
   s.close();
   assert.equal(result.stdout.toString(), 'bye');
   assert.equal(result.code, 0);
 });
 
 test('the peer closing TCP without close_notify is truncation: exit 3', async () => {
-  const s = await server((socket) => socket.write('partial', () => socket.destroy()));
-  const result = await runHelper(config(s.address().port), { afterOk: () => {} });
+  const s = await server((socket) =>
+    socket.once('data', () => socket.write('partial', () => socket.destroy())),
+  );
+  const result = await runHelper(config(s.address().port), {
+    afterOk: (child) => child.stdin.write('go'),
+  });
   s.close();
   assert.equal(result.stdout.toString(), 'partial');
   assert.equal(result.code, 3);
