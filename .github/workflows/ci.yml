@@ -191,3 +191,135 @@ jobs:
       - name: The curl probe and the panel TLS arguments
         run: cargo test --locked -- --nocapture curl_tls panel_tls
         working-directory: packages/clients/desktop/src-tauri
+
+  # lamaste-tls, the built-in connection client (packages/tls/helper; design:
+  # packages/core/docs/tls-client-helper-design.md). Built static on Linux
+  # (musl) and natively on macOS, on each architecture it ships for; the
+  # behavioural test runs the built binary against the curl probe's listener,
+  # which must record no client certificate whenever the helper does not trust
+  # it, and must record one in the control runs.
+  tls-helper:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: packages/tls/helper
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: packages/tls/helper
+          key: ${{ matrix.target }}
+
+      - name: musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Unit tests, the verifier's table, the P12 fixtures
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: The binary is static (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bin=target/${{ matrix.target }}/release/lamaste-tls
+          file "$bin"
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          "$bin" --version
+          "$bin" sandbox
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Build the core library (the curl probe's listener)
+        run: npm ci --no-audit --no-fund && npm run build -w packages/core/lib
+        working-directory: .
+
+      - name: Behaviour of the built binary
+        run: node --test packages/tls/helper/test/
+        working-directory: .
+        env:
+          LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
+          LAMASTE_TLS_KEYCHAIN_TEST: ${{ runner.os == 'macOS' && '1' || '' }}
+
+      # The P12 rule is the union of what every supported Node accepts: each
+      # Node must still give the verdicts recorded in the manifest.
+      - name: P12 verdicts, Node 20
+        uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - name: P12 verdicts, Node 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - name: P12 verdicts, Node 24
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - name: P12 verdicts, Node 26
+        uses: actions/setup-node@v5
+        with:
+          node-version: '26'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+
+  # The helper's dependencies (licences, advisories, sources, no C TLS
+  # library) and a short fuzz run of every parser it feeds untrusted bytes.
+  tls-helper-supply-chain:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: packages/tls/helper
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: packages/tls/helper/Cargo.toml
+
+      - name: Install the pinned nightly (fuzz/rust-toolchain.toml) and cargo-fuzz
+        run: |
+          rustup toolchain install
+          cargo install cargo-fuzz --locked
+        working-directory: packages/tls/helper/fuzz
+
+      - name: Fuzz each parser for a minute
+        run: |
+          for target in frame p12 certificate pem; do
+            cargo fuzz run "$target" -- -max_total_time=60
+          done
+        working-directory: packages/tls/helper/fuzz

@@ -1,8 +1,8 @@
 # Built-in Connection Client (`lamaste-tls`) — Design Document
 
-> **Status:** as planned, revised after the first review (see _Review record_). Nothing is
-> implemented yet. This note comes first; the code lands in the reviewable pull requests listed
-> under _Delivery_.
+> **Status:** approved after three reviews (see _Review record_). The helper crate
+> (`packages/tls/helper`, _Delivery_ step 2) is implemented as described here; steps 3–7 are not
+> yet. Each implementing pull request updates this note.
 > **Target:** Lamaste 5.1.0 (a minor release, see _Versioning_), on `develop` (based on `a48e8df`,
 > the 5.0.0 release merge). No version is bumped, tagged or published here.
 > **Issue:** #21, _Verify the panel inside the TLS handshake in Node clients_.
@@ -272,33 +272,50 @@ Over the helper's stdio, version 1:
      - **`{ "anchors": [DER base64…] }`**: these certificates only. Node converts what callers
        give today, PEM strings or Buffers, one or many blocks each (the SDKs' `ca`, curl's
        `--cacert` file), into DER, one entry per certificate;
-     - **`{ "system": { "files": [path…], "dirs": [path…] } }`**: the operating system's trust
-       store, as curl uses for a panel at its domain today. The helper loads it
-       (`rustls-native-certs`: the certificate files on Linux, the keychain trust settings on
-       macOS) **before** Landlock is applied. The helper's environment is empty, so curl's
-       `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, which today's CLIs honour through
-       curl, are read by Node and passed as `files` and `dirs`, in curl's order of precedence.
-       Some certificates in the store may fail to load (`rustls-native-certs` returns those
-       errors next to the certificates it did load). The helper uses what loaded, and `tls-check`
-       reports the count and the errors. A store that yields no certificate at all is `config`.
-       curl fails in that case too;
+     - **`{ "system": { "files": [path…], "dirs": [path…] } }`**: the trust store curl uses for a
+       panel at its domain today, **as the exact paths curl would read**. The helper has no
+       default paths, reads no environment and asks no platform API: Node works the paths out
+       and the helper reads exactly those, **before** Landlock is applied.
+       - **Which paths.** curl's own defaults, as each platform's curl is built: Ubuntu's curl
+         (OpenSSL) reads the bundle `/etc/ssl/certs/ca-certificates.crt` and the directory
+         `/etc/ssl/certs`; macOS's `/usr/bin/curl` (LibreSSL) reads the bundle
+         `/etc/ssl/cert.pem` and no directory. It does **not** read the keychain, so neither does
+         the helper.
+       - **The variables replace, they do not add.** `CURL_CA_BUNDLE`, else `SSL_CERT_FILE`,
+         replaces the bundle; `SSL_CERT_DIR` replaces the directory and leaves the bundle as it
+         is. That holds on Ubuntu and on macOS (both measured, _Review record_). Node reads the
+         variables and passes the result.
+       - **Files** are PEM bundles of `CERTIFICATE` and `TRUSTED CERTIFICATE` blocks, as OpenSSL
+         reads them; anything between blocks is ignored. A file that cannot be read is `config`
+         with reason `trust_file`, as curl fails on a bad `CURL_CA_BUNDLE`. **Directories** are
+         read as OpenSSL's `CApath`: only entries named by subject hash (`[0-9a-f]{8}.N`), and a
+         directory that does not exist is skipped, as OpenSSL skips it. Duplicates count once.
+       - A store that yields no certificate at all is `config` with reason `trust_empty`. curl
+         fails in that case too;
      - **`pinSha256`** (optional): an SPKI SHA-256, as the agents pin their panel today.
 
      **One verifier, for a domain and for an IP alike.** The server's certificate is admitted in
      one of two ways:
-     1. **it is itself one of the anchors**, byte for byte. Then the helper builds no chain. This
-        is how OpenSSL treats a self-signed certificate that is in its trust store, so it is what
-        curl's `--cacert` and the SDKs' `ca` accept today. It is also necessary: the IP panel's
-        certificate is self-signed by `create-lamaste` with OpenSSL's default extensions, so it is
-        marked `CA:TRUE`, and webpki refuses a CA certificate as an end entity
-        (`CaUsedAsEndEntity`);
-     2. **otherwise, webpki builds a chain to an anchor**, as for any domain panel.
+     1. **it is a self-signed anchor, byte for byte** (subject equals issuer). Then the helper
+        builds no chain. This is how OpenSSL treats a self-signed certificate that is in its
+        trust store, so it is what curl's `--cacert` and the SDKs' `ca` accept today. It is also
+        necessary: the IP panel's certificate is self-signed by `create-lamaste` with OpenSSL's
+        default extensions, so it is marked `CA:TRUE`, and webpki refuses a CA certificate as an
+        end entity (`CaUsedAsEndEntity`). A certificate that is an anchor but **not** self-signed
+        gets no such pass: OpenSSL builds no partial chain to it (Node's
+        `allowPartialTrustChain` is off), so it must chain like any other. When the certificate
+        carries an extended key usage, it must include `serverAuth`, as OpenSSL requires on this
+        path too;
+     2. **otherwise, webpki builds a chain to an anchor** for `serverAuth`, as for any domain
+        panel.
 
-     Either way, the helper then checks the name (a DNS name, or an IP literal against an
-     `iPAddress` subjectAltName), the validity period, and the pin if one was given. It also
-     checks the handshake signature against the certificate's key, with rustls's own
-     `verify_tls12_signature` / `verify_tls13_signature`. Every check runs inside the verifier,
-     before the client certificate is sent.
+     Either way, the helper then checks the validity period, the name (a DNS name, or an IP
+     literal against an `iPAddress` subjectAltName; a DNS name also against the subject's
+     commonName when the certificate has no `dNSName`, by Node's `checkServerIdentity` rule:
+     a wildcard only in the leftmost of at least three labels, never in an IDN label), and the pin
+     if one was given. It also checks the handshake signature against the certificate's key, with
+     rustls's own `verify_tls12_signature` / `verify_tls13_signature`. Every check runs inside the
+     verifier, before the client certificate is sent.
 
      Lamaste's own callers pass exactly what they pass to curl today:
      - for a panel at its IP, `anchors` = the stored panel certificate plus `pinSha256`, both
@@ -308,16 +325,24 @@ Over the helper's stdio, version 1:
      The SDKs map their `ca` to `anchors` unchanged. That includes the documented
      `ca: tls.rootCertificates`: 116 certificates, 125,444 bytes of DER on Node 22.
 
-     **Checks and the code each failure gives**, in this order:
+     **Checks and the code each failure gives**, in this order, with the failure frame's
+     `reason` (below):
 
-     | #   | Check                                                                   | Failure code |
-     | --- | ----------------------------------------------------------------------- | ------------ |
-     | 1   | The certificate parses                                                  | `tls`        |
-     | 2   | When `pinSha256` is given: the SPKI SHA-256 equals it                   | `pin`        |
-     | 3   | It is an anchor byte for byte, or chains to one                         | `untrusted`  |
-     | 4   | The name matches `serverName`                                           | `name`       |
-     | 5   | It is inside its validity period (webpki checks this in the chain case) | `expired`    |
-     | 6   | The handshake signature verifies under its key                          | `tls`        |
+     | #   | Check                                                                        | Failure code | `reason`                                                                                                                                                                  |
+     | --- | ---------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+     | 1   | The certificate parses                                                       | `tls`        | `bad_certificate`                                                                                                                                                         |
+     | 2   | When `pinSha256` is given: the SPKI SHA-256 equals it                        | `pin`        | —                                                                                                                                                                         |
+     | 3   | It is a self-signed anchor byte for byte, or chains to one, for `serverAuth` | `untrusted`  | `self_signed`, `self_signed_in_chain`, `unknown_issuer`, `ca_as_end_entity`, `purpose`, `bad_signature`, `name_constraints`, `path_length`, `critical_extension`, `chain` |
+     | 4   | It is inside its validity period                                             | `expired`    | `expired`, `not_yet_valid`                                                                                                                                                |
+     | 5   | The name matches `serverName`                                                | `name`       | —                                                                                                                                                                         |
+     | 6   | The handshake signature verifies under its key                               | `tls`        | `handshake_signature`                                                                                                                                                     |
+
+     Trust comes before validity and validity before the name, because that is the order in which
+     Node reports them: OpenSSL's chain verification gives `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`
+     before `CERT_HAS_EXPIRED`, and Node runs `checkServerIdentity` only after it. webpki checks
+     time while it builds the chain; when it reports a time error, the helper builds the chain
+     again at the middle of the certificate's own validity period, so that an untrusted expired
+     certificate is `untrusted`, not `expired`.
 
      The pin comes before trust on purpose. A panel certificate renewed with the same key differs
      from the stored one but carries the pinned key, so it fails check 3 with `untrusted`. That is
@@ -328,11 +353,17 @@ Over the helper's stdio, version 1:
 
    - **`identity.kind`** is one of:
      - `pem`: chain (at most 8 certificates, 64 KiB of PEM in all) and a PKCS#8, SEC1 or PKCS#1
-       key (at most 16 KiB of PEM);
-     - `p12`: base64 bytes (at most 128 KiB before encoding) and a password;
-     - `keychain`: macOS only, an identity label, signed through `SecKeyCreateSignature`, so a
-       non-extractable key stays in the keychain;
+       key (at most 16 KiB of PEM); the first certificate must carry the key's public half;
+     - `p12`: base64 bytes (at most 128 KiB before encoding) and a password (at most 1024
+       bytes); as OpenSSL's `PKCS12_parse`, the certificate presented is the first one whose
+       public key is the key's, and the others follow it as the chain;
+     - `keychain`: macOS only, an identity label (at most 256 bytes), signed through
+       `SecKeyCreateSignature`, so a non-extractable key stays in the keychain;
      - `none`: for a certificate-free fetch.
+
+     A failure here is `identity`, with reason `bad_certificate`, `bad_key`, `key_mismatch`,
+     `no_key`, `p12_password`, `p12_decrypt`, `p12_unsupported`, `p12_malformed`,
+     `keychain_not_found` or (outside macOS) `keychain_unsupported`.
 
    **The frame limit** is **2 MiB (2,097,152 bytes)**, and it holds every field at its cap:
 
@@ -343,17 +374,27 @@ Over the helper's stdio, version 1:
    | `trust.system` paths (≤ 16, ≤ 4 KiB each), names, addresses, pin, keys, JSON syntax           | —                                                          |                     131,072 |
    | **Sum**                                                                                       |                                                            |               **1,703,940** |
 
-   That leaves 393,212 bytes of the 2 MiB unused. A unit test builds that largest frame, and one
-   byte past any cap is `config`. The documented SDK call with `ca: tls.rootCertificates` sends
+   That leaves 393,212 bytes of the 2 MiB unused. **Every cap is measured on the frame as sent**,
+   that is on the JSON-escaped value, so a path full of characters JSON must escape reaches its
+   cap sooner rather than growing the frame past the table. A unit test builds that largest frame,
+   and one byte past any cap is `config`. The documented SDK call with `ca: tls.rootCertificates` sends
    about 168 KB of anchors on Node 22. The system trust store itself is never sent; the helper
    loads it.
 
 2. **Helper → Node:** a 4-byte length (at most 4 KiB) and one status frame, with unknown keys
    refused by Node:
    - `{"v":1,"ok":true,"protocol":"TLSv1.3","alpn":"http/1.1"}`; or
-   - `{"v":1,"ok":false,"code":…}`, where `code` is one of `untrusted`, `pin`, `name`, `expired`,
-     `connect`, `timeout`, `identity`, `config` or `tls`. `connect` also carries `errno`, the
-     system error name (`ECONNREFUSED`, `EHOSTUNREACH`, …) of the last address tried.
+   - `{"v":1,"ok":false,"code":…,"reason":…}`, where `code` is one of `untrusted`, `pin`, `name`,
+     `expired`, `connect`, `timeout`, `identity`, `config` or `tls`. `connect` also carries
+     `errno`, the system error name (`ECONNREFUSED`, `EHOSTUNREACH`, …) of the last address
+     tried.
+   - **`reason`** is optional and refines `code` where the codes alone are too coarse to give
+     Node's `err.code` (Node tells `DEPTH_ZERO_SELF_SIGNED_CERT`, `SELF_SIGNED_CERT_IN_CHAIN` and
+     `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` apart; all three are `untrusted`). Its values are listed
+     with the checks and identities above; for `tls` also `protocol_version`,
+     `handshake_failure`, `alert`, `handshake`, `closed` and `io`; for `config` also
+     `trust_file` and `trust_empty`. The set is frozen with version 1: a new value is a new
+     protocol version, and Node refuses a value it does not know as it refuses an unknown key.
 
    `ok` is sent only after the handshake has completed. On failure the helper exits. Nothing was
    sent with the client identity unless the server had already been verified.
@@ -367,7 +408,11 @@ Over the helper's stdio, version 1:
 
 - **stderr** carries at most one short line of fixed diagnostic codes, and never frame contents,
   certificate bytes or key material. Node reads at most 1 KiB of it and accepts only
-  `[a-z_]{1,32}`.
+  `[a-z_]{1,32}`. The one code today is `landlock_unavailable` (Linux, a kernel without
+  Landlock).
+- **Verbs.** `lamaste-tls --version` prints `lamaste-tls <protocol> <version>`; `connect` is the
+  above; `sandbox` hardens itself as `connect` would and prints `sandbox full|partial|none|unsupported`,
+  so that `tls-check` can report how much Landlock the kernel enforces. Anything else exits 64.
 - **Protocol versions:** with any identity other than `none`, **TLS 1.3 only**: in TLS 1.2 the
   client Certificate travels unencrypted, and the 5.0.0 SDKs already refuse 1.2. Every panel
   vhost Lamaste writes offers TLS 1.3. With `identity: none`, TLS 1.2 (ECDHE AEAD suites only) and
@@ -377,19 +422,28 @@ Over the helper's stdio, version 1:
 first dependency besides undici.
 
 **What it must accept is what callers can pass today.** The SDKs pass any `p12Path` to Node as
-`pfx`, so the reference is Node's own OpenSSL with its default provider. On Node 22 (OpenSSL 3.6.3)
-that accepts:
+`pfx`, so the reference is Node's own OpenSSL with its default provider. There is no single
+reference: the SDKs' `engines` admit Node 20 (OpenSSL 3.0), which has no PBMAC1, and the newest
+Node accepts it. **The rule is the union of what any supported Node accepts**, so no P12 that works
+on some supported Node stops working on any. Measured on Node 20.20, 22.23, 24.24 and 26.12 (one
+fixture per scheme, _Review record_), the union is:
 
-- PBES2 with PBKDF2 (PRF HMAC-SHA1, -SHA224, -SHA256, -SHA384 or -SHA512) and AES-128/192/256-CBC
-  or DES-EDE3-CBC;
 - PBES1 `pbeWithSHAAnd3-KeyTripleDES-CBC` and `pbeWithSHAAnd2-KeyTripleDES-CBC`;
-- the classic PKCS#12 MAC with SHA-1 or the SHA-2 family, PBMAC1 (PBKDF2), or no MAC at all.
+- PBES2 with PBKDF2 (any PRF below) and AES-128/192/256, Camellia-128/192/256, ARIA-128/192/256
+  and SM4, each in ECB, CBC, CFB, OFB (and CTR for Camellia, ARIA and SM4), or DES-EDE3-CBC.
+  OpenSSL writes CFB1 and CFB8 under the CFB128 identifier, so they are CFB128 here too;
+- the classic PKCS#12 MAC with MD5, SHA-1, SHA-224/256/384/512, SHA-512/224, SHA-512/256,
+  SHA3-224/256/384/512, RIPEMD-160, SM3, BLAKE2b-512 or BLAKE2s-256;
+- PBMAC1 (PBKDF2, any PRF above) and no MAC at all (`-nomac`). Node 20 refuses both; Node 22 and
+  later accept them, so they are in the union.
 
-It refuses RC2 (`Unsupported PKCS12 PFX data`), which is in OpenSSL 3's legacy provider. That
-covers OpenSSL 1.1's default export (certificates under RC2-40) and older macOS keychain exports, so
-a caller cannot use those with the SDKs today. The helper accepts exactly this set, so no P12 that
-works today stops working and none that fails today starts working. RC2, RC4 and anything else are
-`identity`. Lamaste's own producers all write `PBE-SHA1-3DES` with an SHA-1 MAC:
+Every supported Node refuses RC2 (`Unsupported PKCS12 PFX data`, OpenSSL 3's legacy provider),
+RC4, single DES and Blowfish. That covers OpenSSL 1.1's default export (certificates under RC2-40)
+and older macOS keychain exports, so a caller cannot use those with the SDKs today, and the helper
+answers `identity` for them too. **Passwords** are taken as OpenSSL takes them: the PKCS#12 key
+derivation gets the password as BMPString (UTF-16BE and two zero bytes), PBKDF2 and PBMAC1 its
+UTF-8 bytes, and an empty password is tried first as no password, then as the empty string, as
+`PKCS12_parse` does. Lamaste's own producers all write `PBE-SHA1-3DES` with an SHA-1 MAC:
 
 - `lamaste-agent`'s `cert-store.js`;
 - core `server/mtls.ts`;
@@ -398,22 +452,28 @@ works today stops working and none that fails today starts working. RC2, RC4 and
 
 So they sit inside the set.
 
-**The test is differential.** `cargo test` carries a fixture matrix that OpenSSL 3 writes: every
-`-keypbe` / `-certpbe` / `-macalg` combination above, `-nomac`, `-pbmac1_pbkdf2`, an OpenSSL 1.1
-default export with RC2-40 (`-legacy`), and a macOS `security export` P12 from each macOS runner.
-For each fixture, the CI job checks that the helper accepts it exactly when `tls.createSecureContext({ pfx })`
-does, on the oldest and newest Node versions of the SDKs' `engines` range. A change in Node's
-accepted set therefore fails CI rather than a caller.
+**The test is differential.** `tests/fixtures/p12/` holds 84 P12s that OpenSSL 4.1 writes
+(`generate.sh`): every scheme, cipher mode and MAC digest above, `-nomac`, `-pbmac1_pbkdf2`, RC2,
+RC4, DES, Blowfish, `-legacy`, empty and non-ASCII passwords, EC and RSA keys. `manifest.json`
+records, for each, every supported Node's verdict (`tls.createSecureContext({ pfx })`) and the
+union. CI checks each Node 20, 22, 24 and 26 still gives its recorded verdicts
+(`node-verdicts.cjs check`), so a change in a Node's accepted set fails CI rather than a caller;
+`cargo test` and the Node test check the helper accepts exactly the union, and that a wrong
+password is `p12_password`. On the macOS runners, a P12 `security export` writes is checked
+against the running Node the same way.
 
 It is a minimal parser in the crate, not a P12 crate: the existing ones (`p12`, `p12-keystore`)
 have few maintainers and parse more than Lamaste needs, and root runs this code on the admin's
-secret. It is written over RustCrypto's `der`, `pkcs5` (PBES2), `aes`, `des`, `cbc`, `hmac`, `sha1`
-and `sha2`. The PKCS#12 key derivation that PBES1 and the classic MAC need (RFC 7292,
-Appendix B) is about forty lines, tested against published vectors. Every structure is
-length-checked before it is read. A `cargo fuzz` target runs for a bounded time in CI. cargo-fuzz
-needs a nightly compiler: the fuzz job uses a nightly pinned by date in its own
-`rust-toolchain.toml` under `fuzz/`, with its own lockfile, so the `--locked` stable build of the
-helper is unaffected.
+secret. It reads DER/BER with its own bounded reader (32 levels, lengths of at most 4 bytes,
+indefinite lengths and constructed strings as OpenSSL reads them) and uses RustCrypto only for
+the primitives: the block ciphers (`aes`, `camellia`, `aria`, `sm4`, `des`), the digests and
+`hmac`/`pbkdf2`. The cipher modes and their padding check are a few dozen lines in the crate,
+tested against NIST SP 800-38A; the PKCS#12 key derivation (RFC 7292, Appendix B) is tested against
+OpenSSL's own `kdf PKCS12KDF`. Every structure is length-checked before it is read, and at most 256
+bags are read. `cargo fuzz` targets (the frame, P12, the certificate reader, PEM) run for a bounded
+time in CI. cargo-fuzz needs a nightly compiler: the fuzz job uses a nightly pinned by date in its
+own `rust-toolchain.toml` under `fuzz/`, with its own lockfile, so the `--locked` stable build of
+the helper is unaffected.
 
 **Mapping to today's errors.**
 
@@ -466,14 +526,14 @@ Each of these has a defined outcome and a test in PR 3:
 
 - **New code that root runs.** `lamaste-server` runs the helper with the admin identity, from a
   root-owned copy (step 5). The helper reads no environment and no arguments beyond its fixed verb.
-  It reads files only to load the system trust store when `trust.system` is set, before Landlock
-  is applied, and the macOS keychain, through Security.framework, for `keychain` identities and
-  trust settings.
+  It reads files only to load the trust files and directories `trust.system` names, before
+  Landlock is applied, and the macOS keychain, through Security.framework, for `keychain`
+  identities only.
 - **Inputs it parses:**
   - the config frame (bounded, strict schema);
   - PEM;
   - P12, restricted to the algorithms listed above;
-  - the system trust store's certificates, when asked for;
+  - the PEM bundles and certificate directories `trust.system` names;
   - the server's certificates (rustls with webpki, the stack the desktop already ships, or a
     byte comparison with an anchor);
   - TLS records.
@@ -488,22 +548,27 @@ Each of these has a defined outcome and a test in PR 3:
   - `PR_SET_DUMPABLE 0` and `RLIMIT_CORE 0`, so no core file and no same-uid ptrace;
   - `PR_SET_NO_NEW_PRIVS`;
   - `PR_SET_PDEATHSIG`;
-  - once the config is read and the trust store loaded, a Landlock ruleset that handles every
-    filesystem access right and grants none (best effort on kernels before 5.13, reported by
-    `tls-check`).
+  - once the config is read and the trust store and identity loaded, a Landlock ruleset that
+    handles every filesystem access right and grants none, handles TCP bind and connect and grants
+    only a connect to the frame's port, and scopes signals and abstract UNIX sockets to the
+    process. It is best effort: each right is enforced where the kernel's Landlock ABI has it
+    (filesystem from 5.13, network from 6.7, scoping from 6.12). `lamaste-tls sandbox` reports
+    whether it is `full`, `partial` or `none`, and `tls-check` shows it.
 
-  **macOS:** `RLIMIT_CORE 0`.
+  **macOS:** `RLIMIT_CORE 0`, and the parent watched with kqueue (`NOTE_EXIT`).
 
 - **Local reachability:** stdio only. There is no listening socket, so no other local user can
   borrow the identity. (A loopback proxy was rejected for exactly this reason.)
 - **Network:** one outbound TCP connection, to one of the frame's IP literals. It follows no
   redirects, because HTTP is in Node.
 - **Supply chain:**
-  - the crate's dependencies: rustls, ring, rustls-pki-types/webpki, `rustls-native-certs`, the
-    RustCrypto crates listed for P12, `serde_json`, `zeroize`, plus `security-framework` on macOS
-    and `landlock` on Linux;
+  - the crate's dependencies: rustls and ring, rustls-webpki, the RustCrypto primitives listed
+    for P12, `serde`/`serde_json`, `base64`, `zeroize`, `libc`, plus `security-framework` on
+    macOS and `landlock` on Linux;
   - `Cargo.lock` committed, builds `--locked`;
-  - `cargo deny` (advisories, licenses, crates.io as the only source) and `cargo audit` in CI;
+  - `cargo deny` in CI (`deny.toml`): RustSec advisories, unmaintained and yanked crates
+    included (the database `cargo audit` reads, so no second tool), licences, crates.io as the
+    only source, and no OpenSSL, native-tls or aws-lc in the tree;
   - release binaries come only from the tag's CI, with GitHub artifact attestations on each
     binary, verified again before they are packed;
   - the same `@lamalibre` trust as the packages that load it.
@@ -520,18 +585,21 @@ A new CI job, `tls-helper`, runs on four runners:
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` |
 | `x86_64-unknown-linux-musl`  | `ubuntu-24.04`     |
 
-On each, the job builds the helper natively and runs:
+On each, the job builds the helper natively (static musl on Linux), clippy with `-D warnings`,
+and runs:
 
-1. **`cargo test`**: frame bounds (including a frame with every field at its cap) and unknown
-   keys; host names in `connect.addresses` refused; the verifier's table of checks, row by row,
-   including a renewed certificate with the pinned key (`untrusted`, not `pin`); an anchor that is
-   itself the server certificate with `CA:TRUE`; the PKCS#12 KDF vectors; and zeroized buffers.
-   The P12 fixture matrix is checked against Node in test 3. A bounded `cargo fuzz` run on the
-   frame and P12 parsers (Linux x64 only, its own pinned nightly).
-2. **The behavioural test** (Node, `packages/tls/client/test/handshake.test.js`). It reuses the
-   probe's listener design. A Node TLS listener with `requestCert` and OpenSSL's protocol trace
-   counts any non-empty client `certificate_list`. Each case runs 20 times. The listener must
-   record **no** client certificate when:
+1. **`cargo test`**: frame bounds (including a frame with every field at its cap, measured
+   escaped) and unknown keys; host names in `connect.addresses` refused; the verifier's table of
+   checks, row by row (`tests/verifier.rs`), including a renewed certificate with the pinned key
+   (`untrusted`, not `pin`), an anchor that is itself the server certificate with `CA:TRUE`, a
+   non-self-signed anchor that does not pass, the EKU check and the order between rows; the
+   cipher, digest and KDF vectors; and the P12 fixtures. `cargo deny` and a bounded `cargo fuzz`
+   run of each parser (Linux x64 only, its own pinned nightly) run in a job of their own.
+2. **The behavioural test** (Node, `packages/tls/helper/test/handshake.test.js`, run against the
+   built binary). It reuses the probe's listener (core `curl-probe.ts` `LISTENER` and
+   `readProbeTrace`). A Node TLS listener with `requestCert` and OpenSSL's protocol trace counts
+   any non-empty client `certificate_list`. Each case runs 20 times. The listener must record
+   **no** client certificate when:
    - its CA is unknown to the helper (TLS 1.3);
    - its CA is known but its key fails `pinSha256` (TLS 1.3);
    - its name fails `serverName` (TLS 1.3);
@@ -546,7 +614,14 @@ On each, the job builds the helper natively and runs:
    `create-lamaste` makes it (`openssl req -x509 … -addext subjectAltName=IP:<ip>`, so `CA:TRUE`),
    connected to by IP with that certificate as the only anchor and its `pinSha256`.
 
-3. **Integration:**
+   With it, `test/stdio.test.js` covers the stdio contract against the built binary (each frame
+   refusal, `connect` with its `errno`, `timeout`, addresses in order, the plaintext relay, a
+   peer `close_notify` exiting 0 and a bare TCP close exiting 3), `test/trust.test.js` the
+   `system` source (bundles, hashed directories, `trust_file`, `trust_empty`, and that
+   `SSL_CERT_FILE` in the helper's environment changes nothing), and `test/p12.test.js` the union
+   over every fixture.
+
+3. **Integration** (from step 3 of _Delivery_ on):
    - an undici `Agent` with `helperConnector` makes HTTP/1.1 requests, keep-alive and a streamed
      upload to a listener that checks the client certificate, on the lowest and highest undici
      versions of the SDKs' range;
@@ -574,9 +649,11 @@ On each, the job builds the helper natively and runs:
 
    On Linux, the root rule runs under `sudo`.
 
-5. **macOS keychain (both macOS runners):** a temporary keychain with an identity imported `-x`,
-   its access list naming the built helper. A `keychain` identity completes the handshake. A
-   non-matching label is `identity`.
+5. **macOS keychain (both macOS runners, `test/keychain.test.js`):** a temporary keychain added to
+   the runner's search list, with an identity imported `-x`. A `keychain` identity completes the
+   handshake and the server sees its certificate. A non-matching label is `identity` /
+   `keychain_not_found`. It changes the user's keychain search list for its run, so it runs only
+   where `LAMASTE_TLS_KEYCHAIN_TEST=1` is set, as CI sets it on its disposable runners.
 
 The **release workflow** runs tests 2 and 4 again on each platform against the exact binary it
 publishes, before upload.
@@ -637,10 +714,23 @@ what changes for a caller who opts into nothing, which is all of the following:
 - **Which code makes the TLS connection.** When the helper is installed and usable, a
   certificate-presenting call goes through it instead of curl (the CLIs) or Node's client (the
   SDKs). There is one child process per pooled connection, visible in `ps`.
-- **What it accepts is unchanged.** The same anchors (the SDKs' `ca` as given; the system store,
-  `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` as curl reads them; the stored panel
-  certificate), the same pins, the same P12 algorithms as Node, and certificate checks that
-  `--cacert` and `ca` already pass. Each is a test (above).
+- **What it accepts is unchanged**, with the exceptions listed next. The same anchors (the SDKs'
+  `ca` as given; the system store, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` as curl
+  reads them; the stored panel certificate), the same pins, the same P12 algorithms as Node, and
+  certificate checks that `--cacert` and `ca` already pass. Each is a test (above). The round-3
+  review asked for three possible exceptions to be listed if any remained after the fixes:
+  - **Exact match (low 1): none remains.** Only a self-signed anchor is matched byte for byte and
+    its EKU is checked, which is what OpenSSL does.
+  - **P12 (medium 2): one, a widening.** The helper accepts the union of every supported Node,
+    so on **Node 20** it accepts a P12 with PBMAC1 or with no MAC, which Node 20's own client
+    refuses. Nothing that worked stops working.
+  - **Spawn errors (low 4): not an acceptance change.** `EPERM`, `EAGAIN` and `ENOMEM` at spawn
+    are `absent:exec` (step 3 of _Delivery_), which is 5.0.0's path.
+  - **One narrowing found while implementing:** a server certificate that is a CA (`CA:TRUE`),
+    not self-signed, and issued by an anchor. OpenSSL accepts it as a leaf; webpki refuses it
+    (`untrusted` / `ca_as_end_entity`). No Lamaste panel has such a certificate (the IP panel's is
+    self-signed, domain panels have Let's Encrypt's), so only an SDK caller whose own CA issues
+    CA certificates to servers would see it.
 - **What its errors look like is unchanged** for the SDKs (the same `err.code`, plus
   `lamasteTlsCode`), and for the CLIs (the same exit paths and messages).
 - **TLS 1.3 only with a client certificate.** The SDKs already refuse TLS 1.2, so for them nothing
@@ -675,7 +765,9 @@ Each item is one reviewable pull request into `develop`, in order:
 1. **This design note.**
 2. **The helper crate** (`packages/tls/helper`): the protocol, the verifier (anchor or chain, the table of checks), the
    P12 parser, identities, hardening and `cargo test`; the `tls-helper` CI job on four runners with
-   the behavioural test.
+   the behavioural test. **Implemented.** The crate's version follows the release
+   (`Cargo.toml`); release CI sets the version `--version` answers (`LAMASTE_TLS_VERSION`), so
+   the binary and the packages that check it cannot disagree.
 3. **`@lamalibre/lamaste-tls` and the platform packages:**
    - locating, verifying and the private copy;
    - the connector, name resolution and `runRequest`;
@@ -745,7 +837,40 @@ Each item is one reviewable pull request into `develop`, in order:
 | Yarn PnP                                                               | Locating, step 2: `absent:package`                                                                 |
 | Partial trust-store loads; `SSL_CERT_FILE`                             | `trust.system`: what loaded is used and reported; curl's variables passed as paths                 |
 
-Facts checked for these revisions:
+**Third review** (at `1eaeac4`): approved, with two medium and seven low items for the
+implementing pull requests. The helper crate (step 2) carries these:
+
+| Item                                                                       | Where                                                                                     |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Medium 1: the codes are too coarse for Node's `err.code`                   | Status frame, optional `reason`, frozen with version 1                                    |
+| Medium 2: no single Node to accept exactly what it accepts                 | P12: the union of every supported Node, each Node checked against its recorded verdicts   |
+| Low 1: exact match wider than Node, no EKU check                           | One verifier: self-signed anchors only, `serverAuth` when an EKU is present               |
+| Low 5: caps on raw bytes; password and label uncapped                      | The frame limit, measured escaped; `p12` password and `keychain` label capped             |
+| Low 6: macOS trust source; replace or add; `SSL_CERT_FILE` on macOS        | `trust.system`: curl's exact paths, replace semantics measured on both; no keychain trust |
+| Not verified: P12 results, root sizes, explicit paths, macOS curl's bundle | Facts below; `rustls-native-certs` dropped (it reads the environment and the keychain)    |
+| Versioning exceptions                                                      | _Versioning_                                                                              |
+
+Low 2 (the CLIs' mapping of `name` and `expired`) belongs to step 5; lows 3, 4 and 7 (the
+`--version` timeout, spawn errors, an unremovable tampered copy) to step 3.
+
+Facts checked for the third revision:
+
+- **Node's bundled roots** (`tls.rootCertificates`): Node 20.20.2 144 certificates, 154,035 bytes
+  of DER; Node 22.23.4 116, 125,444; Node 24.24.0 and 26.12.1 118, 127,103. The largest is 2,007
+  bytes on each. All fit the 1 MiB anchor budget.
+- **curl's trust paths.** macOS `/usr/bin/curl` 8.7.1 (LibreSSL): CAfile `/etc/ssl/cert.pem`, no
+  CApath, no keychain. Ubuntu 24.04 curl 8.5.0 (OpenSSL 3.0.13): CAfile
+  `/etc/ssl/certs/ca-certificates.crt`, CApath `/etc/ssl/certs`. On both, `CURL_CA_BUNDLE` and
+  `SSL_CERT_FILE` replace the CAfile (`CURL_CA_BUNDLE` first) and `SSL_CERT_DIR` replaces the
+  CApath while the CAfile stays.
+- **`rustls-native-certs`** reads `SSL_CERT_FILE`/`SSL_CERT_DIR` from the environment and, on
+  macOS, the keychain trust settings, which is neither what curl reads nor possible in an empty
+  environment. The helper reads the paths it is given instead.
+- **P12 per Node**: the union above, from `tests/fixtures/p12/manifest.json` (Node 20.20.2,
+  22.23.4, 24.24.0, 26.12.1). Node 20 alone refuses PBMAC1 and `-nomac`; every Node refuses RC2,
+  RC4, DES and Blowfish. An ECB scheme's IV is written by OpenSSL as an empty OCTET STRING.
+
+Facts checked for the second revision:
 
 - **The IP certificate.** `create-lamaste` (`tasks/nginx.js`) runs
   `openssl req -x509 -newkey rsa:2048 … -addext subjectAltName=IP:<ip>`, which gives

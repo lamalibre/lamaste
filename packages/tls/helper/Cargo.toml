@@ -1,0 +1,52 @@
+[package]
+name = "lamaste-tls"
+version = "5.0.0"
+edition = "2024"
+description = "Lamaste's TLS client helper: verifies the server inside the handshake, then relays plaintext over stdio"
+license-file = "../../../LICENSE.md"
+publish = false
+
+[dependencies]
+aes = "0.9.4"
+aria = "0.2.0"
+base64 = "0.23.1"
+blake2 = "0.11.0"
+camellia = "0.2.1"
+cipher = "0.5.2"
+des = "0.9.0"
+digest = "0.11.3"
+hmac = "0.13.0"
+libc = "0.2.191"
+md-5 = "0.11.0"
+pbkdf2 = "0.13.0"
+ripemd = "0.2.0"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+sha3 = "0.12.0"
+sm3 = "0.5.0"
+sm4 = "0.6.0"
+webpki = { version = "0.103.17", package = "rustls-webpki", default-features = false, features = ["ring", "std"] }
+zeroize = { version = "1.9.2", features = ["serde", "zeroize_derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.dev]
+panic = "abort"

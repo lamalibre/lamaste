@@ -1,0 +1,1097 @@
+{
+  "generatedWith": "OpenSSL 4.1.0",
+  "fixtures": [
+    {
+      "file": "001.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "002.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "003.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha384",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "004.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "005.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-2DES -certpbe PBE-SHA1-2DES -macalg sha1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "006.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-2DES -certpbe PBE-SHA1-2DES -macalg sha256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "007.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-2DES -certpbe PBE-SHA1-2DES -macalg sha384",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "008.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-2DES -certpbe PBE-SHA1-2DES -macalg sha512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "009.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-128-CBC -certpbe AES-128-CBC -macalg sha1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "010.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-128-CBC -certpbe AES-128-CBC -macalg sha256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "011.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-128-CBC -certpbe AES-128-CBC -macalg sha384",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "012.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-128-CBC -certpbe AES-128-CBC -macalg sha512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "013.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-192-CBC -certpbe AES-192-CBC -macalg sha1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "014.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-192-CBC -certpbe AES-192-CBC -macalg sha256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "015.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-192-CBC -certpbe AES-192-CBC -macalg sha384",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "016.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-192-CBC -certpbe AES-192-CBC -macalg sha512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "017.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "018.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "019.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha384",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "020.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "021.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe DES-EDE3-CBC -certpbe DES-EDE3-CBC -macalg sha1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "022.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe DES-EDE3-CBC -certpbe DES-EDE3-CBC -macalg sha256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "023.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe DES-EDE3-CBC -certpbe DES-EDE3-CBC -macalg sha384",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "024.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe DES-EDE3-CBC -certpbe DES-EDE3-CBC -macalg sha512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "025.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aes-128-ecb -certpbe aes-128-ecb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "026.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aes-192-ecb -certpbe aes-192-ecb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "027.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aes-256-ofb -certpbe aes-256-ofb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "028.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aes-256-cfb -certpbe aes-256-cfb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "029.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aes-128-cfb8 -certpbe aes-128-cfb8",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "030.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe camellia-128-cbc -certpbe camellia-128-cbc",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "031.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe camellia-192-cbc -certpbe camellia-192-cbc",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "032.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe camellia-256-cbc -certpbe camellia-256-cbc",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "033.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe camellia-128-ecb -certpbe camellia-128-ecb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "034.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe camellia-128-ofb -certpbe camellia-128-ofb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "035.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe camellia-128-cfb -certpbe camellia-128-cfb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "036.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe camellia-256-ctr -certpbe camellia-256-ctr",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "037.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aria-128-cbc -certpbe aria-128-cbc",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "038.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aria-192-cbc -certpbe aria-192-cbc",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "039.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aria-256-cbc -certpbe aria-256-cbc",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "040.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aria-128-ecb -certpbe aria-128-ecb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "041.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aria-128-ofb -certpbe aria-128-ofb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "042.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aria-128-cfb -certpbe aria-128-cfb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "043.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe aria-256-ctr -certpbe aria-256-ctr",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "044.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe sm4-cbc -certpbe sm4-cbc",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "045.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe sm4-ecb -certpbe sm4-ecb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "046.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe sm4-ofb -certpbe sm4-ofb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "047.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe sm4-cfb -certpbe sm4-cfb",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "048.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe sm4-ctr -certpbe sm4-ctr",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "049.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg md5",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "050.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sha224",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "051.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sha512-224",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "052.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sha512-256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "053.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sha3-224",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "054.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sha3-256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "055.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sha3-384",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "056.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sha3-512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "057.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg ripemd160",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "058.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg sm3",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "059.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg blake2b512",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "060.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-macalg blake2s256",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "061.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-nomac",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "062.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-pbmac1_pbkdf2",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "063.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-pbmac1_pbkdf2 -pbmac1_pbkdf2_md sha1",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "064.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-pbmac1_pbkdf2 -pbmac1_pbkdf2_md sha224",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "065.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-pbmac1_pbkdf2 -pbmac1_pbkdf2_md sha384",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "066.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-pbmac1_pbkdf2 -pbmac1_pbkdf2_md sha512",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "067.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-pbmac1_pbkdf2 -pbmac1_pbkdf2_md sha3-256",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "068.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-pbmac1_pbkdf2 -pbmac1_pbkdf2_md sha512-224",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "069.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-certpbe NONE",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "070.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe NONE -certpbe NONE",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "071.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-keypbe NONE -certpbe NONE -nomac",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "072.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-iter 1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "073.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-noiter -nomaciter",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "074.p12",
+      "key": "ec",
+      "password": "",
+      "args": "",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "075.p12",
+      "key": "ec",
+      "password": "",
+      "args": "-nomac",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "076.p12",
+      "key": "ec",
+      "password": "ğüşİ",
+      "args": "",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "077.p12",
+      "key": "ec",
+      "password": "ğüşİ",
+      "args": "-pbmac1_pbkdf2",
+      "node": {
+        "20": false,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "078.p12",
+      "key": "rsa",
+      "password": "pw",
+      "args": "-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1",
+      "node": {
+        "20": true,
+        "22": true,
+        "24": true,
+        "26": true
+      },
+      "accept": true
+    },
+    {
+      "file": "079.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-legacy",
+      "node": {
+        "20": false,
+        "22": false,
+        "24": false,
+        "26": false
+      },
+      "accept": false
+    },
+    {
+      "file": "080.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-legacy -keypbe PBE-SHA1-RC2-40 -certpbe PBE-SHA1-RC2-40",
+      "node": {
+        "20": false,
+        "22": false,
+        "24": false,
+        "26": false
+      },
+      "accept": false
+    },
+    {
+      "file": "081.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-legacy -keypbe PBE-SHA1-RC2-128 -certpbe PBE-SHA1-3DES",
+      "node": {
+        "20": false,
+        "22": false,
+        "24": false,
+        "26": false
+      },
+      "accept": false
+    },
+    {
+      "file": "082.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-legacy -certpbe PBE-SHA1-RC4-128",
+      "node": {
+        "20": false,
+        "22": false,
+        "24": false,
+        "26": false
+      },
+      "accept": false
+    },
+    {
+      "file": "083.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-legacy -keypbe DES-CBC -certpbe DES-CBC",
+      "node": {
+        "20": false,
+        "22": false,
+        "24": false,
+        "26": false
+      },
+      "accept": false
+    },
+    {
+      "file": "084.p12",
+      "key": "ec",
+      "password": "pw",
+      "args": "-legacy -keypbe BF-CBC -certpbe AES-256-CBC",
+      "node": {
+        "20": false,
+        "22": false,
+        "24": false,
+        "26": false
+      },
+      "accept": false
+    }
+  ]
+}
