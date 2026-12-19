@@ -33,14 +33,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import {
-  MANIFEST,
-  VERSION_RE,
-  integrityOf,
-  publishOrder,
-  releasePackages,
-  tarballManifest,
-} from './release-packages.mjs';
+import { VERSION_RE, publishOrder, readReleaseDir } from './release-packages.mjs';
 
 if (!process.env.FERIA_URL || !/^https?:\/\/[^/\s]+\/?$/.test(process.env.FERIA_URL)) {
   console.error(
@@ -116,48 +109,7 @@ function distTag(current) {
 
 // --- Check the release as a whole before publishing any of it ---------------
 
-const errors = [];
-const manifest = JSON.parse(readFileSync(path.join(dir, MANIFEST), 'utf8'));
-if (manifest.version !== version) {
-  console.log(`::error::${MANIFEST} is of ${manifest.version}, not ${version}`);
-  process.exit(1);
-}
-const expected = releasePackages();
-const listed = new Map((manifest.packages ?? []).map((p) => [p.name, p]));
-for (const { name, version: local, dir: pkgDir } of expected) {
-  if (local !== version) errors.push(`${name} (${pkgDir}) is at ${local}, not ${version}`);
-  if (!listed.has(name)) errors.push(`${name} is missing from ${MANIFEST}`);
-}
-for (const name of listed.keys()) {
-  if (!expected.some((p) => p.name === name))
-    errors.push(`${MANIFEST} lists ${name}, not a release package`);
-}
-const tarballs = new Map();
-for (const entry of listed.values()) {
-  if (entry.version !== version || path.basename(entry.file) !== entry.file) {
-    errors.push(`${MANIFEST} entry of ${entry.name} is malformed`);
-    continue;
-  }
-  let bytes;
-  try {
-    bytes = readFileSync(path.join(dir, entry.file));
-  } catch {
-    errors.push(`${entry.file} is missing`);
-    continue;
-  }
-  if (integrityOf(bytes) !== entry.integrity) {
-    errors.push(`${entry.file} does not match its integrity in ${MANIFEST}`);
-    continue;
-  }
-  const inside = tarballManifest(bytes);
-  if (inside.name !== entry.name || inside.version !== version) {
-    errors.push(
-      `${entry.file} carries ${inside.name}@${inside.version}, not ${entry.name}@${version}`,
-    );
-    continue;
-  }
-  tarballs.set(entry.name, bytes);
-}
+const { manifest, tarballs, errors } = readReleaseDir(dir, version);
 if (errors.length > 0) {
   for (const e of errors) console.log(`::error::${e}`);
   process.exit(1);
@@ -174,7 +126,7 @@ try {
   // starts only when every package of the tiers before it is on Feria, so a
   // client is never available without the helper packages it depends on.
   let failedTier = null;
-  for (const { entry, tier } of publishOrder([...listed.values()])) {
+  for (const { entry, tier } of publishOrder(manifest.packages)) {
     if (failedTier !== null && tier > failedTier) {
       errors.push(`${entry.name}@${version} not published: a package it may depend on was not`);
       continue;

@@ -778,48 +778,63 @@ no hosted runner was available, it is re-run, not skipped.
 
 ## Release workflow
 
-`release.yml` gains three jobs before the current pack job, so that no job holding an OIDC token
-runs a package or the repository's tests, and the bytes attested are the bytes built:
+`release.yml` builds, tests and attests the helper in four jobs before the pack, so that no job
+holding an OIDC token runs a package or the repository's tests, and the bytes attested are the
+bytes built:
 
 1. **`tls-helper-build`** (matrix, the four targets above; `contents: read`, cargo only, no npm):
    build `--locked --release` with a stripped binary and `--remap-path-prefix` (the workspace,
    `~/.cargo`, `~/.rustup`), at the tag's version. It checks `--version`, that no path of the
-   runner is left in the binary, and on Linux that it is static; uploads the binary as an
-   artifact, and reports its SHA-256 as a job output (one output per platform).
-2. **`tls-helper-test`** (matrix; `contents: read`, no OIDC token): downloads the binary, checks
-   it against the build's SHA-256, installs with `npm ci --ignore-scripts`, and runs the helper's
-   behaviour (test 2), the client's suite (tests 3 and 4), and on Linux the root cases under
-   `sudo`.
-3. **`tls-helper-attest`** (after both; `id-token: write` and `attestations: write` only, no
-   checkout, no npm): downloads the four binaries, checks each against the build's SHA-256, and
-   attests provenance (`actions/attest-build-provenance`).
+   runner is left in the binary, and on Linux that it is static, and uploads the binary with its
+   SHA-256 beside it.
+2. **`tls-helper-digests`** (one job, right after the build, before anything installs a package):
+   checks each binary against its leg's SHA-256 (`tls-helper-digests.mjs`) and makes the four one
+   job output, `digests`. A matrix job's outputs hold one value per name for the whole matrix, so
+   the legs report through their artifacts; every later job checks against `digests`, and none can
+   change it.
+3. **`tls-helper-test`** (matrix; `contents: read`, no OIDC token): downloads the binary, checks
+   it against `digests`, installs with `npm ci --ignore-scripts`, and runs the helper's behaviour
+   (test 2), the client's suite (tests 3 and 4), and on Linux the root cases under `sudo`.
+4. **`tls-helper-attest`** (after the tests; `id-token: write` and `attestations: write` only, no
+   checkout, no npm): downloads the four binaries, checks each against `digests`, and attests
+   provenance (`actions/attest-build-provenance`).
 
 Every action in `release.yml` and `feria.yml` is pinned by commit SHA, and the tag's version
 reaches shell steps only through `env:`.
 
-The pack job then:
+The **`pack`** job (`contents: read`) then places the four binaries in
+`packages/tls/platforms/*/bin/` (mode 0755), runs `npm ci` and the build, writes
+`packages/tls/client/digests.json` from those files (in a checkout, `digests.json` and the platform
+`bin/` directories are git-ignored), packs the release (`pack-release.mjs`; the platform packages
+as folders, since they are not workspaces), and uploads the tarballs and `release-manifest.json`.
+`npm ci` runs install scripts, which the build needs, so what this job checks — its
+`digests.json` against the packed binaries, each platform package carrying its one binary — catches
+mistakes, not tampering: a dependency's install script could change the scripts or the files.
 
-1. Downloads the four binaries before anything is installed, checks each against the build's
-   SHA-256, and runs `gh attestation verify` on each, against this repository, this workflow and
-   this tag, with `--deny-self-hosted-runners`. A binary that fails is not packed, and the release
-   stops. The verified digests become a step output, which nothing later in the job can change.
-2. Places them in `packages/tls/platforms/*/bin/` (mode 0755).
-3. Writes `packages/tls/client/digests.json` from those exact files. In a checkout,
-   `digests.json` and the platform `bin/` directories are git-ignored; the pack job checks that the
-   `digests.json` it packs is the one it just wrote, and that each digest matches the binary in its
-   platform package.
-4. Checks every platform package carries exactly its one binary.
-5. Packs as today, the platform packages as folders (they are not workspaces), and checks the
-   packed bytes again against the digests verified in step 1 (`pack-release.mjs --tls-verified`):
-   the written `digests.json` lists exactly those, the client's packed `digests.json` is the one
-   written, and each platform tarball's `bin/` holds `lamaste-tls` alone, executable, with the
-   verified digest. A binary or `digests.json` swapped after verification — by a dependency's
-   install script, say — fails here.
+The boundary is the **`release`** job (`contents: write`, `attestations: read`). It checks out the
+tag and installs nothing; it runs no package's code, only `verify-release.mjs` (Node built-ins):
 
-Pull-request CI exercises this path before any tag (`ci.yml` `release-path`): actionlint (a
-pinned release, checksum verified) on `release.yml` and `feria.yml`, then stand-in binaries placed
-as the pack job places the verified ones, `digests.mjs write --require-all`, `pack-release.mjs`
-with their digests, the publish order checked, and a swapped binary refused.
+1. Each of the four binaries must match `digests` and pass `gh attestation verify` against this
+   repository, this workflow and this tag, with `--deny-self-hosted-runners`.
+2. The packed release must hold `release-manifest.json` and exactly the tarballs it lists; the
+   manifest is of the tag's version, lists exactly the tag's release packages in publish order,
+   and every tarball matches its integrity and names its package at that version.
+3. The client's packed `digests.json` lists exactly `digests`, and each platform tarball's `bin/`
+   holds `lamaste-tls` alone, executable, with its digest from `digests`.
+
+Only this job creates the GitHub Release, and `feria.yml` publishes only the Release's assets, so
+both carry helper binaries that are the ones built and attested. What it does not establish is
+that the other packages were built from the tag's sources: they come from the pack job, as before
+this design.
+
+Pull-request CI exercises these paths before any tag. `ci.yml`'s `release-path` job runs
+actionlint (a pinned release, checksum verified) on `release.yml` and `feria.yml`, then places
+stand-in binaries as the pack job places the built ones, runs `digests.mjs write --require-all`
+and `pack-release.mjs`, runs `verify-release.mjs` against the stand-ins' digests and checks the
+publish order, and checks that a release whose binary and `digests.json` were swapped after the
+build is refused. The `digests-path-*` jobs run the build-matrix-to-`digests` path on stand-ins:
+four legs upload, one job collects with the same script, and a third asserts that all four values
+reach `needs.*.outputs` and match the artifacts.
 
 `release-manifest.json` lists the five new packages like any other. `feria.yml` publishes them
 unchanged. Publishing is ordered so that no client package is ever available before its helper

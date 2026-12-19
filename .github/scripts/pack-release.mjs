@@ -4,12 +4,12 @@
 // to Feria by publish-to-feria.mjs. Run after `npm ci && npm run build` at
 // the release tag:
 //
-//   node .github/scripts/pack-release.mjs <version> --out <dir> --tls-verified <file>
+//   node .github/scripts/pack-release.mjs <version> --out <dir>
 //
-// <file> holds the SHA-256 of each platform's lamaste-tls binary as the
-// release job verified it against its attestation (`{ "<platform>": "<hex>" }`),
-// before anything was installed or built; digests.json and every packed
-// helper binary must equal those.
+// The job that runs this has run install scripts, so its checks are for
+// mistakes, not a boundary: verify-release.mjs checks the packed bytes
+// against the build's digests in a job that installs nothing, and only that
+// job creates the GitHub Release.
 //
 // Every release package (release-packages.mjs) must be at <version>, and
 // every dependency of one on another must be exactly `^<version>`. Each is
@@ -18,8 +18,8 @@
 // match the bytes written. A package outside the workspaces (the TLS
 // helper's platform packages) is packed as a folder. The helper's packages
 // are then checked on their packed bytes (tlsReleaseErrors): the client
-// carries the digests.json the release job wrote, each platform package its
-// one binary with the digest listed. <dir> receives the tarballs and
+// carries the digests.json the job wrote, each platform package its one
+// binary with the digest listed there. <dir> receives the tarballs and
 // release-manifest.json, its packages in publish order (publishOrder):
 //
 //   { "version": "4.14.0", "packages": [ { "name", "version", "file",
@@ -45,23 +45,14 @@ import {
 
 let version;
 let out;
-let tlsVerified;
 for (const args = process.argv.slice(2); args.length > 0; ) {
   const arg = args.shift();
   if (arg === '--out') out = args.shift();
-  else if (arg === '--tls-verified') tlsVerified = args.shift();
   else if (version === undefined) version = arg;
   else version = null;
 }
-if (!version || !VERSION_RE.test(version) || !out || !tlsVerified) {
-  console.error('usage: pack-release.mjs <version> --out <dir> --tls-verified <file>');
-  process.exit(2);
-}
-let verified;
-try {
-  verified = JSON.parse(readFileSync(tlsVerified, 'utf8'));
-} catch (err) {
-  console.error(`${tlsVerified}: ${err.message}`);
+if (!version || !VERSION_RE.test(version) || !out) {
+  console.error('usage: pack-release.mjs <version> --out <dir>');
   process.exit(2);
 }
 out = path.resolve(out);
@@ -128,11 +119,15 @@ if (client === undefined) {
   console.log(`::error::${TLS_CLIENT} is not a release package`);
   process.exit(1);
 }
-const tls = tlsReleaseErrors(
-  tarballs,
-  readFileSync(path.join(client.dir, 'digests.json')),
-  verified,
-);
+const digestsBytes = readFileSync(path.join(client.dir, 'digests.json'));
+let written;
+try {
+  written = JSON.parse(digestsBytes.toString('utf8'));
+} catch {
+  console.log(`::error::${client.dir}/digests.json is not JSON`);
+  process.exit(1);
+}
+const tls = tlsReleaseErrors(tarballs, digestsBytes, written);
 if (tls.length > 0) {
   for (const message of tls) console.log(`::error::${message}`);
   process.exit(1);

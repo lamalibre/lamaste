@@ -6,6 +6,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { collectDigests } from '../tls-helper-digests.mjs';
+
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 
@@ -13,8 +15,11 @@ import {
   TLS_PLATFORMS,
   dependencyFloorErrors,
   isWorkspaceDir,
+  integrityOf,
   publishOrder,
+  readReleaseDir,
   releasePackages,
+  shasumOf,
   tarballEntries,
   tarballManifest,
   tlsReleaseErrors,
@@ -22,6 +27,7 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const packRelease = path.join(root, '.github/scripts/pack-release.mjs');
+const verifyRelease = path.join(root, '.github/scripts/verify-release.mjs');
 
 test('a release package’s dependency on another must be exactly ^<version>', () => {
   const packages = [
@@ -77,21 +83,15 @@ test('pack-release refuses a release whose floors are below it, before packing a
       version: '5.0.0',
       dependencies: { '@lamalibre/lamaste': '^4.16.0' },
     });
-    const verifiedFile = path.join(repo, 'verified.json');
-    writeFileSync(verifiedFile, '{}');
     execFileSync('git', ['init', '-q'], { cwd: repo });
     execFileSync('git', ['add', '.'], { cwd: repo });
     let failed;
     try {
-      execFileSync(
-        process.execPath,
-        [packRelease, '5.0.0', '--out', out, '--tls-verified', verifiedFile],
-        {
-          cwd: repo,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
+      execFileSync(process.execPath, [packRelease, '5.0.0', '--out', out], {
+        cwd: repo,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
     } catch (err) {
       failed = err;
     }
@@ -325,4 +325,199 @@ test('the helper’s packed bytes: the verified digests, the written digests.jso
   assert.deepEqual(tlsReleaseErrors(good.tarballs, good.digestsBytes, partial), [
     'the verified digests must name darwin-arm64, darwin-x64, linux-arm64, linux-x64, each a SHA-256',
   ]);
+});
+
+/**
+ * A repository of release packages (the core, the helper's client and its
+ * four platform packages) and a packed release of it in `out`, as
+ * pack-release.mjs writes one. `binaries` overrides a platform's binary.
+ */
+function packedRepository({ binaries: override = {} } = {}) {
+  const repo = mkdtempSync(path.join(tmpdir(), 'verify-release-repo-'));
+  const out = mkdtempSync(path.join(tmpdir(), 'verify-release-out-'));
+  const version = '5.0.0';
+  const names = [
+    '@lamalibre/lamaste',
+    '@lamalibre/lamaste-tls',
+    ...TLS_PLATFORMS.map((k) => `@lamalibre/lamaste-tls-${k}`),
+  ];
+  for (const name of names) {
+    const dir = path.join(repo, name.slice('@lamalibre/'.length));
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version }));
+  }
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  const binaries = Object.fromEntries(
+    TLS_PLATFORMS.map((k) => [k, override[k] ?? Buffer.from(`lamaste-tls for ${k}`)]),
+  );
+  const built = Object.fromEntries(
+    TLS_PLATFORMS.map((k) => [
+      k,
+      createHash('sha256')
+        .update(Buffer.from(`lamaste-tls for ${k}`))
+        .digest('hex'),
+    ]),
+  );
+  const written = Object.fromEntries(
+    TLS_PLATFORMS.map((k) => [k, createHash('sha256').update(binaries[k]).digest('hex')]),
+  );
+  const manifestOf = (name) => Buffer.from(JSON.stringify({ name, version }));
+  const contents = {
+    '@lamalibre/lamaste': [
+      { path: 'package/package.json', bytes: manifestOf('@lamalibre/lamaste') },
+    ],
+    '@lamalibre/lamaste-tls': [
+      { path: 'package/package.json', bytes: manifestOf('@lamalibre/lamaste-tls') },
+      { path: 'package/digests.json', bytes: Buffer.from(JSON.stringify(written)) },
+    ],
+  };
+  for (const k of TLS_PLATFORMS) {
+    const name = `@lamalibre/lamaste-tls-${k}`;
+    contents[name] = [
+      { path: 'package/package.json', bytes: manifestOf(name) },
+      { path: 'package/bin/lamaste-tls', bytes: binaries[k], mode: 0o755 },
+    ];
+  }
+  const manifest = { version, packages: [] };
+  for (const { entry } of publishOrder(names.map((name) => ({ name })))) {
+    const bytes = tgz(contents[entry.name]);
+    const file = `${entry.name.slice(1).replace('/', '-')}-${version}.tgz`;
+    writeFileSync(path.join(out, file), bytes);
+    manifest.packages.push({
+      name: entry.name,
+      version,
+      file,
+      integrity: integrityOf(bytes),
+      shasum: shasumOf(bytes),
+      size: bytes.length,
+    });
+  }
+  writeFileSync(path.join(out, 'release-manifest.json'), JSON.stringify(manifest));
+  const verifiedFile = path.join(repo, '..', `${path.basename(repo)}-verified.json`);
+  writeFileSync(verifiedFile, JSON.stringify(built));
+  const verify = () => {
+    try {
+      const stdout = execFileSync(
+        process.execPath,
+        [verifyRelease, version, '--dir', out, '--tls-verified', verifiedFile],
+        { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      return { status: 0, stdout };
+    } catch (err) {
+      return { status: err.status, stdout: err.stdout };
+    }
+  };
+  const cleanup = () => {
+    for (const p of [repo, out, verifiedFile]) rmSync(p, { recursive: true, force: true });
+  };
+  return { repo, out, manifest, verify, cleanup };
+}
+
+test('verify-release: the packed release against the build’s digests', () => {
+  const good = packedRepository();
+  try {
+    const result = good.verify();
+    assert.equal(result.status, 0, result.stdout);
+    assert.match(result.stdout, /6 packages of 5\.0\.0 verified/);
+  } finally {
+    good.cleanup();
+  }
+
+  // A binary swapped after the build, with a digests.json written from it.
+  const swapped = packedRepository({ binaries: { 'linux-x64': Buffer.from('swapped') } });
+  try {
+    const result = swapped.verify();
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stdout,
+      /::error::digests\.json linux-x64 is [0-9a-f]{64}, not the verified/,
+    );
+    assert.match(
+      result.stdout,
+      /::error::@lamalibre\/lamaste-tls-linux-x64 bin\/lamaste-tls is [0-9a-f]{64}, not the verified/,
+    );
+  } finally {
+    swapped.cleanup();
+  }
+
+  // Something beside what the manifest lists, which a glob would attach.
+  const extra = packedRepository();
+  try {
+    writeFileSync(path.join(extra.out, 'other.tgz'), 'x');
+    const result = extra.verify();
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /holds other\.tgz, which release-manifest\.json does not list/);
+  } finally {
+    extra.cleanup();
+  }
+
+  // Not in publish order: a client could reach a registry before its helper.
+  const unordered = packedRepository();
+  try {
+    unordered.manifest.packages.reverse();
+    writeFileSync(
+      path.join(unordered.out, 'release-manifest.json'),
+      JSON.stringify(unordered.manifest),
+    );
+    const result = unordered.verify();
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /does not list the packages in publish order/);
+  } finally {
+    unordered.cleanup();
+  }
+
+  // A tarball changed after the manifest was written.
+  const changed = packedRepository();
+  try {
+    const first = changed.manifest.packages[0].file;
+    writeFileSync(path.join(changed.out, first), tgz([]));
+    const result = changed.verify();
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, new RegExp(`${first} does not match its integrity`));
+  } finally {
+    changed.cleanup();
+  }
+});
+
+test('readReleaseDir: without exact or ordered, what publish-to-feria checks', () => {
+  const release = packedRepository();
+  const cwd = process.cwd();
+  try {
+    writeFileSync(path.join(release.out, 'notes.txt'), 'x');
+    process.chdir(release.repo);
+    const { tarballs, errors } = readReleaseDir(release.out, '5.0.0');
+    assert.deepEqual(errors, []);
+    assert.equal(tarballs.size, 6);
+    assert.match(readReleaseDir(release.out, '5.0.1').errors[0], /is of 5\.0\.0, not 5\.0\.1/);
+  } finally {
+    process.chdir(cwd);
+    release.cleanup();
+  }
+});
+
+test('tls-helper-digests: the four digests from what the build legs uploaded', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tls-helper-digests-'));
+  try {
+    const expected = {};
+    for (const k of TLS_PLATFORMS) {
+      const bytes = Buffer.from(`binary of ${k}`);
+      expected[k] = createHash('sha256').update(bytes).digest('hex');
+      writeFileSync(path.join(dir, `lamaste-tls-${k}`), bytes);
+      writeFileSync(path.join(dir, `lamaste-tls-${k}.sha256`), `${expected[k]}\n`);
+    }
+    assert.deepEqual(collectDigests(dir), { digests: expected, errors: [] });
+
+    writeFileSync(path.join(dir, 'lamaste-tls-linux-x64'), 'changed');
+    const changed = collectDigests(dir);
+    assert.equal(changed.digests, null);
+    assert.match(changed.errors[0], /lamaste-tls-linux-x64 is [0-9a-f]{64}, its build reported/);
+
+    rmSync(path.join(dir, 'lamaste-tls-darwin-x64.sha256'));
+    const missing = collectDigests(dir);
+    assert.equal(missing.digests, null);
+    assert.match(missing.errors[0], /not lamaste-tls-darwin-arm64/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

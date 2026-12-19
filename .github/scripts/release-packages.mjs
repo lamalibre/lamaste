@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
@@ -142,9 +142,9 @@ export function isWorkspaceDir(dir, workspaces) {
 
 /**
  * What a release's helper packages must hold, checked on the packed bytes:
- * - `digestsBytes` (the digests.json the release job wrote) lists exactly
- *   the `verified` digests — those of the binaries whose attestation was
- *   verified, before anything was installed or built;
+ * - `digestsBytes` (a digests.json) lists exactly the `verified` digests —
+ *   in verify-release.mjs those the build reported and the release job
+ *   verified against the attestations;
  * - the client's `package/digests.json` is byte for byte `digestsBytes`;
  * - each platform package carries exactly one file under `bin/`,
  *   `bin/lamaste-tls`, executable, whose SHA-256 is the verified one.
@@ -267,4 +267,95 @@ export function tarballManifest(tgz) {
   );
   if (entry === undefined) throw new Error('the tarball has no package/package.json');
   return JSON.parse(entry.bytes.toString('utf8'));
+}
+
+/**
+ * A packed release in `dir` (pack-release.mjs's output), checked as a
+ * whole: release-manifest.json is of `version` and lists exactly this
+ * checkout's release packages, each at `version`; every tarball it lists
+ * exists, matches its integrity, and names its package at `version`.
+ * With `exact`, `dir` holds nothing else; with `ordered`, the manifest
+ * lists the packages in publish order.
+ * @param {string} dir
+ * @param {string} version
+ * @param {{ exact?: boolean, ordered?: boolean }} [options]
+ * @returns {{ manifest: object | null, tarballs: Map<string, Buffer>, errors: string[] }}
+ */
+export function readReleaseDir(dir, version, { exact = false, ordered = false } = {}) {
+  const errors = [];
+  const tarballs = new Map();
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(path.join(dir, MANIFEST), 'utf8'));
+  } catch (err) {
+    return { manifest: null, tarballs, errors: [`${MANIFEST} cannot be read (${err.message})`] };
+  }
+  if (manifest?.version !== version) {
+    return {
+      manifest,
+      tarballs,
+      errors: [`${MANIFEST} is of ${manifest?.version}, not ${version}`],
+    };
+  }
+  const entries = Array.isArray(manifest.packages) ? manifest.packages : [];
+  const expected = releasePackages();
+  const listed = new Map(entries.map((p) => [p?.name, p]));
+  if (listed.size !== entries.length) errors.push(`${MANIFEST} lists a package twice`);
+  for (const { name, version: local, dir: pkgDir } of expected) {
+    if (local !== version) errors.push(`${name} (${pkgDir}) is at ${local}, not ${version}`);
+    if (!listed.has(name)) errors.push(`${name} is missing from ${MANIFEST}`);
+  }
+  for (const name of listed.keys()) {
+    if (!expected.some((p) => p.name === name))
+      errors.push(`${MANIFEST} lists ${name}, not a release package`);
+  }
+  if (ordered) {
+    const order = publishOrder(entries.map((p) => ({ name: p?.name }))).map((o) => o.entry.name);
+    if (order.join() !== entries.map((p) => p?.name).join()) {
+      errors.push(`${MANIFEST} does not list the packages in publish order`);
+    }
+  }
+  for (const entry of entries) {
+    if (
+      typeof entry?.file !== 'string' ||
+      entry.version !== version ||
+      path.basename(entry.file) !== entry.file ||
+      !entry.file.endsWith('.tgz')
+    ) {
+      errors.push(`${MANIFEST} entry of ${entry?.name} is malformed`);
+      continue;
+    }
+    let bytes;
+    try {
+      bytes = readFileSync(path.join(dir, entry.file));
+    } catch {
+      errors.push(`${entry.file} is missing`);
+      continue;
+    }
+    if (integrityOf(bytes) !== entry.integrity) {
+      errors.push(`${entry.file} does not match its integrity in ${MANIFEST}`);
+      continue;
+    }
+    let inside;
+    try {
+      inside = tarballManifest(bytes);
+    } catch {
+      errors.push(`${entry.file} is not an npm tarball`);
+      continue;
+    }
+    if (inside.name !== entry.name || inside.version !== version) {
+      errors.push(
+        `${entry.file} carries ${inside.name}@${inside.version}, not ${entry.name}@${version}`,
+      );
+      continue;
+    }
+    tarballs.set(entry.name, bytes);
+  }
+  if (exact) {
+    const allowed = new Set([MANIFEST, ...entries.map((p) => p?.file)]);
+    for (const file of readdirSync(dir)) {
+      if (!allowed.has(file)) errors.push(`${dir} holds ${file}, which ${MANIFEST} does not list`);
+    }
+  }
+  return { manifest, tarballs, errors };
 }
