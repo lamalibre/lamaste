@@ -242,8 +242,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      # The tests make their certificates with OpenSSL 3 or later; macOS's own
-      # openssl is LibreSSL, so name Homebrew's there.
+      # The tests make their certificates with OpenSSL 3 or later; on macOS the
+      # PATH has LibreSSL or OpenSSL 1.1.1, so name Homebrew's openssl@3 there.
       - name: Name the OpenSSL the tests use
         run: |
           echo "openssl on PATH: $(command -v openssl): $(openssl version)"
@@ -308,20 +308,12 @@ jobs:
           node-version: '20'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      # TEMPORARY: the chain the old test Pki made with the runner's PATH openssl.
-      - name: Intel evidence, Node 20
-        if: matrix.os == 'macos-15-intel'
-        run: node tests/intel-evidence.cjs /usr/local/bin/openssl target/${{ matrix.target }}/release/lamaste-tls "$RUNNER_TEMP/intel-evidence" dump
       - name: P12 verdicts, Node 22
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      # TEMPORARY: the chain the old test Pki made with the runner's PATH openssl.
-      - name: Intel evidence, Node 22
-        if: matrix.os == 'macos-15-intel'
-        run: node tests/intel-evidence.cjs /usr/local/bin/openssl target/${{ matrix.target }}/release/lamaste-tls "$RUNNER_TEMP/intel-evidence"
       - name: P12 verdicts, Node 24
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:

@@ -684,7 +684,10 @@ and runs:
    `SSL_CERT_FILE` in the helper's environment changes nothing), `test/p12.test.js` the union
    over every fixture, and `test/p12-structure.test.js` the hand-built P12s, `test/explicit-curve.test.js` chains with explicit EC parameters (refused, nothing presented, as Node refuses them). The tests make their
    certificates with OpenSSL 3 or later (`LAMASTE_TLS_TEST_OPENSSL`, Homebrew's on the macOS
-   runners) and refuse to run with LibreSSL. Each test closes what
+   runners) and refuse to run with anything older: on a root made with `req -x509 -addext
+basicConstraints=…`, OpenSSL 1.1.1 (the macOS Intel runner's PATH openssl) writes the extension
+   twice, and LibreSSL writes EC keys with explicit curve parameters. Helper and Node both refuse
+   each, so with them the cases would test that instead of what they name. Each test closes what
    it opened (servers, connections, the listener) whatever its outcome, and the step has a
    per-test timeout, so a failure fails the job rather than holding it.
 

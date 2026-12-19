@@ -518,3 +518,20 @@ fn row_1_an_x509_v1_server_certificate_is_refused_as_such() {
     // A v3 leaf under the same v1 root.
     assert_eq!(verifier(&[&root1], None).check(&leaf3, &[], &server, now()), Ok(()));
 }
+
+/// A root carrying basicConstraints twice, as OpenSSL 1.1.1's `req -x509 … -addext
+/// basicConstraints=…` writes one (its configuration already adds the extension): RFC 5280 allows
+/// one instance of an extension. The helper refuses a chain to it, as Node 20 and Node 22 do
+/// (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, seen on the macOS Intel runner's OpenSSL 1.1.1w).
+#[test]
+fn row_3_a_root_with_a_duplicated_extension_is_untrusted() {
+    let key = KeyPair::generate().unwrap();
+    let mut root_params = params("root", &[]);
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // basicConstraints, critical, cA TRUE: a second instance beside rcgen's own.
+    root_params.custom_extensions.push(extension(&[2, 5, 29, 19], vec![0x30, 0x03, 0x01, 0x01, 0xff], true));
+    let root = Made { der: root_params.self_signed(&key).unwrap().der().clone(), key, params: root_params };
+    let server = leaf(&root, params("panel.example.test", &["panel.example.test"]));
+    let refused = check(&verifier(&[&root.der], None), &server, &[], "panel.example.test");
+    assert_eq!(refused, untrusted("unknown_issuer"));
+}

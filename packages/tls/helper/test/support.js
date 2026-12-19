@@ -75,9 +75,13 @@ export function scratch() {
 
 /**
  * The OpenSSL the tests make their certificates with: `LAMASTE_TLS_TEST_OPENSSL`, else the one on
- * PATH. It must be OpenSSL 3 or later. LibreSSL (macOS's `/usr/bin/openssl`) writes EC keys and
- * certificates with explicit curve parameters, which RFC 5480 forbids and the helper rightly
- * refuses, so with it every case would test that instead of what it names.
+ * PATH. It must be OpenSSL 3 or later, or the cases would test the tool's quirks instead of what
+ * they name, each refused by the helper and by Node alike:
+ * - OpenSSL 1.1.1 (the macOS Intel runner's `/usr/local/bin/openssl`) writes basicConstraints
+ *   twice on a root made with `req -x509 -addext basicConstraints=…`, as its configuration
+ *   already adds the extension (`row_3_a_root_with_a_duplicated_extension_is_untrusted`);
+ * - LibreSSL (macOS's `/usr/bin/openssl`) writes EC keys and certificates with explicit curve
+ *   parameters, which RFC 5480 forbids (`test/explicit-curve.test.js`).
  */
 export const OPENSSL = process.env.LAMASTE_TLS_TEST_OPENSSL || 'openssl';
 const opensslVersion = execFileSync(OPENSSL, ['version'], { encoding: 'utf8' }).trim();
