@@ -251,6 +251,13 @@ function certificates() {
   };
   leaf('server', '/CN=127.0.0.1', 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n');
   leaf('client', '/CN=agent:test', 'extendedKeyUsage=clientAuth\n');
+  // A panel at its IP address as lamaste-server reaches it: certified for a public address,
+  // listening on loopback.
+  leaf(
+    'public',
+    '/CN=203.0.113.10',
+    'subjectAltName=IP:203.0.113.10\nextendedKeyUsage=serverAuth\n',
+  );
   // A password curl's config quoting must carry: a quote, a backslash, a colon.
   const password = 'p"a\\s:s';
   openssl(
@@ -279,6 +286,7 @@ function certificates() {
     dir,
     ca: read('ca.pem'),
     server: { key: read('server.key'), cert: read('server.pem') },
+    public: { key: read('public.key'), cert: read('public.pem') },
     p12: { path: path.join(dir, 'client.p12'), password },
   };
 }
@@ -403,6 +411,55 @@ test('tlsRequest over curl: the identity from a config file, the body on stdin, 
       [],
       'config and CA files removed',
     );
+  } finally {
+    panel.server.close();
+  }
+});
+
+test('tlsRequest over curl: connectAddress dials loopback, verifies and names the URL host', async () => {
+  const certs = certificates();
+  const panel = await standIn({ ...certs, server: certs.public }, (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'tls-transport-state-'));
+  try {
+    const transport = await curlTransport();
+    const port = panel.server.address().port;
+    const identity = { kind: 'p12', ...certs.p12 };
+    const trust = { anchorsPem: certs.ca, pinSha256: panelKeyPinOf(certs.public.cert) };
+    const answer = await tlsRequest(
+      transport,
+      {
+        url: `https://203.0.113.10:${port}/api/z`,
+        connectAddress: '127.0.0.1',
+        curlCiphers: 'ECDHE+AESGCM:ECDHE+CHACHA20',
+        trust,
+        identity,
+      },
+      stateDir,
+    );
+    assert.equal(answer.status, 200);
+    assert.equal(panel.seen[0].headers.host, `203.0.113.10:${port}`);
+    assert.equal(panel.seen[0].client, 'agent:test');
+
+    // The certificate names 203.0.113.10, not the address dialled: refused, nothing presented.
+    await assert.rejects(
+      tlsRequest(transport, { url: `${panel.url}/api/z`, trust, identity }, stateDir),
+      (err) => err instanceof CurlCallError,
+    );
+    assert.equal(panel.seen.length, 1);
+
+    for (const bad of [{ connectAddress: 'localhost' }, { curlCiphers: 'ALL --cert x' }]) {
+      await assert.rejects(
+        tlsRequest(
+          transport,
+          { url: `https://203.0.113.10:${port}/`, trust, identity, ...bad },
+          stateDir,
+        ),
+        TypeError,
+      );
+    }
   } finally {
     panel.server.close();
   }

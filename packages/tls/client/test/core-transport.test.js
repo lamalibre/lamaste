@@ -22,14 +22,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const CORE = path.resolve(here, '../../../core/lib/dist');
 const OPENSSL = process.env.LAMASTE_TLS_TEST_OPENSSL || 'openssl';
 
-const { checkTlsTransports, chooseTlsTransport, resetTlsTransportWarnings } = await import(
-  path.join(CORE, 'index.js')
-);
+const { checkTlsTransports, chooseTlsTransport, resetTlsTransportWarnings, tlsRequest } =
+  await import(path.join(CORE, 'index.js'));
 const { panelJson, panelRequest } = await import(path.join(CORE, 'agent', 'index.js'));
 
 const pki = new Pki();
 const ca = pki.ca('root');
 const panel = pki.installerIp('ip-panel', '127.0.0.1');
+const publicPanel = pki.installerIp('public-panel', '203.0.113.10');
 const domainPanel = pki.issue(ca, 'domain-panel', { san: 'DNS:localhost' });
 pki.issue(ca, 'client', { eku: 'clientAuth' });
 execFileSync(OPENSSL, [
@@ -73,6 +73,7 @@ function reissuedPanel() {
 async function panelServer(identity, host = '127.0.0.1') {
   const certificates = [];
   const requests = [];
+  const hosts = [];
   const server = https.createServer(
     { ...identity, requestCert: true, rejectUnauthorized: false },
     (request, response) => {
@@ -80,6 +81,7 @@ async function panelServer(identity, host = '127.0.0.1') {
       request.on('data', (chunk) => (body += chunk));
       request.on('end', () => {
         requests.push({ method: request.method, url: request.url, body });
+        hosts.push(request.headers.host);
         response.setHeader('Content-Type', 'application/json');
         response.end(
           JSON.stringify({ ok: true, seen: request.socket.getPeerCertificate()?.subject?.CN }),
@@ -96,6 +98,7 @@ async function panelServer(identity, host = '127.0.0.1') {
     port: server.address().port,
     certificates,
     requests,
+    hosts,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -147,6 +150,36 @@ test('a panel at its IP: verified by its certificate and pin, the body sent, the
     const wrong = { ...config, panelServerPubkeySha256: pinOf(ca.cert) };
     const before = server.certificates.length;
     await assert.rejects(panelRequest(wrong, { url: `${panelUrl}/api/x` }, stateDir));
+    assert.equal(server.certificates.length, before, 'no certificate presented to it');
+  } finally {
+    await server.close();
+  }
+});
+
+test('lamaste-server: dialled on loopback, verified for the public address it names', async () => {
+  const server = await panelServer(publicPanel);
+  try {
+    const transport = await chooseTlsTransport({ identity: 'p12', stateDir });
+    assert.equal(transport.kind, 'helper');
+    const request = {
+      url: `https://203.0.113.10:${server.port}/api/x`,
+      connectAddress: '127.0.0.1',
+      trust: { anchorsPem: publicPanel.cert, pinSha256: pinOf(publicPanel.cert) },
+      identity: { kind: 'p12', path: identity.p12Path, password: identity.p12Password },
+    };
+    const answer = await tlsRequest(transport, request, stateDir);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body.toString()), { ok: true, seen: 'client' });
+    assert.deepEqual(server.hosts, [`203.0.113.10:${server.port}`]);
+    // Verified for the address it was dialled at instead: refused, nothing presented.
+    const before = server.certificates.length;
+    await assert.rejects(
+      tlsRequest(
+        transport,
+        { ...request, url: `https://127.0.0.1:${server.port}/api/x`, connectAddress: undefined },
+        stateDir,
+      ),
+    );
     assert.equal(server.certificates.length, before, 'no certificate presented to it');
   } finally {
     await server.close();

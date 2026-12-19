@@ -23,6 +23,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import {
   TlsHelperError,
@@ -278,6 +279,19 @@ export interface TlsRequest {
   readonly timeoutMs?: number | undefined;
   /** A longer response body fails the request (default 16 MiB). */
   readonly maxResponseBytes?: number | undefined;
+  /**
+   * An IP literal to connect to instead of the URL's host, which stays what the certificate is
+   * verified for and what `Host` names: `lamaste-server` reaches the panel on loopback and
+   * verifies its certificate for the public address it names (curl `--connect-to`, the helper's
+   * `serverName`). Such a call uses no proxy.
+   */
+  readonly connectAddress?: string | undefined;
+  /**
+   * curl only: the TLS 1.2 cipher suites offered (curl `--ciphers`), e.g. forward-secret ones
+   * alone, so that a client certificate goes out only after the server signed. The helper
+   * presents a certificate over TLS 1.3 only, where the server always signs first.
+   */
+  readonly curlCiphers?: string | undefined;
 }
 
 export interface TlsResponse {
@@ -322,7 +336,26 @@ function checkRequest(request: TlsRequest): URL {
   if (pin !== undefined && pin !== null && !PIN_RE.test(pin)) {
     throw new TypeError('pinSha256 is not a base64 SHA-256 digest');
   }
+  if (request.connectAddress !== undefined && isIP(request.connectAddress) === 0) {
+    throw new TypeError('connectAddress must be an IP literal');
+  }
+  if (request.curlCiphers !== undefined && !CIPHERS_RE.test(request.curlCiphers)) {
+    throw new TypeError('curlCiphers is not a cipher list');
+  }
   return url;
+}
+
+/** An OpenSSL cipher list: names, `+`, `:`, `!`, `-` and `@`, nothing curl could read as more. */
+const CIPHERS_RE = /^[A-Za-z0-9+:!@_-]{1,512}$/;
+
+/** The URL's port, or 443. */
+function portOf(url: URL): number {
+  return url.port === '' ? 443 : Number(url.port);
+}
+
+/** `host` as a URL host: an IPv6 literal in brackets. */
+function urlHost(host: string): string {
+  return isIP(host) === 6 ? `[${host}]` : host;
 }
 
 let undiciModule: Promise<typeof import('undici')> | null = null;
@@ -339,11 +372,24 @@ async function viaHelper(
   const pin = request.trust.pinSha256 ?? undefined;
   const anchors = request.trust.anchorsPem ?? null;
   const data = await readFile(request.identity.path);
+  // Connecting elsewhere: the helper dials the address and verifies the certificate for the URL's
+  // host (its `serverName`), and the request names that host as it would have.
+  const target =
+    request.connectAddress === undefined
+      ? { url, serverName: undefined, headers: { ...(request.headers ?? {}) } }
+      : {
+          url: new URL(
+            `${url.protocol}//${urlHost(request.connectAddress)}:${portOf(url)}${url.pathname}${url.search}`,
+          ),
+          serverName: url.hostname.replace(/^\[|\]$/g, ''),
+          headers: { ...(request.headers ?? {}), Host: url.host },
+        };
   try {
     const response = await runRequest({
-      url,
+      url: target.url,
+      ...(target.serverName !== undefined ? { serverName: target.serverName } : {}),
       method: request.method ?? 'GET',
-      headers: { ...(request.headers ?? {}) },
+      headers: target.headers,
       body: request.body ?? null,
       trust:
         anchors !== null
@@ -470,6 +516,17 @@ async function viaCurl(
       args.push('--cacert', caPath);
     }
     if (pin !== null) args.push('--pinnedpubkey', `sha256//${pin}`);
+    if (request.connectAddress !== undefined) {
+      const port = portOf(url);
+      args.push(
+        '--connect-to',
+        `${url.hostname}:${port}:${urlHost(request.connectAddress)}:${port}`,
+        '--noproxy',
+        '*',
+      );
+    }
+    if (request.curlCiphers !== undefined) args.push('--ciphers', request.curlCiphers);
+    args.push('--proto', '=https');
     args.push(
       '-s',
       '-S',

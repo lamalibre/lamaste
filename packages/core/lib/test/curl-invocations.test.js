@@ -143,11 +143,7 @@ test('a curl literal is found however it is spelled or used, by its function', (
 
 test("the calls that present a certificate run the verified curl, or core's transport", () => {
   // The callers that run curl themselves execute exactly the probed binary.
-  const curlCallers = [
-    'packages/core/lib/src/tls-transport.ts',
-    'packages/server/cli/src/panel-api.js',
-    'packages/provisioners/admin/src/upgrade.js',
-  ];
+  const curlCallers = ['packages/core/lib/src/tls-transport.ts'];
   for (const file of curlCallers) {
     const text = readFileSync(path.join(ROOT, file), 'utf8');
     assert.match(text, /curl\.command\(/, file);
@@ -167,6 +163,24 @@ test("the calls that present a certificate run the verified curl, or core's tran
       /curl\.command\(|authenticatedPanelCurlTls|runWithPanelCurlTls/,
       file,
     );
+  }
+  // The relay's lamaste-server and create-lamaste-admin present the admin certificate only
+  // through core's transport too: `tlsRequest` over `chooseTlsTransport`.
+  const adminTransportCallers = [
+    ['packages/server/cli/src/panel-api.js', 'packages/server/cli/src/panel-api.js'],
+    ['packages/provisioners/admin/src/upgrade.js', 'packages/provisioners/admin/src/panel-tls.js'],
+  ];
+  for (const [caller, transport] of adminTransportCallers) {
+    const text = readFileSync(path.join(ROOT, transport), 'utf8');
+    assert.match(text, /\bchooseTlsTransport\(/, transport);
+    assert.match(text, /\btlsRequest\b/, transport);
+    for (const file of new Set([caller, transport])) {
+      assert.doesNotMatch(
+        readFileSync(path.join(ROOT, file), 'utf8'),
+        /curl\.command\(|assertCurlVerifiesInHandshake|\bexeca\(\s*['"]curl/,
+        file,
+      );
+    }
   }
   const api = readFileSync(
     path.join(ROOT, 'packages/clients/desktop/src-tauri/src/api.rs'),

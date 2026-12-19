@@ -10,7 +10,7 @@
 import { once } from 'node:events';
 import https from 'node:https';
 import { execa } from 'execa';
-import { PANEL_ADDRESS } from './tls-fixtures.js';
+import { readPanelIdentity } from '../src/panel-identity.js';
 
 /**
  * @param {{ cert: Buffer, key: Buffer, certPath: string }} tlsIdentity  the certificate it presents
@@ -62,7 +62,8 @@ export async function standInPanel(
   await once(server, 'listening');
   const { port } = server.address();
   return {
-    identity: { certPath: expectedCertPath, address: PANEL_ADDRESS, port },
+    // As the CLI reads the panel's certificate, at this listener's port.
+    identity: { ...(await readPanelIdentity(expectedCertPath)), port },
     seen,
     handshakes,
     server,
