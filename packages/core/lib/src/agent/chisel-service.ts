@@ -323,7 +323,7 @@ export async function writeChiselService(
 ): Promise<{ readonly changed: boolean }> {
   assertCredential(credential);
   await secureAgentDataDir(label);
-  await mkdir(agentLogsDir(label), { recursive: true });
+  await mkdir(agentLogsDir(label), { recursive: true, mode: 0o700 });
 
   if (isDarwin()) {
     const changed = await atomicWrite(

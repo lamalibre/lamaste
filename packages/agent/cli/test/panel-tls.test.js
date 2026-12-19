@@ -11,13 +11,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
-import { CurlTlsRefusedError, probeCurl, panelKeyPinOf } from '@lamalibre/lamaste';
-import { authenticatedTlsArgs, ensurePanelCertificate } from '../src/lib/panel-api.js';
-import { PanelCertificateError, runWithPanelCurlTls } from '@lamalibre/lamaste/agent';
+import { panelKeyPinOf } from '@lamalibre/lamaste';
+import { ensurePanelCertificate } from '../src/lib/panel-api.js';
+import { PanelCertificateError, panelTrust, runWithPanelTrust } from '@lamalibre/lamaste/agent';
 
 function selfSigned(dir, name) {
   const key = path.join(dir, `${name}.key`);
@@ -51,52 +50,33 @@ const panel = selfSigned(dir, 'panel');
 const other = selfSigned(dir, 'other');
 const PIN = panelKeyPinOf(panel.cert);
 
-/**
- * On a curl that verifies only after the handshake (core
- * `probeCurl`), no TLS arguments are given at all: the
- * call is refused with the documented error.
- */
-const CURL_REFUSAL = (await probeCurl('curl')).refusal;
-async function refusedOnThisCurl(call) {
-  if (CURL_REFUSAL === null) return false;
-  await assert.rejects(
-    call(),
-    (err) => err instanceof CurlTlsRefusedError && err.message === CURL_REFUSAL,
+test('a domain panel: the system CAs and the pin, never a skipped check', async () => {
+  assert.deepEqual(
+    await panelTrust('https://panel.example.com/api/health', { panelServerPubkeySha256: PIN }),
+    {
+      certificate: null,
+      pin: PIN,
+    },
   );
-  return true;
-}
-
-test('a domain panel: the system CAs and the pin, never -k', async () => {
-  if (await refusedOnThisCurl(() => authenticatedTlsArgs('https://panel.example.com/', {}))) return;
-  const { args, cleanup } = await authenticatedTlsArgs('https://panel.example.com/api/health', {
-    panelServerPubkeySha256: PIN,
+  assert.deepEqual(await panelTrust('https://panel.example.com/api/health', {}), {
+    certificate: null,
+    pin: null,
   });
-  assert.deepEqual(args, ['--pinnedpubkey', `sha256//${PIN}`]);
-  await cleanup();
-  const none = await authenticatedTlsArgs('https://panel.example.com/api/health', {});
-  assert.deepEqual(none.args, []);
 });
 
-test('an IP panel: its own certificate as the only CA, in a 0600 file removed afterwards', async () => {
-  const ip = { panelServerPubkeySha256: PIN, panelServerCertificate: panel.cert };
-  if (await refusedOnThisCurl(() => authenticatedTlsArgs('https://203.0.113.7:9292/', ip))) return;
-  const { args, cleanup } = await authenticatedTlsArgs('https://203.0.113.7:9292/api/health', {
-    panelServerPubkeySha256: PIN,
-    panelServerCertificate: panel.cert,
-  });
-  assert.ok(!args.includes('-k'));
-  const caPath = args[args.indexOf('--cacert') + 1];
-  assert.equal(readFileSync(caPath, 'utf8'), panel.cert);
-  assert.equal((await stat(caPath)).mode & 0o777, 0o600);
-  assert.deepEqual(args.slice(-2), ['--pinnedpubkey', `sha256//${PIN}`]);
-  await cleanup();
-  await assert.rejects(stat(caPath), { code: 'ENOENT' });
+test('an IP panel: its own certificate as the only anchor, and the pin', async () => {
+  assert.deepEqual(
+    await panelTrust('https://203.0.113.7:9292/api/health', {
+      panelServerPubkeySha256: PIN,
+      panelServerCertificate: panel.cert,
+    }),
+    { certificate: panel.cert, pin: PIN },
+  );
 });
 
 test('an IP panel without a pin is never called with the client certificate', async () => {
-  if (await refusedOnThisCurl(() => authenticatedTlsArgs('https://203.0.113.7:9292/', {}))) return;
   await assert.rejects(
-    authenticatedTlsArgs('https://203.0.113.7:9292/api/health', {}),
+    panelTrust('https://203.0.113.7:9292/api/health', {}),
     /lamaste-agent panel reset-pin/,
   );
 });
@@ -217,12 +197,15 @@ function reissued(name) {
   return readFileSync(cert, 'utf8');
 }
 
-/** A stand-in for curl: exit 60 unless its only CA is `accepted`. */
+/**
+ * A stand-in for a call over either transport: refused as curl refuses an
+ * untrusted server (exit 60) unless the trust's anchor is `accepted`.
+ */
 function curlAccepting(accepted, calls) {
-  return async (args) => {
-    const ca = readFileSync(args[args.indexOf('--cacert') + 1], 'utf8');
-    calls.push(ca);
-    if (ca !== accepted) {
+  return async (trust) => {
+    assert.equal(trust.pin, PIN);
+    calls.push(trust.certificate);
+    if (trust.certificate !== accepted) {
       throw Object.assign(new Error('curl: (60) SSL certificate problem'), { exitCode: 60 });
     }
     return 'answered';
@@ -231,18 +214,12 @@ function curlAccepting(accepted, calls) {
 
 test('a panel re-issued with the same key: fetched through the pin, the call retried once', async () => {
   const url = 'https://203.0.113.7:9301/api/health';
-  if (
-    await refusedOnThisCurl(() =>
-      runWithPanelCurlTls(url, { panelServerPubkeySha256: PIN }, dir, async () => {}),
-    )
-  )
-    return;
   const renewed = reissued('renewed');
   assert.equal(panelKeyPinOf(renewed), PIN);
   const calls = [];
   const fetchedFrom = [];
   const source = { panelServerPubkeySha256: PIN, panelServerCertificate: panel.cert };
-  const answer = await runWithPanelCurlTls(url, source, dir, curlAccepting(renewed, calls), {
+  const answer = await runWithPanelTrust(url, source, curlAccepting(renewed, calls), {
     fetchCertificate: async (origin, pin) => {
       fetchedFrom.push([origin, pin]);
       return renewed;
@@ -253,7 +230,7 @@ test('a panel re-issued with the same key: fetched through the pin, the call ret
   assert.deepEqual(fetchedFrom, [['https://203.0.113.7:9301', PIN]]);
   // The process keeps the re-issued certificate: the next call uses it first.
   const next = [];
-  await runWithPanelCurlTls(url, source, dir, curlAccepting(renewed, next), {
+  await runWithPanelTrust(url, source, curlAccepting(renewed, next), {
     fetchCertificate: () => assert.fail('fetched again'),
   });
   assert.deepEqual(next, [renewed]);
@@ -261,17 +238,11 @@ test('a panel re-issued with the same key: fetched through the pin, the call ret
 
 test('a certificate the pin admits that still does not verify is refused with the remedy', async () => {
   const url = 'https://203.0.113.7:9302/api/health';
-  if (
-    await refusedOnThisCurl(() =>
-      runWithPanelCurlTls(url, { panelServerPubkeySha256: PIN }, dir, async () => {}),
-    )
-  )
-    return;
   const source = { panelServerPubkeySha256: PIN, panelServerCertificate: panel.cert };
   // The panel presents the stored certificate: nothing to retry with.
   const calls = [];
   await assert.rejects(
-    runWithPanelCurlTls(url, source, dir, curlAccepting('none', calls), {
+    runWithPanelTrust(url, source, curlAccepting('none', calls), {
       fetchCertificate: async () => panel.cert,
     }),
     (err) =>
@@ -283,7 +254,7 @@ test('a certificate the pin admits that still does not verify is refused with th
   // Re-issued, but refused again: one retry, then the same refusal.
   const again = [];
   await assert.rejects(
-    runWithPanelCurlTls('https://203.0.113.7:9303/', source, dir, curlAccepting('none', again), {
+    runWithPanelTrust('https://203.0.113.7:9303/', source, curlAccepting('none', again), {
       fetchCertificate: async () => reissued('renewed-twice'),
     }),
     (err) => err instanceof PanelCertificateError && /does not verify/.test(err.message),
@@ -293,16 +264,10 @@ test('a certificate the pin admits that still does not verify is refused with th
 
 test('exit 60 from a panel presenting another key: refused naming reset-pin, nothing retried', async () => {
   const url = 'https://203.0.113.7:9304/api/health';
-  if (
-    await refusedOnThisCurl(() =>
-      runWithPanelCurlTls(url, { panelServerPubkeySha256: PIN }, dir, async () => {}),
-    )
-  )
-    return;
   const source = { panelServerPubkeySha256: PIN, panelServerCertificate: panel.cert };
   const calls = [];
   await assert.rejects(
-    runWithPanelCurlTls(url, source, dir, curlAccepting('none', calls), {
+    runWithPanelTrust(url, source, curlAccepting('none', calls), {
       fetchCertificate: async () => {
         throw new Error(
           'presented a different TLS key than the one pinned (`lamaste-agent panel reset-pin`)',
@@ -318,10 +283,9 @@ test('exit 60 from a panel presenting another key: refused naming reset-pin, not
   // Another failure than verification is passed on as it is.
   const other = Object.assign(new Error('curl: (7) refused'), { exitCode: 7 });
   await assert.rejects(
-    runWithPanelCurlTls(
+    runWithPanelTrust(
       url,
       source,
-      dir,
       async () => {
         throw other;
       },

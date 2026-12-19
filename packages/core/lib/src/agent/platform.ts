@@ -42,6 +42,13 @@ const HOME = homedir();
 /** Root agent data directory (~/.${ORG}/${PROJECT}/). */
 export const LAMASTE_DIR = userProductRoot();
 
+/**
+ * Where the lamaste-tls helper keeps its private copy (`@lamalibre/lamaste-tls` `locateTlsHelper`,
+ * step 5: `<home>/.lamalibre/lamaste/tls-helper`). A sandboxed service that presents the agent's
+ * certificate (the panel unit's `ReadWritePaths`) must be able to write it.
+ */
+export const TLS_HELPER_CACHE_DIR = path.join(LAMASTE_DIR, 'tls-helper');
+
 /** Chisel binary directory. */
 export const CHISEL_BIN_DIR = path.join(LAMASTE_DIR, 'bin');
 

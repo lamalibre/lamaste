@@ -52,8 +52,9 @@ ${b('COMMANDS')}
   ${c('chisel')}          Manage chisel tunnel credential (refresh-credential)
   ${c('apphost')}         App host helper for plugins' agent halves (enable, pin, status,
                   relay-keys, remove, disable)
-  ${c('curl-check')}      Whether curl verifies the panel before presenting the certificate
-                  ([--curl <path>])
+  ${c('tls-check')}       How the panel is verified before the certificate goes out: the
+                  lamaste-tls helper, curl, each identity's transport ([--curl <path>];
+                  alias: curl-check)
   ${c('list')}            List all configured agents
   ${c('switch')}          Set the default agent
 
@@ -140,9 +141,10 @@ export async function main() {
       await runSync({ label: resolved, quiet: args.includes('--quiet') });
       break;
     }
+    case 'tls-check':
     case 'curl-check': {
-      const { runCurlCheck } = await import('./commands/curl-check.js');
-      await runCurlCheck(args.slice(1), { json });
+      const { runTlsCheck } = await import('./commands/tls-check.js');
+      await runTlsCheck(args.slice(1), { json });
       break;
     }
     case 'uninstall': {

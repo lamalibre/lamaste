@@ -2,8 +2,8 @@
 
 > **Status:** approved after three reviews (see _Review record_). The helper crate
 > (`packages/tls/helper`, _Delivery_ step 2) and `@lamalibre/lamaste-tls` with its platform
-> packages and their release (step 3) and the SDKs' dispatchers (step 4) are implemented as
-> described here; steps 5–7 are not yet.
+> packages and their release (step 3), the SDKs' dispatchers (step 4) and core's transport with
+> the agent side (step 5) are implemented as described here; steps 6–7 are not yet.
 > Each implementing pull request updates this note.
 > **Target:** Lamaste 5.1.0 (a minor release, see _Versioning_), on `develop` (based on `a48e8df`,
 > the 5.0.0 release merge). No version is bumped, tagged or published here.
@@ -1001,6 +1001,43 @@ Each item is one reviewable pull request into `develop`, in order:
    - `lamaste-agent` / `lamaste-agentd` panel calls through `runRequest`;
    - `create-lamaste-agent`'s certificate-presenting calls;
    - `lamaste-agent tls-check` (supersedes `curl-check`, which stays as an alias).
+
+   _Implemented:_ core `tls-transport.ts` (root): `chooseTlsTransport` applies the table above
+   for one call's identity, through one rule `checkTlsTransports` shares — a refused helper
+   refuses every identity (keychain ones too: nothing reaches curl after `refused:*`); a keychain
+   identity takes curl, by design and without a warning, until there is Developer ID signing; an
+   absent helper, or a Node older than undici's floor (20.18.1, reason `node`), takes curl behind
+   the probe with one `process.emitWarning` per reason and process (code
+   `LAMASTE_TLS_HELPER_ABSENT`, naming `tls-check`). `tlsRequest` makes the call on either:
+   `runRequest` with core's own undici (`RunRequestOptions.undici`, so the helper package needs
+   none of its own) and the P12 read into a buffer zeroed afterwards; or the verified curl with
+   the identity and the anchor in 0600 files named like curl configs (swept by
+   `sweepStaleCurlConfigs`), the body on stdin. Both resolve with any HTTP status; neither throws
+   on one. Trust: an IP panel's stored certificate as the only anchor plus the pin, a domain
+   panel's system trust as curl names it (`curlSystemTrust`) plus the pin if there is one.
+   `/agent` `panelRequest`/`panelJson` (`panel-request.ts`) wrap it in `runWithPanelTrust`, which
+   follows a certificate re-issued with the pinned key on either transport's `untrusted` refusal
+   (helper `untrusted`, curl exit 60) — never on a pin mismatch — and `PanelHttpError` names a
+   non-2xx status and the panel's `error`. `lamaste-agent`, `lamaste-agentd` (whose proxied
+   tunnel and certificate routes now pass the panel's status on instead of a 200) and
+   `create-lamaste-agent` make every certificate-presenting call through them; the multipart site
+   upload is built in JavaScript. `authenticatedPanelCurlTls` and `runWithPanelCurlTls` stay
+   exported (5.0 API), deprecated. `lamaste-agent tls-check` (alias `curl-check`) prints
+   `checkTlsTransports`: the helper located afresh (install path, copy, digest, version, verdict),
+   on Linux the sandbox level (`helperSandbox`, `lamaste-tls sandbox`), the curl probe, and each
+   identity's transport; exit 1 when a call would be refused. The agent panel unit's
+   `ReadWritePaths` gains `-<home>/.lamalibre/lamaste/tls-helper` (core `TLS_HELPER_CACHE_DIR`;
+   with `ProtectSystem=strict` the copy was otherwise read-only and agentd `absent:cache`),
+   `lamaste-agent` makes it before writing the unit, and a 5.0 unit is refreshed without a
+   `.bak`. Every `mkdir` in core's agent subpath and the agent CLI has a mode (0700). Tests: core
+   `tls-transport.test.js` (selection for every verdict and identity, no curl after a refusal,
+   one warning per reason, `tlsRequest` over a real curl against a stand-in requiring a client
+   certificate, the follow, `checkTlsTransports`), the agent CLI's `panel-service`,
+   `panel-unit-sandbox` (the copy writable under systemd) and `panel-tls`, and
+   `packages/tls/client/test/core-transport.test.js` — core's transport on the genuine helper (an
+   IP panel, a re-issued one followed, a domain by `CURL_CA_BUNDLE`, nothing presented to a panel
+   not verified) in CI's `tls-helper` job on Node 20, 22, 24 and 26.
+
 6. **The relay side:** `lamaste-server`'s `panel-api.js` (`connect` to loopback, root rule),
    `create-lamaste-admin`, `create-lamaste`'s vendored helper, the cloud provisioner's remote
    calls through `lamaste-server`, and `lamaste-server tls-check`.

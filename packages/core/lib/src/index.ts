@@ -1268,6 +1268,30 @@ export type {
 // Panel TLS: verify the panel in the handshake, before a client certificate goes out
 export { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from './panel-tls.js';
 export {
+  CURL_PEER_FAILED_VERIFICATION,
+  CurlCallError,
+  TLS_HELPER_ABSENT_WARNING,
+  TLS_REQUEST_MAX_RESPONSE_BYTES,
+  TLS_REQUEST_TIMEOUT_MS,
+  checkTlsTransports,
+  chooseTlsTransport,
+  isUntrustedServerError,
+  resetTlsTransportWarnings,
+  tlsRequest,
+} from './tls-transport.js';
+export type {
+  CheckTlsTransportsOptions,
+  ChooseTlsTransportOptions,
+  CurlReason,
+  TlsIdentity,
+  TlsRequest,
+  TlsResponse,
+  TlsTransport,
+  TlsTransportDecision,
+  TlsTransportReport,
+  TlsTrust,
+} from './tls-transport.js';
+export {
   CURL_PROBE_PROTOCOLS,
   CURL_PROBE_VERSION,
   CURL_UPSTREAM_FIX,

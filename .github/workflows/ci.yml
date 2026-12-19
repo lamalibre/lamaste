@@ -535,16 +535,17 @@ jobs:
       # And that Node's client refuses explicit-parameter EC chains, as the
       # helper does.
       # And on each Node the SDKs' dispatchers give its client's err.code on the
-      # helper (node-errors) and choose their client as documented (sdks);
-      # Node 22 ran both in test:helper above.
+      # helper (node-errors) and choose their client as documented (sdks), and
+      # core's transport carries the agent's panel calls over it (core-transport);
+      # Node 22 ran them in test:helper above.
       - name: P12 verdicts, Node 20
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '20'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      - name: The SDKs' error codes and dispatchers, Node 20
-        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+      - name: The SDKs' error codes and dispatchers, core's transport, Node 20
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js test/core-transport.test.js
         working-directory: packages/tls/client
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
@@ -560,8 +561,8 @@ jobs:
           node-version: '24'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      - name: The SDKs' error codes and dispatchers, Node 24
-        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+      - name: The SDKs' error codes and dispatchers, core's transport, Node 24
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js test/core-transport.test.js
         working-directory: packages/tls/client
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
@@ -571,8 +572,8 @@ jobs:
           node-version: '26'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      - name: The SDKs' error codes and dispatchers, Node 26
-        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+      - name: The SDKs' error codes and dispatchers, core's transport, Node 26
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js test/core-transport.test.js
         working-directory: packages/tls/client
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls

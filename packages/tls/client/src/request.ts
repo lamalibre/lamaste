@@ -34,6 +34,12 @@ export interface RunRequestOptions extends HelperConnectorOptions {
   timeoutMs?: number | undefined;
   /** A longer response body fails the request. */
   maxResponseBytes?: number | undefined;
+  /**
+   * The undici module to use (`^7.8.0`), else the one this package resolves from its own
+   * location. A caller that depends on undici itself passes its own, so npm's placement of the two
+   * packages cannot leave this one without it.
+   */
+  undici?: typeof import('undici') | undefined;
 }
 
 export interface RunRequestResponse {
@@ -52,12 +58,25 @@ export async function runRequest(options: RunRequestOptions): Promise<RunRequest
     );
   }
   let undici: typeof import('undici');
-  try {
-    undici = await import('undici');
-  } catch {
-    throw new Error('runRequest needs undici (^7.8.0) installed beside @lamalibre/lamaste-tls');
+  if (options.undici !== undefined) {
+    undici = options.undici;
+  } else {
+    try {
+      undici = await import('undici');
+    } catch {
+      throw new Error('runRequest needs undici (^7.8.0) installed beside @lamalibre/lamaste-tls');
+    }
   }
-  const { url: _url, method, headers, body, timeoutMs, maxResponseBytes, ...connect } = options;
+  const {
+    url: _url,
+    method,
+    headers,
+    body,
+    timeoutMs,
+    maxResponseBytes,
+    undici: _undici,
+    ...connect
+  } = options;
   const limit = maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const agent = new undici.Agent({
     connect: helperConnector(connect) as unknown as import('undici').buildConnector.connector,

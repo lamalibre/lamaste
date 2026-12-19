@@ -352,7 +352,7 @@ async function runTokenSetup(flags) {
         title: 'Creating directories',
         task: async () => {
           await mkdir(LAMASTE_DIR, { recursive: true, mode: 0o700 });
-          await mkdir(CHISEL_BIN_DIR, { recursive: true });
+          await mkdir(CHISEL_BIN_DIR, { recursive: true, mode: 0o700 });
           // Per-agent dirs created after we know the label (post-enrollment)
         },
       },
@@ -568,7 +568,7 @@ async function runTokenSetupJson(flags) {
       title: 'Creating directories',
       fn: async () => {
         await mkdir(LAMASTE_DIR, { recursive: true, mode: 0o700 });
-        await mkdir(CHISEL_BIN_DIR, { recursive: true });
+        await mkdir(CHISEL_BIN_DIR, { recursive: true, mode: 0o700 });
       },
     },
     {
@@ -794,7 +794,7 @@ async function runP12Setup(options = {}) {
         title: 'Creating directories',
         task: async () => {
           await mkdir(LAMASTE_DIR, { recursive: true, mode: 0o700 });
-          await mkdir(CHISEL_BIN_DIR, { recursive: true });
+          await mkdir(CHISEL_BIN_DIR, { recursive: true, mode: 0o700 });
           const dataDir = agentDataDir(ctx.resolvedLabel);
           const logsDir = agentLogsDir(ctx.resolvedLabel);
           await mkdir(dataDir, { recursive: true, mode: 0o700 });

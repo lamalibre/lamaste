@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { Listr } from 'listr2';
 import chalk from 'chalk';
 import { execa } from 'execa';
-import { authenticatedPanelCurlTls, loadAgentConfig } from '@lamalibre/lamaste/agent';
+import { loadAgentConfig, panelJson } from '@lamalibre/lamaste/agent';
 
 // ---------------------------------------------------------------------------
 // Branded identifiers — single source of truth for this package.
@@ -52,24 +52,6 @@ async function secureDelete(filePath) {
   } catch {
     await unlink(filePath).catch(() => {});
   }
-}
-
-/**
- * Create a temporary curl config file for P12 authentication.
- * @param {string} p12Path
- * @param {string} p12Password
- * @returns {Promise<string>} Path to the config file
- */
-async function createCurlConfig(p12Path, p12Password) {
-  const suffix = crypto.randomBytes(8).toString('hex');
-  const agentTmp = join(homedir(), `.${ORG}`, `.${PROJECT}`, 'tmp', 'agent');
-  await mkdir(agentTmp, { recursive: true, mode: 0o700 });
-  const configPath = join(agentTmp, `curl-${suffix}.tmp`);
-  const escapedPath = p12Path.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const escapedPass = p12Password.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const content = `cert = "${escapedPath}:${escapedPass}"\ncert-type = "P12"\n`;
-  await writeFile(configPath, content, { flag: 'wx', mode: 0o600 });
-  return configPath;
 }
 
 /**
@@ -201,24 +183,43 @@ async function updateLocalAgentAuth(label, keychainIdentity) {
 }
 
 /**
- * curl's TLS arguments for the panel calls of the upgrade, which present the
- * agent's certificate and receive its new certificate and the CA the login
- * keychain will trust: the panel is verified inside the TLS handshake as the
- * agent on this machine verifies it (core `authenticatedPanelCurlTls`: a
- * domain by the system's CAs, an IP address by the panel's own certificate,
- * stored with or fetched through the agent's pin) — never `-k`. A panel URL
- * other than the agent's own has no pin here, so an IP panel is refused.
+ * One call of the upgrade to the panel, presenting the agent's current P12
+ * certificate. The answer carries the agent's new certificate and the CA the
+ * login keychain will trust, so the panel is verified inside the TLS
+ * handshake as the agent on this machine verifies it, over the transport
+ * core chooses (`@lamalibre/lamaste/agent` `panelJson`: the lamaste-tls
+ * helper, else curl behind the probe; never `-k`): a domain by the system's
+ * CAs, an IP address by the panel's own certificate, stored with or fetched
+ * through the agent's pin. A panel URL other than the agent's own has no pin
+ * here, so an IP panel is refused. A non-2xx answer is a `PanelHttpError`.
  *
- * @param {{ label: string, panelUrl: string }} ctx
- * @param {string} dir - A private directory for the panel's CA file
+ * @param {{ label: string, panelUrl: string, p12Path: string, p12Password: string }} ctx
+ * @param {string} dir - A private directory (0700) for the transport's files
+ * @param {{ method?: string, path: string, json?: unknown, timeoutMs?: number }} request
  */
-async function agentPanelTls(ctx, dir) {
+async function agentPanelCall(ctx, dir, { path, ...request }) {
   const config = await loadAgentConfig(ctx.label);
   const own =
     config &&
     typeof config.panelUrl === 'string' &&
     config.panelUrl.replace(/\/+$/, '') === ctx.panelUrl;
-  return authenticatedPanelCurlTls(`${ctx.panelUrl}/`, own ? config : null, dir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  return panelJson(
+    {
+      panelUrl: ctx.panelUrl,
+      authMethod: 'p12',
+      p12Path: ctx.p12Path,
+      p12Password: ctx.p12Password,
+      ...(own
+        ? {
+            panelServerPubkeySha256: config.panelServerPubkeySha256,
+            panelServerCertificate: config.panelServerCertificate,
+          }
+        : {}),
+    },
+    { ...request, url: `${ctx.panelUrl}${path}` },
+    dir,
+  );
 }
 
 /**
@@ -294,25 +295,8 @@ export async function upgrade() {
       {
         title: 'Verifying panel connectivity',
         task: async (_ctx, task) => {
-          const panelTls = await agentPanelTls(ctx, tmpDir);
-          const configPath = await createCurlConfig(ctx.p12Path, ctx.p12Password);
-          try {
-            const { stdout } = await execaCurl(panelTls.curl, [
-              '-K',
-              configPath,
-              '-s',
-              '-f',
-              '--max-time',
-              '30',
-              ...panelTls.args,
-              `${ctx.panelUrl}/api/health`,
-            ]);
-            const health = JSON.parse(stdout);
-            task.output = `Panel reachable (status: ${health.status || 'ok'})`;
-          } finally {
-            await unlink(configPath).catch(() => {});
-            await panelTls.cleanup();
-          }
+          const health = await agentPanelCall(ctx, tmpDir, { path: '/api/health' });
+          task.output = `Panel reachable (status: ${health?.status || 'ok'})`;
         },
         rendererOptions: { persistentOutput: true },
       },
@@ -343,36 +327,18 @@ export async function upgrade() {
       {
         title: 'Upgrading agent certificate on panel',
         task: async (_ctx, task) => {
-          const panelTls = await agentPanelTls(ctx, tmpDir);
-          const configPath = await createCurlConfig(ctx.p12Path, ctx.p12Password);
-          try {
-            const { stdout } = await execaCurl(panelTls.curl, [
-              '-K',
-              configPath,
-              '-s',
-              '-f',
-              '--max-time',
-              '60',
-              ...panelTls.args,
-              '-X',
-              'POST',
-              '-H',
-              'Content-Type: application/json',
-              '-d',
-              JSON.stringify({ csr: ctx.csrPem }),
-              `${ctx.panelUrl}/api/certs/agent/upgrade-cert`,
-            ]);
-            const result = JSON.parse(stdout);
-            if (!result.ok) {
-              throw new Error(result.error || 'Upgrade failed');
-            }
-            ctx.certPem = result.cert;
-            ctx.caCertPem = result.caCert;
-            task.output = `Certificate signed (serial: ${result.serial}, expires: ${result.expiresAt})`;
-          } finally {
-            await unlink(configPath).catch(() => {});
-            await panelTls.cleanup();
+          const result = await agentPanelCall(ctx, tmpDir, {
+            method: 'POST',
+            path: '/api/certs/agent/upgrade-cert',
+            json: { csr: ctx.csrPem },
+            timeoutMs: 60_000,
+          });
+          if (!result?.ok) {
+            throw new Error(result?.error || 'Upgrade failed');
           }
+          ctx.certPem = result.cert;
+          ctx.caCertPem = result.caCert;
+          task.output = `Certificate signed (serial: ${result.serial}, expires: ${result.expiresAt})`;
         },
         rendererOptions: { persistentOutput: true },
       },
@@ -556,16 +522,4 @@ export async function upgrade() {
   console.log(c('  ║') + ' '.repeat(58) + c('║'));
   console.log(c('  ╚══════════════════════════════════════════════════════════╝'));
   console.log('');
-}
-
-/**
- * Run the verified curl (core `curlCommand`: its absolute path, `-q`
- * first, so no .curlrc applies) with `args`.
- *
- * @param {import('@lamalibre/lamaste').VerifiedCurl} curl
- * @param {string[]} args
- */
-function execaCurl(curl, args) {
-  const command = curl.command(args);
-  return execa(command.file, command.args);
 }

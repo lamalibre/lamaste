@@ -4,7 +4,8 @@
  * `NoNewPrivileges=`, `ProtectSystem=`, `PrivateTmp=` and `ReadWritePaths=`
  * lines as rendered): agentd calls `assertCurlVerifiesInHandshake` with the
  * agent's data directory as its state directory, and the probe must run
- * there. A second run drops `PrivateTmp=yes`, so /tmp is read-only as
+ * there, and the lamaste-tls helper's private copy must stay writable
+ * (core `TLS_HELPER_CACHE_DIR`). A second run drops `PrivateTmp=yes`, so /tmp is read-only as
  * `ProtectSystem=strict` leaves it, and adds `ProtectHome=read-only`, so
  * that only the unit's `ReadWritePaths=` are writable (strict alone leaves
  * /home, /root and /run/user writable — the unit sets no `ProtectHome=`,
@@ -75,6 +76,7 @@ before(async () => {
   assert.ok(sandbox.includes('ProtectSystem=strict'), unit);
   await mkdir(agent.agentLogsDir(LABEL), { recursive: true, mode: 0o700 });
   await mkdir(agent.agentDataDir(LABEL), { recursive: true, mode: 0o700 });
+  await mkdir(agent.TLS_HELPER_CACHE_DIR, { recursive: true, mode: 0o700 });
 
   curl = path.join(work, 'bin', 'curl');
   await mkdir(path.dirname(curl), { mode: 0o755 });
@@ -88,7 +90,16 @@ before(async () => {
 import { assertCurlVerifiesInHandshake } from ${JSON.stringify(core)};
 const curlPath = process.argv[2];
 const stateDir = process.argv[3];
+const helperDir = process.argv[4];
 const out = {};
+try {
+  writeFileSync(helperDir + '/.sandbox-' + process.pid, '');
+  unlinkSync(helperDir + '/.sandbox-' + process.pid);
+  out.helperWritable = true;
+} catch (err) {
+  out.helperWritable = false;
+  out.helperError = err.code;
+}
 try {
   writeFileSync('/tmp/lamaste-sandbox-' + process.pid, '');
   unlinkSync('/tmp/lamaste-sandbox-' + process.pid);
@@ -175,6 +186,7 @@ function underSystemd(properties, stateDir) {
     script,
     curl,
     stateDir,
+    agent.TLS_HELPER_CACHE_DIR,
   ];
   const root = typeof process.getuid === 'function' && process.getuid() === 0;
   const run = root
@@ -192,6 +204,8 @@ test(
     const out = underSystemd(sandbox, agent.agentDataDir(LABEL));
     assert.equal(out.ok, true, out.error);
     assert.equal(out.tmpWritable, true, 'PrivateTmp=yes: a /tmp of its own');
+    // The lamaste-tls helper makes, repairs and prunes its private copy there.
+    assert.equal(out.helperWritable, true, out.helperError);
     assert.ok(out.entries.includes('curl-verdicts.json'), JSON.stringify(out.entries));
     assert.ok(!out.entries.some((n) => n.startsWith('.curl-probe-')), JSON.stringify(out.entries));
   },
@@ -205,6 +219,7 @@ test(
     const out = underSystemd(onlyItsWritablePaths(), agent.agentDataDir(LABEL));
     assert.equal(out.tmpWritable, false, 'ProtectSystem=strict leaves /tmp read-only');
     assert.equal(out.tmpError, 'EROFS');
+    assert.equal(out.helperWritable, true, out.helperError);
     assert.equal(out.ok, true, out.error);
     assert.ok(out.entries.includes('curl-verdicts.json'), JSON.stringify(out.entries));
     assert.ok(!out.entries.some((n) => n.startsWith('.curl-probe-')), JSON.stringify(out.entries));

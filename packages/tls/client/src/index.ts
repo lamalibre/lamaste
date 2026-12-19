@@ -41,4 +41,10 @@ export {
   type VerifiedHelper,
 } from './locate.js';
 export { PLATFORMS, platformKey, platformPackageName, type PlatformKey } from './platform.js';
-export { runRequest, type RunRequestOptions, type RunRequestResponse } from './request.js';
+export { helperSandbox, SANDBOX_DEADLINE_MS, type HelperSandbox } from './sandbox.js';
+export {
+  runRequest,
+  UNDICI_NODE_FLOOR,
+  type RunRequestOptions,
+  type RunRequestResponse,
+} from './request.js';

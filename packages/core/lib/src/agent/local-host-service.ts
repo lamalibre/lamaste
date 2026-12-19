@@ -172,8 +172,8 @@ function generateLocalHostPlist(entryPath: string, port: number): string {
 async function writeLocalHostPlist(content: string): Promise<void> {
   const filePath = localHostPlistPath();
   const dir = path.dirname(filePath);
-  await mkdir(dir, { recursive: true });
-  await mkdir(localHostLogsDir(), { recursive: true });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await mkdir(localHostLogsDir(), { recursive: true, mode: 0o700 });
   const tmp = filePath + '.tmp';
   await writeFile(tmp, content, 'utf8');
   const fd = await open(tmp, 'r');
@@ -251,10 +251,10 @@ WantedBy=default.target
 
 async function writeLocalHostSystemdUnit(content: string): Promise<void> {
   const logsDir = localHostLogsDir();
-  await mkdir(logsDir, { recursive: true });
+  await mkdir(logsDir, { recursive: true, mode: 0o700 });
 
   const filePath = localHostSystemdUnitPath();
-  await mkdir(path.dirname(filePath), { recursive: true });
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmp = filePath + '.tmp';
   await writeFile(tmp, content, { encoding: 'utf8', mode: 0o644 });
   const fd = await open(tmp, 'r');

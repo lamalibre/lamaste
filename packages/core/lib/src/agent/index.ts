@@ -67,6 +67,7 @@ export {
   isLinux,
   assertSupportedPlatform,
   detectArch,
+  TLS_HELPER_CACHE_DIR,
 } from './platform.js';
 
 // Agent registry
@@ -532,12 +533,17 @@ export {
   CURL_PEER_FAILED_VERIFICATION,
   ensurePanelCertificate,
   PanelCertificateError,
+  panelTrust,
   pinnedPanelCertificate,
   runWithPanelCurlTls,
+  runWithPanelTrust,
 } from './panel-curl-tls.js';
 export type {
   EnsurePanelCertificateDeps,
   PanelCurlTls,
   PanelPinSource,
+  PanelTrust,
   RunWithPanelCurlTlsDeps,
 } from './panel-curl-tls.js';
+export { agentTlsIdentity, panelJson, panelRequest, PanelHttpError } from './panel-request.js';
+export type { PanelAuthConfig, PanelRequest, PanelRequestDeps } from './panel-request.js';

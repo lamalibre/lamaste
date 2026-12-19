@@ -113,8 +113,23 @@ function requireCap(cap) {
  * install unsandboxed plugins, or touch the local plugin host.
  *
  * @param {import('fastify').FastifyRequest} request
+ * @param {import('./panel-api.js').PanelApiClient} panelApi
  * @param {import('fastify').FastifyReply} reply
  */
+/**
+ * Pass one panel call through: the panel's status and JSON body, as the
+ * panel answered them (an error stays an error for the caller).
+ *
+ * @param {import('./panel-api.js').PanelApiClient} panelApi
+ * @param {import('fastify').FastifyReply} reply
+ * @param {object} config - Agent config
+ * @param {{ method?: string, url: string, json?: unknown }} request
+ */
+async function forwardToPanel(panelApi, reply, config, request) {
+  const { status, body } = await panelApi.panelForwardJson(config, request);
+  return reply.code(status).send(body);
+}
+
 async function requireOwner(request, reply) {
   if (request.certRole === 'admin') return;
   if (request.certCapabilities === null) return; // Bearer token (owner)
@@ -273,17 +288,13 @@ export default async function routes(fastify, opts) {
       // Moderate tier — tunnel writes are management operations.
       config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
     },
-    async (request) => {
+    async (request, reply) => {
       const config = await getConfig();
-      return panelApi.curlAuthenticatedJson(config, [
-        '-X',
-        'POST',
-        '-H',
-        'Content-Type: application/json',
-        '-d',
-        JSON.stringify(request.body),
-        `${config.panelUrl}/api/tunnels`,
-      ]);
+      return forwardToPanel(panelApi, reply, config, {
+        method: 'POST',
+        url: `${config.panelUrl}/api/tunnels`,
+        json: request.body,
+      });
     },
   );
 
@@ -298,15 +309,11 @@ export default async function routes(fastify, opts) {
       const { id } = request.params;
       if (!UUID_RE.test(id)) return reply.code(400).send({ error: 'Invalid tunnel ID' });
       const config = await getConfig();
-      return panelApi.curlAuthenticatedJson(config, [
-        '-X',
-        'PATCH',
-        '-H',
-        'Content-Type: application/json',
-        '-d',
-        JSON.stringify(request.body),
-        `${config.panelUrl}/api/tunnels/${id}`,
-      ]);
+      return forwardToPanel(panelApi, reply, config, {
+        method: 'PATCH',
+        url: `${config.panelUrl}/api/tunnels/${id}`,
+        json: request.body,
+      });
     },
   );
 
@@ -321,11 +328,10 @@ export default async function routes(fastify, opts) {
       const { id } = request.params;
       if (!UUID_RE.test(id)) return reply.code(400).send({ error: 'Invalid tunnel ID' });
       const config = await getConfig();
-      return panelApi.curlAuthenticatedJson(config, [
-        '-X',
-        'DELETE',
-        `${config.panelUrl}/api/tunnels/${id}`,
-      ]);
+      return forwardToPanel(panelApi, reply, config, {
+        method: 'DELETE',
+        url: `${config.panelUrl}/api/tunnels/${id}`,
+      });
     },
   );
 
@@ -406,13 +412,12 @@ export default async function routes(fastify, opts) {
       preHandler: requireOwner,
       config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
     },
-    async () => {
+    async (_request, reply) => {
       const config = await getConfig();
-      return panelApi.curlAuthenticatedJson(config, [
-        '-X',
-        'POST',
-        `${config.panelUrl}/api/certs/mtls/rotate`,
-      ]);
+      return forwardToPanel(panelApi, reply, config, {
+        method: 'POST',
+        url: `${config.panelUrl}/api/certs/mtls/rotate`,
+      });
     },
   );
 
@@ -595,6 +600,7 @@ export default async function routes(fastify, opts) {
    * /api/health. If the restart cannot even be scheduled, the registry
    * change is rolled back with `rollback` so the running panel matches it.
    *
+   * @param {import('./panel-api.js').PanelApiClient} panelApi
    * @param {import('fastify').FastifyReply} reply
    * @param {import('fastify').FastifyBaseLogger} log
    * @param {string} plugin

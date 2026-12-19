@@ -254,7 +254,7 @@ WantedBy=timers.target
 // ---------------------------------------------------------------------------
 
 async function writeIfChanged(filePath: string, content: string, mode: number): Promise<boolean> {
-  await mkdir(path.dirname(filePath), { recursive: true });
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   let current: string | null = null;
   try {
     current = await readFile(filePath, 'utf-8');
@@ -279,7 +279,7 @@ async function writeIfChanged(filePath: string, content: string, mode: number): 
  * unchanged definition is not reloaded.
  */
 export async function installSyncService(label: string, program: AgentCliProgram): Promise<void> {
-  await mkdir(agentLogsDir(label), { recursive: true });
+  await mkdir(agentLogsDir(label), { recursive: true, mode: 0o700 });
   const { execa } = await import('execa');
 
   if (isDarwin()) {
