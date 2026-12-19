@@ -181,8 +181,14 @@ const CASES = [
     },
   },
   {
-    name: 'a connection closed before the handshake',
-    serve: () => tcpServer((socket) => socket.destroy()),
+    // Ended (FIN) once the ClientHello arrived; the socket stays open, so no reset follows.
+    name: 'a connection ended before the handshake',
+    serve: () => tcpServer((socket) => socket.once('data', () => socket.end())),
+  },
+  {
+    // Reset (RST) once the ClientHello arrived.
+    name: 'a connection reset before the handshake',
+    serve: () => tcpServer((socket) => socket.once('data', () => socket.resetAndDestroy())),
   },
   {
     name: 'a server that never answers',

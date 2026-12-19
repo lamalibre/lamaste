@@ -74,6 +74,7 @@ export const NODE_ERROR_CODES: Readonly<Record<string, string | null>> = {
   timeout: 'UND_ERR_CONNECT_TIMEOUT',
   'tls:protocol_version': 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION',
   'tls:io': 'ECONNRESET',
+  'tls:closed': 'ECONNRESET',
   'identity:key_mismatch': 'ERR_OSSL_X509_KEY_VALUES_MISMATCH',
   'identity:p12_password': null,
   'identity:p12_malformed': null,
