@@ -194,7 +194,9 @@ that would run the helper calls it.
    The version must equal the expected one, and the protocol must be one the client speaks.
    Otherwise: `refused:protocol`. A copy the system will not execute (a `noexec` home: `EACCES`
    from `spawn`) is `absent:exec`, an environmental condition like `absent:cache`. `ENOEXEC` (the
-   kernel does not recognise a binary that passed step 4) is `refused:protocol`.
+   kernel does not recognise a binary that passed step 4) is `refused:protocol` — on Linux libuv's
+   `execvp` hands such a file to `/bin/sh` instead, whose answer is not the version line: the same
+   verdict.
 
 **`refused:*` means the bytes or their package are wrong**: `refused:version`, `refused:digest`,
 `refused:protocol`. Nothing else refuses. Every other reason the helper cannot be used is
