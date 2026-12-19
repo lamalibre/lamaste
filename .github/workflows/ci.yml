@@ -302,6 +302,46 @@ jobs:
           npm test -w packages/sdks/tickets
           npm test -w packages/sdks/identity
 
+      # The probe reads OpenSSL's protocol trace, whose wording changed with
+      # OpenSSL 3.2 (Node 20 bundles 3.0, 22 and 24 now 3.5): every supported
+      # Node runs it, so a Node whose trace the probe misreads cannot pass.
+      # Node 22 (.nvmrc) ran above.
+      - name: Node 20
+        uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+      - name: The curl probe and the certificate-presenting calls, Node 20
+        run: |
+          node -p "'node ' + process.version + ', OpenSSL ' + process.versions.openssl"
+          (cd packages/core/lib && node --test test/curl-probe.test.js test/curl-invocations.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js)
+          (cd packages/server/cli && node --test test/panel-api.test.js test/plugin-settings.test.js)
+          (cd packages/agent/cli && node --test test/panel-tls.test.js)
+          (cd packages/provisioners/admin && node --test test/panel-tls.test.js)
+
+      - name: Node 24
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: The curl probe and the certificate-presenting calls, Node 24
+        run: |
+          node -p "'node ' + process.version + ', OpenSSL ' + process.versions.openssl"
+          (cd packages/core/lib && node --test test/curl-probe.test.js test/curl-invocations.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js)
+          (cd packages/server/cli && node --test test/panel-api.test.js test/plugin-settings.test.js)
+          (cd packages/agent/cli && node --test test/panel-tls.test.js)
+          (cd packages/provisioners/admin && node --test test/panel-tls.test.js)
+
+      - name: Node 26
+        uses: actions/setup-node@v5
+        with:
+          node-version: '26'
+      - name: The curl probe and the certificate-presenting calls, Node 26
+        run: |
+          node -p "'node ' + process.version + ', OpenSSL ' + process.versions.openssl"
+          (cd packages/core/lib && node --test test/curl-probe.test.js test/curl-invocations.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js)
+          (cd packages/server/cli && node --test test/panel-api.test.js test/plugin-settings.test.js)
+          (cd packages/agent/cli && node --test test/panel-tls.test.js)
+          (cd packages/provisioners/admin && node --test test/panel-tls.test.js)
+
   desktop-curl-tls:
     # The desktop's twin of the curl probe must agree with core's on the
     # shared cases (core/lib/test/fixtures/curl-probe-cases.json) and reach
