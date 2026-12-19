@@ -51,6 +51,8 @@ export default [
       'packages/core/docs/scripts/**/*.js',
       'packages/core/lib/test/**/*.js',
       'packages/tls/helper/test/**/*.js',
+      'packages/tls/client/test/**/*.js',
+      'packages/tls/client/scripts/**/*.mjs',
       'packages/*/*/vite.config.js',
       'scripts/**/*.js',
       'packages/tools/lamaste-rodeo/**/*.js',

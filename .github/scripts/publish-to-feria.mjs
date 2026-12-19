@@ -33,13 +33,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import {
-  MANIFEST,
-  VERSION_RE,
-  integrityOf,
-  releasePackages,
-  tarballManifest,
-} from './release-packages.mjs';
+import { VERSION_RE, publishOrder, readReleaseDir } from './release-packages.mjs';
 
 if (!process.env.FERIA_URL || !/^https?:\/\/[^/\s]+\/?$/.test(process.env.FERIA_URL)) {
   console.error(
@@ -115,48 +109,7 @@ function distTag(current) {
 
 // --- Check the release as a whole before publishing any of it ---------------
 
-const errors = [];
-const manifest = JSON.parse(readFileSync(path.join(dir, MANIFEST), 'utf8'));
-if (manifest.version !== version) {
-  console.log(`::error::${MANIFEST} is of ${manifest.version}, not ${version}`);
-  process.exit(1);
-}
-const expected = releasePackages();
-const listed = new Map((manifest.packages ?? []).map((p) => [p.name, p]));
-for (const { name, version: local, dir: pkgDir } of expected) {
-  if (local !== version) errors.push(`${name} (${pkgDir}) is at ${local}, not ${version}`);
-  if (!listed.has(name)) errors.push(`${name} is missing from ${MANIFEST}`);
-}
-for (const name of listed.keys()) {
-  if (!expected.some((p) => p.name === name))
-    errors.push(`${MANIFEST} lists ${name}, not a release package`);
-}
-const tarballs = new Map();
-for (const entry of listed.values()) {
-  if (entry.version !== version || path.basename(entry.file) !== entry.file) {
-    errors.push(`${MANIFEST} entry of ${entry.name} is malformed`);
-    continue;
-  }
-  let bytes;
-  try {
-    bytes = readFileSync(path.join(dir, entry.file));
-  } catch {
-    errors.push(`${entry.file} is missing`);
-    continue;
-  }
-  if (integrityOf(bytes) !== entry.integrity) {
-    errors.push(`${entry.file} does not match its integrity in ${MANIFEST}`);
-    continue;
-  }
-  const inside = tarballManifest(bytes);
-  if (inside.name !== entry.name || inside.version !== version) {
-    errors.push(
-      `${entry.file} carries ${inside.name}@${inside.version}, not ${entry.name}@${version}`,
-    );
-    continue;
-  }
-  tarballs.set(entry.name, bytes);
-}
+const { manifest, tarballs, errors } = readReleaseDir(dir, version);
 if (errors.length > 0) {
   for (const e of errors) console.log(`::error::${e}`);
   process.exit(1);
@@ -169,54 +122,69 @@ const publishrc = path.join(work, 'npmrc');
 writeFileSync(publishrc, `//${feriaHost}/:_authToken=${feriaToken}\n`, { mode: 0o600 });
 
 try {
-  for (const entry of listed.values()) {
-    const { name, integrity } = entry;
-    const feria = await packument(name);
-    const held = feria?.versions?.[version]?.dist?.integrity;
-    if (held === integrity) {
-      console.log(`= ${name}@${version} already on Feria`);
+  // The helper's platform packages, then its client, then the rest: a tier
+  // starts only when every package of the tiers before it is on Feria, so a
+  // client is never available without the helper packages it depends on.
+  let failedTier = null;
+  for (const { entry, tier } of publishOrder(manifest.packages)) {
+    if (failedTier !== null && tier > failedTier) {
+      errors.push(`${entry.name}@${version} not published: a package it may depend on was not`);
       continue;
     }
-    if (held !== undefined) {
-      errors.push(`${name}@${version} is on Feria with a different integrity — not replacing it`);
-      continue;
-    }
-    const tag = distTag(feria?.['dist-tags']?.latest);
-    if (dryRun) {
-      console.log(`~ ${name}@${version} would be published to Feria (tag ${tag})`);
-      continue;
-    }
-    // Absolute on purpose: npm reads a bare "dir/x.tgz" as a GitHub user/repo.
-    const file = path.join(work, entry.file);
-    writeFileSync(file, tarballs.get(name));
-    execFileSync(
-      'npm',
-      [
-        'publish',
-        file,
-        '--registry',
-        `${FERIA}/`,
-        '--userconfig',
-        publishrc,
-        '--tag',
-        tag,
-        '--access',
-        'public',
-        '--ignore-scripts',
-      ],
-      { stdio: ['ignore', 'ignore', 'inherit'] },
-    );
-    const after = await packument(name);
-    if (after?.versions?.[version]?.dist?.integrity !== integrity) {
-      errors.push(
-        `${name}@${version}: Feria does not report the release's integrity after publishing`,
-      );
-      continue;
-    }
-    console.log(`+ ${name}@${version} published to Feria (tag ${tag})`);
+    const failures = errors.length;
+    await publishOne(entry);
+    if (errors.length > failures) failedTier ??= tier;
   }
 } finally {
   rmSync(work, { recursive: true, force: true });
+}
+
+/** Publishes one package of the release, or records why it was not. */
+async function publishOne(entry) {
+  const { name, integrity } = entry;
+  const feria = await packument(name);
+  const held = feria?.versions?.[version]?.dist?.integrity;
+  if (held === integrity) {
+    console.log(`= ${name}@${version} already on Feria`);
+    return;
+  }
+  if (held !== undefined) {
+    errors.push(`${name}@${version} is on Feria with a different integrity — not replacing it`);
+    return;
+  }
+  const tag = distTag(feria?.['dist-tags']?.latest);
+  if (dryRun) {
+    console.log(`~ ${name}@${version} would be published to Feria (tag ${tag})`);
+    return;
+  }
+  // Absolute on purpose: npm reads a bare "dir/x.tgz" as a GitHub user/repo.
+  const file = path.join(work, entry.file);
+  writeFileSync(file, tarballs.get(name));
+  execFileSync(
+    'npm',
+    [
+      'publish',
+      file,
+      '--registry',
+      `${FERIA}/`,
+      '--userconfig',
+      publishrc,
+      '--tag',
+      tag,
+      '--access',
+      'public',
+      '--ignore-scripts',
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit'] },
+  );
+  const after = await packument(name);
+  if (after?.versions?.[version]?.dist?.integrity !== integrity) {
+    errors.push(
+      `${name}@${version}: Feria does not report the release's integrity after publishing`,
+    );
+    return;
+  }
+  console.log(`+ ${name}@${version} published to Feria (tag ${tag})`);
 }
 
 if (errors.length > 0) {

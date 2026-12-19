@@ -71,6 +71,167 @@ jobs:
           # here, not skip.
           LAMASTE_REQUIRE_UNIT_SANDBOX_TEST: '1'
 
+  # What release.yml does with the helper's binaries, before any tag: the
+  # release workflows pass actionlint; pack-release.mjs packs this checkout
+  # with stand-in binaries placed as the pack job places the built ones; and
+  # verify-release.mjs — the release job's check — accepts that release
+  # against the stand-ins' digests, and refuses one whose binary (and
+  # digests.json) was swapped after the build.
+  release-path:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: actionlint (pinned release, checksum verified) on the release workflows
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -sSfL -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -version
+          "$RUNNER_TEMP/actionlint" .github/workflows/release.yml .github/workflows/feria.yml
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Place stand-in binaries, as the release job places the verified ones
+        run: |
+          digests='{}'
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            file="$RUNNER_TEMP/lamaste-tls-$platform"
+            head -c 65536 /dev/urandom > "$file"
+            digest="$(sha256sum "$file" | cut -d' ' -f1)"
+            digests="$(jq -c --arg k "$platform" --arg v "$digest" '. + {($k): $v}' <<<"$digests")"
+            install -D -m 0755 "$file" "packages/tls/platforms/$platform/bin/lamaste-tls"
+          done
+          printf '%s\n' "$digests" > "$RUNNER_TEMP/tls-verified.json"
+
+      - name: Build all packages
+        run: npm run build
+
+      - name: Write digests.json
+        run: node packages/tls/client/scripts/digests.mjs write --require-all
+
+      - name: Pack the release, and verify it as the release job does
+        run: |
+          version="$(jq -r .version packages/tls/client/package.json)"
+          node .github/scripts/pack-release.mjs "$version" --out "$RUNNER_TEMP/packages"
+          node .github/scripts/verify-release.mjs "$version" \
+            --dir "$RUNNER_TEMP/packages" --tls-verified "$RUNNER_TEMP/tls-verified.json"
+          jq -r '.packages[].name' "$RUNNER_TEMP/packages/release-manifest.json" | head -5 > "$RUNNER_TEMP/first"
+          printf '%s\n' @lamalibre/lamaste-tls-darwin-arm64 @lamalibre/lamaste-tls-darwin-x64 \
+            @lamalibre/lamaste-tls-linux-arm64 @lamalibre/lamaste-tls-linux-x64 @lamalibre/lamaste-tls \
+            | diff - "$RUNNER_TEMP/first"
+
+      - name: A binary that is not the verified one is refused
+        run: |
+          version="$(jq -r .version packages/tls/client/package.json)"
+          head -c 65536 /dev/urandom > packages/tls/platforms/linux-x64/bin/lamaste-tls
+          node packages/tls/client/scripts/digests.mjs write --require-all
+          node .github/scripts/pack-release.mjs "$version" --out "$RUNNER_TEMP/packages-swapped"
+          if node .github/scripts/verify-release.mjs "$version" \
+            --dir "$RUNNER_TEMP/packages-swapped" --tls-verified "$RUNNER_TEMP/tls-verified.json" \
+            > "$RUNNER_TEMP/swapped.log"; then
+            echo "::error::verify-release accepted a binary that is not the one built"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/swapped.log"
+          grep -q 'digests.json linux-x64 is .*, not the verified' "$RUNNER_TEMP/swapped.log"
+          grep -q 'lamaste-tls-linux-x64 bin/lamaste-tls is .*, not the verified' "$RUNNER_TEMP/swapped.log"
+
+  # release.yml's path from the build matrix to the `digests` output, on
+  # stand-in binaries: four legs each upload a binary and its SHA-256, one
+  # job collects them with the same script, and a third asserts that all four
+  # values reached `needs.*.outputs` and match the artifacts.
+  digests-path-build:
+    strategy:
+      matrix:
+        platform: [darwin-arm64, darwin-x64, linux-arm64, linux-x64]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: A stand-in binary and its SHA-256, beside it
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tls-helper"
+          file="$RUNNER_TEMP/tls-helper/lamaste-tls-$PLATFORM"
+          head -c 4096 /dev/urandom > "$file"
+          shasum -a 256 "$file" | cut -d' ' -f1 > "$file.sha256"
+
+      - name: Upload the binary and its SHA-256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lamaste-tls-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/tls-helper/lamaste-tls-${{ matrix.platform }}
+            ${{ runner.temp }}/tls-helper/lamaste-tls-${{ matrix.platform }}.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  digests-path-collect:
+    needs: digests-path-build
+    runs-on: ubuntu-latest
+    outputs:
+      digests: ${{ steps.collect.outputs.digests }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lamaste-tls-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/tls-helper
+
+      - name: Collect the digests
+        id: collect
+        run: node .github/scripts/tls-helper-digests.mjs "$RUNNER_TEMP/tls-helper"
+
+  digests-path-check:
+    needs: digests-path-collect
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lamaste-tls-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/tls-helper
+
+      - name: All four digests reached this job, and they are the artifacts'
+        env:
+          DIGESTS: ${{ needs.digests-path-collect.outputs.digests }}
+        run: |
+          echo "$DIGESTS"
+          test "$(jq -r 'keys | join(" ")' <<<"$DIGESTS")" = "darwin-arm64 darwin-x64 linux-arm64 linux-x64"
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            want="$(jq -r --arg k "$platform" '.[$k] // ""' <<<"$DIGESTS")"
+            [[ "$want" =~ ^[0-9a-f]{64}$ ]]
+            test "$(sha256sum "$RUNNER_TEMP/tls-helper/lamaste-tls-$platform" | cut -d' ' -f1)" = "$want"
+          done
+          # Four distinct binaries: no leg's value stands for another's.
+          test "$(jq -r '[.[]] | unique | length' <<<"$DIGESTS")" = 4
+
   # Lamaste's clients verify the panel inside the TLS handshake, before they
   # present a client certificate. Which curl and OpenSSL a runner has decides
   # whether curl may be given the certificate at all (core `curl-probe.ts`
@@ -259,8 +420,12 @@ jobs:
       - name: Unit tests, release profile
         run: cargo test --release --locked
 
+      # At the client's version, as release CI builds it: the client refuses a
+      # helper whose --version names another.
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          LAMASTE_TLS_VERSION="$(jq -r .version ../client/package.json)" \
+            cargo build --release --locked --target ${{ matrix.target }}
 
       # `sandbox` must report what this kernel's Landlock ABI implies: `full`
       # from ABI 9 (Linux 7.1), `partial` from ABI 1, `none` without Landlock.
@@ -287,8 +452,9 @@ jobs:
           node-version-file: '.nvmrc'
           cache: 'npm'
 
+      # Without install scripts, as release CI's test job installs.
       - name: Build the core library (the curl probe's listener)
-        run: npm ci --no-audit --no-fund && npm run build -w packages/core/lib
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build -w packages/core/lib
         working-directory: .
 
       - name: Behaviour of the built binary
@@ -297,6 +463,32 @@ jobs:
         env:
           LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
           LAMASTE_TLS_KEYCHAIN_TEST: ${{ runner.os == 'macOS' && '1' || '' }}
+
+      # @lamalibre/lamaste-tls with the built binary in this platform's package
+      # (npm ci links only the package of this platform).
+      - name: Build the client, the binary in its platform package
+        run: |
+          node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
+          npm run build -w packages/tls/client
+          test -L "node_modules/@lamalibre/lamaste-tls-$(node -p 'process.platform + "-" + process.arch')"
+        working-directory: .
+        env:
+          LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
+
+      - name: The client through the binary, selection and integrity
+        run: npm run test:helper -w packages/tls/client
+        working-directory: .
+        env:
+          LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
+
+      # The root rule, a copy owned by another account and a noexec home.
+      - name: Selection and integrity as root (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo env "PATH=$PATH" "LAMASTE_TLS_HELPER=$PWD/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls" \
+            "LAMASTE_TLS_TEST_OPENSSL=$LAMASTE_TLS_TEST_OPENSSL" \
+            "$(command -v node)" --test --test-timeout=120000 packages/tls/client/test/root/root.test.js
+        working-directory: .
 
       # The P12 rule is the union of what every supported Node accepts: each
       # Node must still give the verdicts recorded in the manifest.
