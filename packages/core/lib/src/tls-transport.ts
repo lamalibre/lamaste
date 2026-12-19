@@ -13,7 +13,10 @@
  * A macOS keychain identity stays on curl by design until Lamaste's macOS binaries carry a
  * Developer ID (the keychain's access list pins an unsigned binary's code hash, which changes with
  * every release): curl, behind the probe, without a warning — but only once the helper is not
- * refused, so a tampered install fails the same way whatever the identity.
+ * refused, so a tampered install fails the same way whatever the identity. That curl is always
+ * {@link KEYCHAIN_CURL}, never the one on the PATH: the key is imported with an access list that
+ * admits only `/usr/bin/curl`, so another curl would meet a keychain prompt or a refusal. The probe
+ * and the call run that same path.
  *
  * The request is the same on both transports: method, headers and body given here, the body on
  * curl's stdin (never its arguments), the identity's password in a 0600 curl config file (never
@@ -159,11 +162,23 @@ export async function chooseTlsTransport(
   if (why === null) return { kind: 'helper', helper: verdict as VerifiedHelper };
   if (why.kind === 'refused') throw refusedError(why.verdict);
   if (why.kind === 'absent') warnOnce(why.reason, why.detail, options.warn);
-  // The curl on the PATH, used only once the probe has seen it verify inside the handshake.
-  const curl = await (options.verifyCurl ?? assertCurlVerifiesInHandshake)('curl', {
+  // The curl on the PATH — for a keychain identity, macOS's own — used only once the probe has
+  // seen it verify inside the handshake.
+  const curl = await (options.verifyCurl ?? assertCurlVerifiesInHandshake)(curlFor(why), {
     stateDir: options.stateDir,
   });
   return { kind: 'curl', curl, why };
+}
+
+/**
+ * The curl a keychain identity is presented through: macOS's own, the only program the key's
+ * access list admits without a prompt (`security import … -T /usr/bin/curl`).
+ */
+export const KEYCHAIN_CURL = '/usr/bin/curl';
+
+/** The curl a call that is not the helper's runs: {@link KEYCHAIN_CURL} for a keychain identity. */
+function curlFor(why: CurlReason): string {
+  return why.kind === 'keychain' ? KEYCHAIN_CURL : 'curl';
 }
 
 /**
@@ -202,6 +217,11 @@ export interface TlsTransportReport {
   readonly sandbox: HelperSandbox | { readonly error: string } | null;
   /** The curl on the PATH (or the one named), probed afresh. */
   readonly curl: CurlProbeResult;
+  /**
+   * {@link KEYCHAIN_CURL}, probed afresh, which a keychain identity's calls run (the same result
+   * as `curl` when that resolves to the same file).
+   */
+  readonly keychainCurl: CurlProbeResult;
   readonly p12: TlsTransportDecision;
   readonly keychain: TlsTransportDecision;
 }
@@ -209,7 +229,10 @@ export interface TlsTransportReport {
 export interface CheckTlsTransportsOptions {
   /** A directory only this user writes (0700), as the callers' `stateDir`. */
   readonly workDir: string;
-  /** The curl to probe, `curl` on the PATH by default (calls always use that one). */
+  /**
+   * The curl to probe, `curl` on the PATH by default (calls always use that one). A keychain
+   * identity's decision always probes {@link KEYCHAIN_CURL}.
+   */
   readonly curl?: string;
   /** Tests. */
   readonly locate?: () => Promise<HelperVerdict>;
@@ -236,9 +259,12 @@ export async function checkTlsTransports(
       sandbox = { error: err instanceof Error ? err.message : String(err) };
     }
   }
-  const curl = await (options.probe ?? probeCurl)(options.curl ?? 'curl', {
-    workDir: options.workDir,
-  });
+  const probe = options.probe ?? probeCurl;
+  const curl = await probe(options.curl ?? 'curl', { workDir: options.workDir });
+  const keychainCurl =
+    curl.curlPath === KEYCHAIN_CURL
+      ? curl
+      : await probe(KEYCHAIN_CURL, { workDir: options.workDir });
   const decide = (identity: TlsIdentity['kind']): TlsTransportDecision => {
     const why = transportFor(helper, identity, options.nodeVersion ?? process.versions.node);
     if (why === null) return { transport: 'helper' };
@@ -249,12 +275,20 @@ export async function checkTlsTransports(
         detail: `lamaste-tls is refused:${why.verdict.reason}: ${why.verdict.detail}`,
       };
     }
-    if (curl.refusal !== null) {
-      return { transport: 'none', reason: 'curl-refused', detail: curl.refusal };
+    const probed = why.kind === 'keychain' ? keychainCurl : curl;
+    if (probed.refusal !== null) {
+      return { transport: 'none', reason: 'curl-refused', detail: probed.refusal };
     }
     return { transport: 'curl', why };
   };
-  return { helper, sandbox, curl, p12: decide('p12'), keychain: decide('keychain') };
+  return {
+    helper,
+    sandbox,
+    curl,
+    keychainCurl,
+    p12: decide('p12'),
+    keychain: decide('keychain'),
+  };
 }
 
 /** How the server is verified. */

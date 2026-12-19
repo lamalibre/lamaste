@@ -1270,6 +1270,7 @@ export { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from './panel-tls.
 export {
   CURL_PEER_FAILED_VERIFICATION,
   CurlCallError,
+  KEYCHAIN_CURL,
   TLS_HELPER_ABSENT_WARNING,
   TLS_REQUEST_MAX_RESPONSE_BYTES,
   TLS_REQUEST_TIMEOUT_MS,

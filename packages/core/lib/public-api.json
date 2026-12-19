@@ -342,6 +342,7 @@
     "InvitationRevokeReason",
     "InvitationStatus",
     "InviterOverview",
+    "KEYCHAIN_CURL",
     "KeyedPromiseChainMutex",
     "LAMALIBRE_REGISTRY_CONFIG_KEY",
     "LAMALIBRE_REGISTRY_ENV",

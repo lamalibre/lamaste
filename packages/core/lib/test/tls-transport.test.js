@@ -19,6 +19,7 @@ import test from 'node:test';
 import { TlsHelperError } from '@lamalibre/lamaste-tls';
 import {
   CurlCallError,
+  KEYCHAIN_CURL,
   checkTlsTransports,
   chooseTlsTransport,
   curlCommand,
@@ -47,14 +48,16 @@ const VERIFIED = {
 };
 
 function selection(verdict, identity) {
-  const calls = { curl: 0, warnings: [] };
+  const calls = { curl: 0, curlNames: [], warnings: [] };
   const options = {
     identity,
     stateDir: '/nonexistent',
     locate: async () => verdict,
     verifyCurl: async (name) => {
       calls.curl += 1;
-      return { path: `/usr/bin/${name}`, command: (args) => curlCommand(`/usr/bin/${name}`, args) };
+      calls.curlNames.push(name);
+      const file = name.includes('/') ? name : `/usr/local/bin/${name}`;
+      return { path: file, command: (args) => curlCommand(file, args) };
     },
     warn: (message) => calls.warnings.push(message),
   };
@@ -180,7 +183,17 @@ test('a keychain identity takes curl without a warning while the helper is verif
     assert.deepEqual(transport.why, { kind: 'keychain' });
     assert.equal(calls.curl, 1);
     assert.deepEqual(calls.warnings, []);
+    // macOS's own curl, the one the key's access list admits — never the PATH's — probed and run.
+    assert.deepEqual(calls.curlNames, [KEYCHAIN_CURL]);
+    assert.equal(KEYCHAIN_CURL, '/usr/bin/curl');
+    assert.equal(transport.curl.path, '/usr/bin/curl');
+    assert.equal(transport.curl.command(['-V']).file, '/usr/bin/curl');
   }
+  // A P12 identity on the absent path takes the curl on the PATH.
+  resetTlsTransportWarnings();
+  const p12 = selection({ status: 'absent', reason: 'exec', detail: 'noexec' }, 'p12');
+  await p12.choose();
+  assert.deepEqual(p12.calls.curlNames, ['curl']);
 });
 
 // --- the request over curl ---------------------------------------------------------------
@@ -704,6 +717,39 @@ test('checkTlsTransports: what each identity would take, with no call made', asy
     detail: 'curl verifies too late',
   });
   assert.equal(noCurl.keychain.reason, 'curl-refused');
+
+  // The PATH's curl is another file than macOS's: the keychain decision probes /usr/bin/curl.
+  const probed = [];
+  const split = await checkTlsTransports({
+    workDir: '/state',
+    curl: '/opt/homebrew/bin/curl',
+    locate: async () => absent,
+    probe: async (curl, { workDir }) => {
+      probed.push(curl);
+      return {
+        curlPath: curl,
+        version: 'curl 8.0.0',
+        outcomes: [],
+        libraries: [],
+        problem: curl === KEYCHAIN_CURL ? 'not-in-handshake' : null,
+        refusal: curl === KEYCHAIN_CURL ? 'macOS curl verifies too late' : null,
+        workDir,
+      };
+    },
+    platform: 'darwin',
+    nodeVersion: '22.13.0',
+  });
+  assert.deepEqual(probed, ['/opt/homebrew/bin/curl', KEYCHAIN_CURL]);
+  assert.equal(split.curl.curlPath, '/opt/homebrew/bin/curl');
+  assert.equal(split.keychainCurl.curlPath, KEYCHAIN_CURL);
+  assert.equal(split.p12.transport, 'curl');
+  assert.deepEqual(split.keychain, {
+    transport: 'none',
+    reason: 'curl-refused',
+    detail: 'macOS curl verifies too late',
+  });
+  // The same file: probed once.
+  assert.equal(verified.keychainCurl, verified.curl);
 
   for (const reason of ['version', 'digest', 'protocol']) {
     const refused = await check({ status: 'refused', reason, detail: 'x' });
