@@ -100,6 +100,12 @@ export const TLS_CLIENT = '@lamalibre/lamaste-tls';
 /** The TLS helper's platform packages, by platform key. */
 export const TLS_PLATFORMS = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'];
 
+/** The relay installer, which carries the Linux helpers in its vendor/ (bundle-vendor). */
+export const RELAY_INSTALLER = '@lamalibre/create-lamaste';
+
+/** The helper platforms of a relay. */
+export const RELAY_TLS_PLATFORMS = ['linux-arm64', 'linux-x64'];
+
 /** The client or one of its platform packages: depended on at the exact release version. */
 export function isTlsPackage(name) {
   return name === TLS_CLIENT || name.startsWith(`${TLS_CLIENT}-`);
@@ -148,6 +154,8 @@ export function isWorkspaceDir(dir, workspaces) {
  * - the client's `package/digests.json` is byte for byte `digestsBytes`;
  * - each platform package carries exactly one file under `bin/`,
  *   `bin/lamaste-tls`, executable, whose SHA-256 is the verified one.
+ * - the relay installer, when packed, carries each relay platform's
+ *   `vendor/tls/<platform>/bin/lamaste-tls`, executable, the verified one.
  * @param {Map<string, Buffer>} tarballs by package name
  * @param {Buffer} digestsBytes
  * @param {Record<string, string>} verified platform key → SHA-256 hex
@@ -209,6 +217,29 @@ export function tlsReleaseErrors(tarballs, digestsBytes, verified) {
     const digest = createHash('sha256').update(bin[0].bytes).digest('hex');
     if (digest !== verified[key]) {
       errors.push(`${name} bin/lamaste-tls is ${digest}, not the verified ${verified[key]}`);
+    }
+  }
+  // The relay installer carries the Linux helpers, so lamaste-server has its own without a
+  // further download: each exactly the verified binary, executable.
+  const installer = tarballs.get(RELAY_INSTALLER);
+  if (installer !== undefined) {
+    const entries = tarballEntries(installer);
+    for (const key of RELAY_TLS_PLATFORMS) {
+      const inside = `vendor/tls/${key}/bin/lamaste-tls`;
+      const entry = entries.find((e) => e.path === `package/${inside}`);
+      if (entry === undefined || entry.type !== 'file') {
+        errors.push(`${RELAY_INSTALLER} carries no ${inside}`);
+        continue;
+      }
+      if ((entry.mode & 0o111) !== 0o111) {
+        errors.push(
+          `${RELAY_INSTALLER} ${inside} is mode ${entry.mode.toString(8)}, not executable`,
+        );
+      }
+      const digest = createHash('sha256').update(entry.bytes).digest('hex');
+      if (digest !== verified[key]) {
+        errors.push(`${RELAY_INSTALLER} ${inside} is ${digest}, not the verified ${verified[key]}`);
+      }
     }
   }
   return errors;

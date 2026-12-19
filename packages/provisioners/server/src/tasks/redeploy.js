@@ -34,6 +34,7 @@ import { deployServerdPackage } from './panel.js';
 import { lamalibreNpmEnv, lamalibreRegistry } from '../lib/registry.js';
 import { autheliaReady } from '@lamalibre/lamaste/server';
 import { checkUsersReload } from '../lib/users-reload-check.js';
+import { deployVendoredTlsHelper } from '../lib/tls-helper.js';
 
 const GATEKEEPER_UNIT = `/etc/systemd/system/${GATEKEEPER_SERVICE}.service`;
 
@@ -268,6 +269,13 @@ export function redeployTasks(ctx, task) {
           env: await lamalibreNpmEnv(),
         });
 
+        // The TLS helper the CLI presents the admin certificate through, as
+        // the full install places it (tasks/panel.js).
+        const helper = await deployVendoredTlsHelper(vendorDir, cliDest);
+        const helperLine = helper.placed
+          ? `TLS helper ${helper.detail}`
+          : `TLS helper not placed from this installer (${helper.detail}); \`lamaste-server tls-check\` shows the transport in use`;
+
         const serverBin = join(cliDest, 'bin', 'lamaste-server.js');
         await execa('chmod', ['+x', serverBin]);
         await execa('ln', ['-sf', serverBin, '/usr/local/bin/lamaste-server']);
@@ -281,7 +289,7 @@ export function redeployTasks(ctx, task) {
         ].join('\n');
         await writeFile(shimPath, shim, { mode: 0o755 });
 
-        subtask.output = 'lamaste-server CLI updated; lamaste-reset-admin shim refreshed';
+        subtask.output = `lamaste-server CLI updated; lamaste-reset-admin shim refreshed; ${helperLine}`;
       },
       rendererOptions: { persistentOutput: true },
     },

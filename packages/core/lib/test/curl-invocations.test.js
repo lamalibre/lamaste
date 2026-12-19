@@ -34,8 +34,6 @@ const BUILDERS = new Set([
 
 /** `file function` → literals there; none presents a client certificate. */
 const SITES = {
-  // `curl-check`'s default: the name the probe resolves and verifies.
-  'packages/server/cli/src/commands/curl-check.js runCurlCheck': 1,
   // The default binary handed to `assertCurlVerifiesInHandshake`.
   'packages/core/lib/src/agent/panel-curl-tls.ts verifiedAgentCurl': 1,
   'packages/core/lib/src/tls-transport.ts chooseTlsTransport': 2,
@@ -195,10 +193,12 @@ test("the calls that present a certificate run the verified curl, or core's tran
     'utf8',
   );
   assert.doesNotMatch(cloud, /auth_args\(/);
-  // The droplet's curl, as `lamaste-server curl-check` verified it, `-q` first.
+  // The cloud provisioner presents no certificate itself on the new server: its onboarding
+  // calls are `lamaste-server onboarding`, which goes through core's transport there.
   const provisioner = readFileSync(
     path.join(ROOT, 'packages/sdks/cloud/src/provisioner.ts'),
     'utf8',
   );
-  assert.match(provisioner, /`'\$\{curl\}' -q /);
+  assert.match(provisioner, /\['lamaste-server', '--json', 'onboarding'/);
+  assert.doesNotMatch(provisioner, /--cacert|--connect-to|-K "|cert-type=P12/);
 });

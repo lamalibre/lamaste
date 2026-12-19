@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertProductionBundle } from '../../../../scripts/assert-production-bundle.js';
 import { workspaceVersions, writePinnedManifest } from './pin-release.js';
+import { vendorTlsHelpers } from '../src/lib/tls-helper.js';
 
 const thisDir = dirname(fileURLToPath(import.meta.url));
 const packageRoot = join(thisDir, '..');
@@ -66,6 +67,11 @@ async function main() {
   await cp(join(serverCliSrc, 'bin'), join(serverCliDest, 'bin'), { recursive: true });
   await cp(join(serverCliSrc, 'src'), join(serverCliDest, 'src'), { recursive: true });
   console.error('Bundled vendor/server from lamaste-server CLI (package.json + bin/ + src/)');
+
+  // --- the lamaste-tls helper of each relay platform: the server CLI presents
+  // the admin certificate through it, and its platform package is only an
+  // optional dependency of the client, so the installer carries it. ---
+  await vendorTlsHelpers({ monorepoRoot, vendorDir, log: (line) => console.error(line) });
 
   // --- lamaste-server-ui: dist/ (pre-built assets) ---
   const clientDist = join(monorepoRoot, 'packages', 'server', 'ui', 'dist');

@@ -50,6 +50,10 @@ const TRANSPORTS = [{ name: 'curl', choose: CURL_ONLY, refusal: CURL_REFUSAL }];
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+  // CI's tls-helper job: the helper must be there, never silently curl alone.
+  if (process.env.LAMASTE_REQUIRE_HELPER_TRANSPORT === '1' && TRANSPORTS.length < 2) {
+    throw new Error('LAMASTE_REQUIRE_HELPER_TRANSPORT=1, but no verified lamaste-tls helper');
+  }
 }
 
 /** A transport that records the requests instead of making them. */

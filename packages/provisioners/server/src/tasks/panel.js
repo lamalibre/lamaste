@@ -12,6 +12,7 @@ import { generateCertHelpPage } from '../lib/cert-help-page.js';
 import { provisionRelayServices } from '../lib/relay-services.js';
 import { installSudoersFile, installSudoersWrappers } from '../lib/wrappers.js';
 import { lamalibreNpmEnv } from '../lib/registry.js';
+import { deployVendoredTlsHelper } from '../lib/tls-helper.js';
 
 /**
  * Deploy the panel server from vendor/ (this installer's own release, its
@@ -185,6 +186,14 @@ export function panelTasks(ctx, task) {
           );
         }
 
+        // The lamaste-tls helper the CLI presents the admin certificate
+        // through, from this installer: npm installs it only as an optional
+        // dependency, and goes on without it when it cannot.
+        const helper = await deployVendoredTlsHelper(vendorDir, cliDest);
+        const helperLine = helper.placed
+          ? `TLS helper ${helper.detail}`
+          : `TLS helper not placed from this installer (${helper.detail}); \`lamaste-server tls-check\` shows the transport in use`;
+
         const serverBin = join(cliDest, 'bin', 'lamaste-server.js');
         await execa('chmod', ['+x', serverBin]);
         await execa('ln', ['-sf', serverBin, '/usr/local/bin/lamaste-server']);
@@ -205,7 +214,7 @@ export function panelTasks(ctx, task) {
         ].join('\n');
         await writeFile(shimPath, shim, { mode: 0o755 });
 
-        subtask.output = 'lamaste-server CLI deployed; lamaste-reset-admin shim installed';
+        subtask.output = `lamaste-server CLI deployed; lamaste-reset-admin shim installed; ${helperLine}`;
       },
       rendererOptions: { persistentOutput: true },
     },

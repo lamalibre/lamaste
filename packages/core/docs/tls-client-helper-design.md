@@ -1065,6 +1065,30 @@ Each item is one reviewable pull request into `develop`, in order:
 6. **The relay side:** `lamaste-server`'s `panel-api.js` (`connect` to loopback, root rule),
    `create-lamaste-admin`, `create-lamaste`'s vendored helper, the cloud provisioner's remote
    calls through `lamaste-server`, and `lamaste-server tls-check`.
+
+   _Implemented._ `lamaste-server` presents the admin P12 through core's transport
+   (`panel-api.js` `sendPanelRequest`): `chooseTlsTransport` with a private request directory,
+   then `tlsRequest` to `https://<SAN address>:9292` dialled on `127.0.0.1` (`connectAddress`:
+   the helper connects there with the SAN address as the name it verifies; curl gets
+   `--connect-to … --noproxy '*'`, the ECDHE-only `curlCiphers`, `--proto =https`), verified
+   against the panel's certificate read from disk (`anchorsPem` + pin). The CLI runs as root, so
+   the root rule applies to the helper's cache. Transport failures keep their operator messages
+   (nothing listening, not the panel, a bad P12, a timeout). `create-lamaste-admin`
+   (`panel-tls.js` `openPanelCalls`) does the same for its three calls; a domain panel is verified
+   by the system trust store. `create-lamaste` vendors the two Linux helpers into `vendor/tls/`
+   (`bundle-vendor.js`, each checked against the client's `digests.json`) and, after installing
+   `lamaste-server`, places the one for its platform only when the installed client lists the
+   same digest (`lib/tls-helper.js`); the release check refuses a create-lamaste tarball without
+   both, executable and verified. The cloud provisioner no longer runs curl on the droplet: each
+   onboarding step is `lamaste-server --json onboarding status|domain|verify-dns|provision` over
+   SSH. `lamaste-server tls-check` (alias `curl-check`) prints the helper's install path, its
+   copy, digest, version and verdict, Landlock on Linux, the curl probe and the P12 decision.
+   Tests: server CLI `panel-api` (each transport, the helper refused, another address presented
+   nothing), `onboarding-tls-check`, admin `panel-tls`, create-lamaste `tls-helper`, the cloud
+   SDK's `onboarding-answer`, core `tls-transport` (`connectAddress`), the client's
+   `core-transport` (dialled on loopback, verified for the public address), the release check;
+   CI's `tls-helper` job runs the relay's tests on the genuine helper, and as root on Linux.
+
 7. **Docs and the CHANGELOG:** the security model, the operations guide (`tls-check`, each
    `absent` and `refused` reason with its remedy, npm/cli#4828), and the residual stated as what
    stays on curl or Node TLS (above).

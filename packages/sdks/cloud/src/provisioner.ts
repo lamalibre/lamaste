@@ -179,129 +179,79 @@ function createProvider(name: string, token: string): CloudProvider {
 // Remote onboarding helper — completes the full onboarding flow via SSH
 // ---------------------------------------------------------------------------
 
-/**
- * Run a curl command on the remote server via SSH and return the HTTP status + body.
- *
- * Uses curl's -w flag to append the HTTP status code as the last line of output.
- * Does NOT throw on HTTP errors — caller checks the status.
- */
-async function sshCurl(
-  ip: string,
-  keyPath: string,
-  knownHostsPath: string,
-  curl: string,
-  method: string,
-  path: string,
-  body?: string,
-  timeoutMs = 30_000,
-): Promise<{ status: string; body: string }> {
-  // Use nginx (port 9292) with the admin P12 cert for mTLS, on the droplet
-  // itself. curl verifies the panel inside the TLS handshake, before it
-  // presents the admin certificate: the panel's self-signed certificate
-  // (SAN `IP:<ip>`, made by the installer) is the only CA, reached on
-  // loopback with `--connect-to`, as `lamaste-server` does — never `-k`.
-  // The droplet's curl was checked to verify in the handshake
-  // (`assertRemoteCurlVerifiesInHandshake`) before the first call, and that
-  // binary — its absolute path — is the one run.
-  //
-  // Security: the P12 password MUST NOT appear in the curl argv on the remote
-  // host (it would be visible in `ps`). We write it into a curl config file
-  // (mode 0600) on the remote and pass it via `-K`. The config file is removed
-  // by a `trap ... EXIT` regardless of success or failure.
-  //
-  // The password is read from /etc/lamalibre/lamaste/pki/.p12-password (root-readable
-  // file already on the box) into the config file via output redirection;
-  // it is never substituted into an exec'd argv.
-  if (net.isIPv4(ip) === false) throw new CloudError(`Not an IPv4 address: ${ip}`);
-  // The binary `lamaste-server curl-check` verified, `-q` first so no
-  // .curlrc applies (as core `curlCommand` builds every local call).
-  if (!REMOTE_CURL_PATH_RE.test(curl)) throw new CloudError(`Not a curl path: ${curl}`);
-  const url = `https://${ip}:9292${path}`;
-  const buildBase = (extra = '') =>
-    `TMP=$(mktemp -t lamaste-curl-XXXXXX) || exit 1; ` +
-    `chmod 600 "$TMP"; ` +
-    `trap 'rm -f "$TMP"' EXIT HUP INT TERM; ` +
-    `printf 'cert-type=P12\\ncert=/etc/lamalibre/lamaste/pki/client.p12:%s\\n' ` +
-    `"$(cat /etc/lamalibre/lamaste/pki/.p12-password)" > "$TMP"; ` +
-    `${extra}` +
-    `'${curl}' -q -sS --max-time 15 --cacert /etc/lamalibre/lamaste/pki/self-signed.pem ` +
-    `--connect-to ${ip}:9292:127.0.0.1:9292 --noproxy '*' -K "$TMP" -w '\\n%{http_code}' -X ${method} `;
-
-  let cmd: string;
-  if (body) {
-    const b64 = Buffer.from(body).toString('base64');
-    // The body is base64-encoded and decoded on the remote shell; the body
-    // bytes are then piped to curl on stdin via `-d @-`.
-    cmd =
-      buildBase(`echo ${b64} | base64 -d | `) + `-H 'Content-Type: application/json' -d @- ${url}`;
-  } else {
-    cmd = buildBase() + url;
-  }
-
-  const { stdout } = await sshExec(ip, keyPath, cmd, timeoutMs, knownHostsPath);
-  const lines = stdout.trimEnd().split('\n');
-  const httpStatus = lines.pop() ?? '';
-  return { status: httpStatus, body: lines.join('\n') };
+/** The answer of one `lamaste-server onboarding … --json` run on the new server. */
+interface OnboardingAnswer {
+  /** The panel answered 2xx. */
+  readonly ok: boolean;
+  /** The panel's answer when `ok`. */
+  readonly answer: Record<string, unknown> | null;
+  /** Why not, when not `ok`: the panel's refusal, or why no call was made. */
+  readonly error: string;
 }
 
-/** An absolute path the remote shell takes literally inside single quotes. */
-const REMOTE_CURL_PATH_RE = /^\/[A-Za-z0-9._/+-]{1,255}$/;
+/** A value the remote shell takes literally: single-quoted, its own quotes escaped. */
+function shellWord(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 
-/** The last line of `lamaste-server curl-check --json`, or null when unreadable. */
-function parseCurlCheckReport(
-  stdout: string,
-): { ok?: unknown; refusal?: unknown; curl?: unknown } | null {
+/**
+ * The last line of `lamaste-server onboarding … --json` (`{ ok: true, answer }` or
+ * `{ ok: false, error }`), or a failure when it is unreadable. Exported for tests.
+ */
+export function parseOnboardingAnswer(stdout: string): OnboardingAnswer {
   try {
     const parsed: unknown = JSON.parse(stdout.trim().split('\n').pop() ?? '');
-    return typeof parsed === 'object' && parsed !== null
-      ? (parsed as { ok?: unknown; refusal?: unknown; curl?: unknown })
-      : null;
+    if (typeof parsed === 'object' && parsed !== null) {
+      const line = parsed as { ok?: unknown; answer?: unknown; error?: unknown };
+      if (line.ok === true) {
+        const answer =
+          typeof line.answer === 'object' && line.answer !== null
+            ? (line.answer as Record<string, unknown>)
+            : null;
+        return { ok: true, answer, error: '' };
+      }
+      if (line.ok === false && typeof line.error === 'string') {
+        return { ok: false, answer: null, error: line.error };
+      }
+    }
   } catch {
-    return null;
+    // Unreadable: below.
   }
+  return { ok: false, answer: null, error: 'lamaste-server onboarding gave no readable answer' };
 }
 
 /**
- * Refuse to give the droplet's curl the admin certificate unless it was seen
- * to verify the panel inside the TLS handshake: `lamaste-server curl-check`
- * on the server probes it (core `probeCurl`). Resolves with the absolute
- * path of the curl it verified, which every call then runs. Fails closed on
- * any answer it cannot read.
+ * One onboarding step on the new server, as `lamaste-server onboarding` makes it there: the
+ * panel reached on loopback with the admin certificate through Lamaste's own transport (the
+ * lamaste-tls helper this installer placed, else a curl its probe saw verify the panel inside
+ * the TLS handshake), verified against the panel's own certificate — never `-k`. Nothing secret
+ * crosses SSH: the CLI reads the admin certificate's password on the server. Does not throw for
+ * a refusal: the caller reads `ok`.
  */
-async function assertRemoteCurlVerifiesInHandshake(
+async function remoteOnboarding(
   ip: string,
   keyPath: string,
   knownHostsPath: string,
-): Promise<string> {
+  args: readonly string[],
+): Promise<OnboardingAnswer> {
+  if (net.isIPv4(ip) === false) throw new CloudError(`Not an IPv4 address: ${ip}`);
+  const command = ['lamaste-server', '--json', 'onboarding', ...args.map(shellWord)].join(' ');
   let stdout = '';
   try {
-    ({ stdout } = await sshExec(
-      ip,
-      keyPath,
-      'lamaste-server curl-check --json',
-      60_000,
-      knownHostsPath,
-    ));
+    ({ stdout } = await sshExec(ip, keyPath, command, 90_000, knownHostsPath));
   } catch (err) {
+    // A refusal exits 1 with its answer on stdout.
     const out = (err as { stdout?: unknown }).stdout;
-    if (typeof out !== 'string') {
-      throw new CloudError(
-        `On the new server: could not check its curl (${err instanceof Error ? err.message : String(err)})`,
-      );
+    if (typeof out !== 'string' || out.trim().length === 0) {
+      return {
+        ok: false,
+        answer: null,
+        error: `On the new server: lamaste-server onboarding failed (${err instanceof Error ? err.message : String(err)})`,
+      };
     }
     stdout = out;
   }
-  const report = parseCurlCheckReport(stdout);
-  if (
-    report?.ok === true &&
-    typeof report.curl === 'string' &&
-    REMOTE_CURL_PATH_RE.test(report.curl)
-  ) {
-    return report.curl;
-  }
-  throw new CloudError(
-    `On the new server: ${typeof report?.refusal === 'string' ? report.refusal : 'its curl could not be checked (lamaste-server curl-check gave no verdict)'}`,
-  );
+  return parseOnboardingAnswer(stdout);
 }
 
 /**
@@ -317,44 +267,22 @@ async function completeOnboarding(
   domain: string,
   email: string,
 ): Promise<void> {
-  const curl = await assertRemoteCurlVerifiesInHandshake(ip, keyPath, knownHostsPath);
+  const step = (args: readonly string[]) => remoteOnboarding(ip, keyPath, knownHostsPath, args);
+
   // Step 1: Set domain (FRESH → DOMAIN_SET)
-  const domainPayload = JSON.stringify({ domain, email });
-  const domainResult = await sshCurl(
-    ip,
-    keyPath,
-    knownHostsPath,
-    curl,
-    'POST',
-    '/api/onboarding/domain',
-    domainPayload,
-  );
-  if (!domainResult.status.startsWith('2')) {
-    throw new Error(`Domain setup returned HTTP ${domainResult.status}: ${domainResult.body}`);
+  const domainResult = await step(['domain', domain, '--email', email]);
+  if (!domainResult.ok) {
+    throw new Error(`Domain setup failed: ${domainResult.error}`);
   }
 
   // Step 2: Verify DNS — retry for up to 60 seconds (records may still be propagating)
   const dnsDeadline = Date.now() + 60_000;
   let dnsOk = false;
   while (Date.now() < dnsDeadline) {
-    const dnsResult = await sshCurl(
-      ip,
-      keyPath,
-      knownHostsPath,
-      curl,
-      'POST',
-      '/api/onboarding/verify-dns',
-    );
-    if (dnsResult.status.startsWith('2')) {
-      try {
-        const parsed = JSON.parse(dnsResult.body);
-        if (parsed.ok) {
-          dnsOk = true;
-          break;
-        }
-      } catch {
-        /* ignore parse errors */
-      }
+    const dnsResult = await step(['verify-dns']);
+    if (dnsResult.ok && dnsResult.answer?.['ok'] === true) {
+      dnsOk = true;
+      break;
     }
     await new Promise((resolve) => setTimeout(resolve, 5_000));
   }
@@ -363,40 +291,20 @@ async function completeOnboarding(
   }
 
   // Step 3: Trigger provisioning (DNS_READY → PROVISIONING → COMPLETED)
-  const provisionResult = await sshCurl(
-    ip,
-    keyPath,
-    knownHostsPath,
-    curl,
-    'POST',
-    '/api/onboarding/provision',
-  );
-  if (!provisionResult.status.startsWith('2')) {
-    throw new Error(
-      `Server provisioning returned HTTP ${provisionResult.status}: ${provisionResult.body}`,
-    );
+  const provisionResult = await step(['provision']);
+  if (!provisionResult.ok) {
+    throw new Error(`Server provisioning failed to start: ${provisionResult.error}`);
   }
 
   // Step 4: Wait for provisioning to complete (runs in background on the server)
   const provDeadline = Date.now() + 300_000; // 5 minutes
   while (Date.now() < provDeadline) {
-    const statusResult = await sshCurl(
-      ip,
-      keyPath,
-      knownHostsPath,
-      curl,
-      'GET',
-      '/api/onboarding/status',
-    );
-    if (statusResult.status.startsWith('2')) {
-      try {
-        const parsed = JSON.parse(statusResult.body);
-        if (parsed.status === 'COMPLETED') return;
-        if (parsed.error) {
-          throw new Error(`Server provisioning failed: ${parsed.error}`);
-        }
-      } catch (e: unknown) {
-        if (e instanceof Error && e.message.startsWith('Server provisioning failed')) throw e;
+    const statusResult = await step(['status']);
+    if (statusResult.ok) {
+      const status = statusResult.answer;
+      if (status?.['status'] === 'COMPLETED') return;
+      if (typeof status?.['error'] === 'string' && status['error'].length > 0) {
+        throw new Error(`Server provisioning failed: ${status['error']}`);
       }
     }
     await new Promise((resolve) => setTimeout(resolve, 5_000));

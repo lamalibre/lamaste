@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The relay's calls with the admin certificate go through Lamaste's TLS transport.** `lamaste-server` and `create-lamaste-admin` reach the panel through the lamaste-tls helper when it is installed and verified, else through a curl the probe saw verify the panel inside the TLS handshake; a refused helper refuses the call. `create-lamaste` carries the Linux helpers and places the one for the relay's platform beside `lamaste-server` when its digest matches. The cloud provisioner's onboarding calls on a new server run `lamaste-server onboarding` there instead of curl. `lamaste-server tls-check` reports the helper (install path, copy, digest, version, verdict, Landlock on Linux), the curl probe and which transport a call would take; `curl-check` stays as an alias, and its `--json` line no longer carries the curl report at the top level (`ok`, `curl`, `p12`).
+
 - **`lamaste-agentd` passes the panel's answer on for the routes it forwards.** Creating, changing and deleting a tunnel (`POST /api/tunnels`, `PATCH` and `DELETE /api/tunnels/:id`) and rotating the agent certificate (`POST /api/certificate/rotate`) answer with the panel's own status and error. Before, any refusal from the panel (curl `-f`, exit 22) reached the caller as a `500` carrying curl's message, so a tunnel that did not exist (`404`) or a subdomain already taken (`409`) could not be told from a failure of the daemon. A call that gets no answer from the panel is still a `500`. Test: agentd `panel-forward.test.js`.
 
 ### Fixed
