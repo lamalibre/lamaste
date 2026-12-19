@@ -953,6 +953,25 @@ what changes for a caller who opts into nothing, which is all of the following:
   match this release. Its digest is wrong, its version is wrong, or it will not answer its version.
   That is a damaged or tampered install of a Lamaste package, the class of fault 5.0.0 already
   refuses rather than runs (its curl probe). `tls-check` names it, and reinstalling fixes it.
+- **`lamaste-agentd`'s forwarded routes answer as the panel did.** Its tunnel routes
+  (`POST /api/tunnels`, `PATCH` and `DELETE /api/tunnels/:id`) and certificate rotation
+  (`POST /api/certificate/rotate`) now pass the panel's status and error on. Before, any refusal
+  from the panel (curl `-f`, exit 22) was a `500` carrying curl's message. A caller that treated
+  every failure as one kind still sees a failure; one that reads the status now sees the panel's
+  (`404`, `409`, …). A call that gets no answer from the panel is still a `500`.
+- **`lamaste-server curl-check` keeps 5.0's contract; `tls-check` is new.** The published 5.0
+  cloud provisioner runs `lamaste-server curl-check --json` on a new server and presents the
+  admin P12 through the curl it names when `ok === true && typeof curl === 'string'`. So under
+  `curl-check` the line is 5.0's in shape, key order and types — `ok`, `curl` (the probed path),
+  `version`, `problem` (a string or null), `refusal` (a message or null), `outcomes`,
+  `libraries` — and `ok` is true only when the probe accepts the curl **and the helper is not
+  refused**: nothing presents a certificate on a `refused:*` install, by any transport, so there
+  `ok` is false, the exit status 1, `problem` is `tls_helper_refused` and `refusal` names the
+  helper's refusal, and a 5.0 provisioner stops with that message. An absent helper changes
+  nothing: the curl's verdict decides. Only `tls-check` gives the new report, where `ok` means a
+  call with the admin P12 would be made (by the helper or by a probed curl) and `curl` is an
+  object; the two shapes are never mixed. Tests: server CLI `onboarding-tls-check` (the line for
+  a refused curl, a refused helper and an absent one, and the real program run as both).
 - **The dependency tree** gains `@lamalibre/lamaste-tls` and one optional platform package, from
   the same release and registry.
 - **New, and opt-in only:** `tlsClient: 'helper'` and `tls-check`. `curl-check` stays as an alias.
@@ -1059,6 +1078,32 @@ Each item is one reviewable pull request into `develop`, in order:
 6. **The relay side:** `lamaste-server`'s `panel-api.js` (`connect` to loopback, root rule),
    `create-lamaste-admin`, `create-lamaste`'s vendored helper, the cloud provisioner's remote
    calls through `lamaste-server`, and `lamaste-server tls-check`.
+
+   _Implemented._ `lamaste-server` presents the admin P12 through core's transport
+   (`panel-api.js` `sendPanelRequest`): `chooseTlsTransport` with a private request directory,
+   then `tlsRequest` to `https://<SAN address>:9292` dialled on `127.0.0.1` (`connectAddress`:
+   the helper connects there with the SAN address as the name it verifies; curl gets
+   `--connect-to … --noproxy '*'`, the ECDHE-only `curlCiphers`, `--proto =https`), verified
+   against the panel's certificate read from disk (`anchorsPem` + pin). The CLI runs as root, so
+   the root rule applies to the helper's cache. Transport failures keep their operator messages
+   (nothing listening, not the panel, a bad P12, a timeout). `create-lamaste-admin`
+   (`panel-tls.js` `openPanelCalls`) does the same for its three calls; a domain panel is verified
+   by the system trust store. `create-lamaste` vendors the two Linux helpers into `vendor/tls/`
+   (`bundle-vendor.js`, each checked against the client's `digests.json`) and, after installing
+   `lamaste-server`, places the one for its platform only when the installed client lists the
+   same digest (`lib/tls-helper.js`); the release check refuses a create-lamaste tarball without
+   both, executable and verified. The cloud provisioner no longer runs curl on the droplet: each
+   onboarding step is `lamaste-server --json onboarding status|domain|verify-dns|provision` over
+   SSH. `lamaste-server tls-check` prints the helper's install path, its
+   copy, digest, version and verdict, Landlock on Linux, the curl probe and the P12 decision;
+   `curl-check` keeps 5.0's `--json` line and verdict (_Versioning_). The vendored package
+   replaces npm's only when it is `@lamalibre/lamaste-tls-<platform>` at the installed client's
+   version. Tests: server CLI `panel-api` (each transport, the helper refused, another address presented
+   nothing), `onboarding-tls-check`, admin `panel-tls`, create-lamaste `tls-helper`, the cloud
+   SDK's `onboarding-answer`, core `tls-transport` (`connectAddress`), the client's
+   `core-transport` (dialled on loopback, verified for the public address), the release check;
+   CI's `tls-helper` job runs the relay's tests on the genuine helper, and as root on Linux.
+
 7. **Docs and the CHANGELOG:** the security model, the operations guide (`tls-check`, each
    `absent` and `refused` reason with its remedy, npm/cli#4828), and the residual stated as what
    stays on curl or Node TLS (above).

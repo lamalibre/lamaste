@@ -327,6 +327,37 @@ test('the helper’s packed bytes: the verified digests, the written digests.jso
   ]);
 });
 
+test('the relay installer carries the verified Linux helpers in its vendor/', () => {
+  const release = helperRelease();
+  const vendored = (overrides = {}) =>
+    tgz([
+      { path: 'package/package.json', bytes: Buffer.from('{"name":"@lamalibre/create-lamaste"}') },
+      ...['linux-arm64', 'linux-x64']
+        .filter((key) => overrides[key] !== null)
+        .map((key) => ({
+          path: `package/vendor/tls/${key}/bin/lamaste-tls`,
+          bytes: overrides[key]?.bytes ?? release.binaries[key],
+          mode: overrides[key]?.mode ?? 0o755,
+        })),
+    ]);
+  const check = (installer) => {
+    release.tarballs.set('@lamalibre/create-lamaste', installer);
+    return tlsReleaseErrors(release.tarballs, release.digestsBytes, release.digests);
+  };
+  assert.deepEqual(check(vendored()), []);
+  assert.deepEqual(check(vendored({ 'linux-arm64': null })), [
+    '@lamalibre/create-lamaste carries no vendor/tls/linux-arm64/bin/lamaste-tls',
+  ]);
+  const other = Buffer.from('another binary');
+  const otherDigest = createHash('sha256').update(other).digest('hex');
+  assert.deepEqual(check(vendored({ 'linux-x64': { bytes: other } })), [
+    `@lamalibre/create-lamaste vendor/tls/linux-x64/bin/lamaste-tls is ${otherDigest}, not the verified ${release.digests['linux-x64']}`,
+  ]);
+  assert.deepEqual(check(vendored({ 'linux-x64': { mode: 0o644 } })), [
+    '@lamalibre/create-lamaste vendor/tls/linux-x64/bin/lamaste-tls is mode 644, not executable',
+  ]);
+});
+
 /**
  * A repository of release packages (the core, the helper's client and its
  * four platform packages) and a packed release of it in `out`, as

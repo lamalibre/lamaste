@@ -410,21 +410,28 @@ export type TlsHelperCacheDir =
  * dropped when an older Lamaste left them so, and the chain up to `/` checked. The same code as
  * the locator's, for a caller that must do it where the locator cannot: a sandboxed service sees
  * the parents read-only (`ProtectSystem=strict` names only the copy's directory writable), so the
- * repair happens before its unit is written. Never throws: `unusable` says why the locator would
- * answer `absent:cache`.
+ * repair happens before its unit is written. `unusable` says why the locator would answer
+ * `absent:cache` (an account without a home included); anything else is a fault and is thrown.
  */
 export function prepareTlsHelperCacheDir(
   options: { readonly home?: string; readonly uid?: number } = {},
 ): TlsHelperCacheDir {
+  let home = options.home;
+  if (home === undefined) {
+    try {
+      home = userInfo().homedir;
+    } catch (error) {
+      return {
+        status: 'unusable',
+        detail: `this account has no home directory (${errnoOf(error) ?? 'error'})`,
+      };
+    }
+  }
   try {
-    const home = options.home ?? userInfo().homedir;
     return { status: 'ready', path: cacheDirectory(home, options.uid ?? process.getuid?.() ?? -1) };
   } catch (error) {
     if (error instanceof Unavailable) return { status: 'unusable', detail: error.verdict.detail };
-    return {
-      status: 'unusable',
-      detail: `this account has no home directory (${errnoOf(error) ?? 'error'})`,
-    };
+    throw error;
   }
 }
 

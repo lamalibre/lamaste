@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -86,11 +87,22 @@ test('a refused helper refuses the call, and no path reaches curl, a keychain id
   }
 });
 
-test('the deprecated curl paths refuse a refused helper too, before any curl runs', async () => {
+test('the deprecated curl paths refuse a refused helper before anything connects', async () => {
   // A curl on the PATH that leaves a mark if anything runs it — the probe included.
   const dir = mkdtempSync(path.join(tmpdir(), 'lamaste-deprecated-curl-'));
   const mark = path.join(dir, 'curl-ran');
   writeFileSync(path.join(dir, 'curl'), `#!/bin/sh\ntouch '${mark}'\nexit 1\n`, { mode: 0o755 });
+  // An IP panel with a pin and no stored certificate: panelTrust would fetch the certificate
+  // through the pin, anonymously. The listener counts every connection made to it.
+  let connections = 0;
+  const listener = net.createServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const url = `https://127.0.0.1:${listener.address().port}`;
+  const source = { panelServerPubkeySha256: `${'A'.repeat(43)}=` };
   const savedPath = process.env.PATH;
   process.env.PATH = `${dir}${path.delimiter}${savedPath}`;
   try {
@@ -102,15 +114,12 @@ test('the deprecated curl paths refuse a refused helper too, before any curl run
         assert.equal(err.reason, reason);
         return true;
       };
-      await assert.rejects(
-        authenticatedPanelCurlTls('https://panel.example.test', null, dir, { locate }),
-        isRefused,
-      );
+      await assert.rejects(authenticatedPanelCurlTls(url, source, dir, { locate }), isRefused);
       let ran = false;
       await assert.rejects(
         runWithPanelCurlTls(
-          'https://panel.example.test',
-          null,
+          url,
+          source,
           dir,
           async () => {
             ran = true;
@@ -122,8 +131,10 @@ test('the deprecated curl paths refuse a refused helper too, before any curl run
       assert.equal(ran, false, reason);
     }
     assert.equal(existsSync(mark), false, 'curl ran');
+    assert.equal(connections, 0, 'a connection was made to the panel');
   } finally {
     process.env.PATH = savedPath;
+    listener.close();
   }
 });
 
@@ -240,6 +251,13 @@ function certificates() {
   };
   leaf('server', '/CN=127.0.0.1', 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n');
   leaf('client', '/CN=agent:test', 'extendedKeyUsage=clientAuth\n');
+  // A panel at its IP address as lamaste-server reaches it: certified for a public address,
+  // listening on loopback.
+  leaf(
+    'public',
+    '/CN=203.0.113.10',
+    'subjectAltName=IP:203.0.113.10\nextendedKeyUsage=serverAuth\n',
+  );
   // A password curl's config quoting must carry: a quote, a backslash, a colon.
   const password = 'p"a\\s:s';
   openssl(
@@ -268,6 +286,7 @@ function certificates() {
     dir,
     ca: read('ca.pem'),
     server: { key: read('server.key'), cert: read('server.pem') },
+    public: { key: read('public.key'), cert: read('public.pem') },
     p12: { path: path.join(dir, 'client.p12'), password },
   };
 }
@@ -392,6 +411,55 @@ test('tlsRequest over curl: the identity from a config file, the body on stdin, 
       [],
       'config and CA files removed',
     );
+  } finally {
+    panel.server.close();
+  }
+});
+
+test('tlsRequest over curl: connectAddress dials loopback, verifies and names the URL host', async () => {
+  const certs = certificates();
+  const panel = await standIn({ ...certs, server: certs.public }, (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'tls-transport-state-'));
+  try {
+    const transport = await curlTransport();
+    const port = panel.server.address().port;
+    const identity = { kind: 'p12', ...certs.p12 };
+    const trust = { anchorsPem: certs.ca, pinSha256: panelKeyPinOf(certs.public.cert) };
+    const answer = await tlsRequest(
+      transport,
+      {
+        url: `https://203.0.113.10:${port}/api/z`,
+        connectAddress: '127.0.0.1',
+        curlCiphers: 'ECDHE+AESGCM:ECDHE+CHACHA20',
+        trust,
+        identity,
+      },
+      stateDir,
+    );
+    assert.equal(answer.status, 200);
+    assert.equal(panel.seen[0].headers.host, `203.0.113.10:${port}`);
+    assert.equal(panel.seen[0].client, 'agent:test');
+
+    // The certificate names 203.0.113.10, not the address dialled: refused, nothing presented.
+    await assert.rejects(
+      tlsRequest(transport, { url: `${panel.url}/api/z`, trust, identity }, stateDir),
+      (err) => err instanceof CurlCallError,
+    );
+    assert.equal(panel.seen.length, 1);
+
+    for (const bad of [{ connectAddress: 'localhost' }, { curlCiphers: 'ALL --cert x' }]) {
+      await assert.rejects(
+        tlsRequest(
+          transport,
+          { url: `https://203.0.113.10:${port}/`, trust, identity, ...bad },
+          stateDir,
+        ),
+        TypeError,
+      );
+    }
   } finally {
     panel.server.close();
   }

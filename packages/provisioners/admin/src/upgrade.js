@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { Listr } from 'listr2';
 import chalk from 'chalk';
 import { execa } from 'execa';
-import { fetchPanelKeyPin, panelNeedsPin, panelTlsArgs } from './panel-tls.js';
+import { fetchPanelKeyPin, openPanelCalls, panelNeedsPin } from './panel-tls.js';
 
 // ---------------------------------------------------------------------------
 // Branded identifiers — single source of truth for this package.
@@ -73,24 +73,6 @@ async function secureDelete(filePath) {
 }
 
 /**
- * Create a temporary curl config file for P12 authentication.
- * @param {string} p12Path
- * @param {string} p12Password
- * @returns {Promise<string>} Path to the config file
- */
-async function createCurlConfig(p12Path, p12Password) {
-  const suffix = crypto.randomBytes(8).toString('hex');
-  const adminTmp = join(homedir(), `.${ORG}`, `.${PROJECT}`, 'tmp', 'admin');
-  await mkdir(adminTmp, { recursive: true, mode: 0o700 });
-  const configPath = join(adminTmp, `curl-${suffix}.tmp`);
-  const escapedPath = p12Path.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const escapedPass = p12Password.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const content = `cert = "${escapedPath}:${escapedPass}"\ncert-type = "P12"\n`;
-  await writeFile(configPath, content, { flag: 'wx', mode: 0o600 });
-  return configPath;
-}
-
-/**
  * Core upgrade logic shared between interactive and JSON modes.
  *
  * @param {object} ctx - Must contain: panelUrl, p12Path, p12Password, outputP12Path;
@@ -121,51 +103,23 @@ async function runUpgradeSteps(ctx, onStep) {
     // Every call verifies the panel: what it answers is the admin
     // certificate and the CA the login keychain will trust.
     await mkdir(tmpDir, { recursive: true, mode: 0o700 });
-    // The panel's CA file is removed with the directory (`cleanup`).
-    const { args: tlsArgs, curl } = await panelTlsArgs(ctx.panelUrl, ctx.panelPin, tmpDir);
+    // curl's config and CA files, when curl is the transport, are removed
+    // with the directory (`cleanup`).
+    const panel = await openPanelCalls(ctx.panelUrl, ctx.panelPin, tmpDir);
+    const admin = { p12Path: ctx.p12Path, p12Password: ctx.p12Password };
 
     // Step 1: Verify panel connectivity
     onStep('verify-panel', 'running');
-    const configPath1 = await createCurlConfig(ctx.p12Path, ctx.p12Password);
-    try {
-      const { stdout } = await execaCurl(curl, [
-        '-K',
-        configPath1,
-        '-s',
-        '-f',
-        '--max-time',
-        '30',
-        ...tlsArgs,
-        `${ctx.panelUrl}/api/health`,
-      ]);
-      const health = JSON.parse(stdout);
-      onStep('verify-panel', 'complete', `Panel reachable (status: ${health.status || 'ok'})`);
-    } finally {
-      await unlink(configPath1).catch(() => {});
-    }
+    const health = await panel.json(admin, { path: '/api/health' });
+    onStep('verify-panel', 'complete', `Panel reachable (status: ${health?.status || 'ok'})`);
 
     // Step 2: Check admin auth mode
     onStep('check-auth-mode', 'running');
-    const configPath2 = await createCurlConfig(ctx.p12Path, ctx.p12Password);
-    try {
-      const { stdout } = await execaCurl(curl, [
-        '-K',
-        configPath2,
-        '-s',
-        '-f',
-        '--max-time',
-        '30',
-        ...tlsArgs,
-        `${ctx.panelUrl}/api/certs/admin/auth-mode`,
-      ]);
-      const data = JSON.parse(stdout);
-      if (data.adminAuthMode === 'hardware-bound') {
-        throw new Error('Admin is already using hardware-bound authentication.');
-      }
-      onStep('check-auth-mode', 'complete', `Current mode: ${data.adminAuthMode || 'p12'}`);
-    } finally {
-      await unlink(configPath2).catch(() => {});
+    const authMode = await panel.json(admin, { path: '/api/certs/admin/auth-mode' });
+    if (authMode?.adminAuthMode === 'hardware-bound') {
+      throw new Error('Admin is already using hardware-bound authentication.');
     }
+    onStep('check-auth-mode', 'complete', `Current mode: ${authMode?.adminAuthMode || 'p12'}`);
 
     // Step 3: Generate keypair and CSR
     onStep('generate-keypair', 'running');
@@ -187,38 +141,23 @@ async function runUpgradeSteps(ctx, onStep) {
 
     // Step 4: Upgrade admin certificate on panel (POINT OF NO RETURN)
     onStep('upgrade-cert', 'running');
-    const configPath3 = await createCurlConfig(ctx.p12Path, ctx.p12Password);
-    try {
-      const { stdout } = await execaCurl(curl, [
-        '-K',
-        configPath3,
-        '-s',
-        '-f',
-        '--max-time',
-        '60',
-        ...tlsArgs,
-        '-X',
-        'POST',
-        '-H',
-        'Content-Type: application/json',
-        '-d',
-        JSON.stringify({ csr: csrPem }),
-        `${ctx.panelUrl}/api/certs/admin/upgrade-to-hardware-bound`,
-      ]);
-      const result = JSON.parse(stdout);
-      if (!result.ok) {
-        throw new Error(result.error || 'Upgrade failed');
-      }
-      certPem = result.cert;
-      caCertPem = result.caCert;
-      onStep(
-        'upgrade-cert',
-        'complete',
-        `Certificate signed (serial: ${result.serial}, expires: ${result.expiresAt})`,
-      );
-    } finally {
-      await unlink(configPath3).catch(() => {});
+    // The CSR goes in the body, never in a process argument.
+    const result = await panel.json(admin, {
+      method: 'POST',
+      path: '/api/certs/admin/upgrade-to-hardware-bound',
+      json: { csr: csrPem },
+      timeoutMs: 60_000,
+    });
+    if (!result?.ok) {
+      throw new Error(result?.error || 'Upgrade failed');
     }
+    certPem = result.cert;
+    caCertPem = result.caCert;
+    onStep(
+      'upgrade-cert',
+      'complete',
+      `Certificate signed (serial: ${result.serial}, expires: ${result.expiresAt})`,
+    );
 
     // Write cert and CA to temp files for subsequent steps
     await writeFile(certPath, certPem, { mode: 0o600 });
@@ -632,16 +571,4 @@ export async function upgradeJson(options) {
     process.stdout.write(line + '\n');
     process.exit(1);
   }
-}
-
-/**
- * Run the verified curl (core `curlCommand`: its absolute path, `-q`
- * first, so no .curlrc applies) with `args`.
- *
- * @param {import('@lamalibre/lamaste').VerifiedCurl} curl
- * @param {string[]} args
- */
-function execaCurl(curl, args) {
-  const command = curl.command(args);
-  return execa(command.file, command.args);
 }

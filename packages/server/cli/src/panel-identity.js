@@ -14,9 +14,10 @@
  * - before connecting, it refuses when panel 2FA is on or the IP vhost is not
  *   enabled, since nginx then does not listen on 9292 (`assertPanelListener`);
  * - every request verifies the listener against exactly that certificate,
- *   read from disk as root (`readPanelIdentity`, curl `--cacert`), never
- *   `-k`. The TLS handshake fails before the CLI presents its client
- *   certificate or sends a byte of the request (see `buildPanelCurlRequest`).
+ *   read from disk as root (`readPanelIdentity`: the only anchor, and its
+ *   key's pin), never `-k`. The TLS handshake fails before the CLI presents
+ *   its client certificate or sends a byte of the request (see
+ *   `panelTlsRequest`).
  */
 
 import { X509Certificate, createHash } from 'node:crypto';
@@ -80,7 +81,7 @@ export function publicKeyPin(cert) {
  * it.
  *
  * @param {string} [certPath]
- * @returns {Promise<{ certPath: string, address: string, port: number, pin: string }>}
+ * @returns {Promise<{ certPath: string, certificate: string, address: string, port: number, pin: string }>}
  */
 export async function readPanelIdentity(certPath = PANEL_IP_CERT_PATH) {
   let st;
@@ -100,14 +101,17 @@ export async function readPanelIdentity(certPath = PANEL_IP_CERT_PATH) {
       `The panel's TLS certificate ${certPath} is writable by group or others; refusing to trust it`,
     );
   }
+  const bytes = await readFile(certPath);
   let cert;
   try {
-    cert = new X509Certificate(await readFile(certPath));
+    cert = new X509Certificate(bytes);
   } catch {
     throw new Error(`${certPath} does not hold a certificate`);
   }
   return {
     certPath,
+    // What the transport trusts, as read and checked here: never read again.
+    certificate: cert.toString(),
     address: certifiedAddress(cert),
     port: PANEL_IP_PORT,
     pin: publicKeyPin(cert),

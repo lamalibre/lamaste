@@ -39,7 +39,8 @@ import {
   printSettingsView,
   readStdinText,
 } from '../src/commands/plugin-settings.js';
-import { curlPanelRequest } from '../src/panel-api.js';
+import { sendPanelRequest } from '../src/panel-api.js';
+import { CURL_ONLY } from './transports.js';
 import { CURL_REFUSAL } from './curl-verdict.js';
 import { standInPanel } from './stand-in-panel.js';
 import { makeTlsFixtures } from './tls-fixtures.js';
@@ -785,7 +786,7 @@ test("configure: a secret read on stdin reaches the panel in the body, never on 
       ? { status: 200, body: JSON.stringify(view()) }
       : { status: 200, body: JSON.stringify(saved) },
   );
-  // curl's private config directories go into a temporary directory of this
+  // The requests' private directories go into a temporary directory of this
   // test's own: the test files run in parallel, and another one watches the
   // shared one for directories left behind.
   const sharedTmp = process.env.TMPDIR;
@@ -796,14 +797,18 @@ test("configure: a secret read on stdin reaches the panel in the body, never on 
     const read = parseSecretsJson(await readStdinText(stdin, 256 * 1024));
     assert.equal(read.ok, true);
     const request = (method, path, body) =>
-      curlPanelRequest({
-        identity: panel.identity,
-        method,
-        path,
-        body,
-        p12Path: tls.p12Path,
-        p12Password: P12_PASSWORD,
-      });
+      // Over curl, whose refusal (CURL_REFUSAL) this test expects when it has one.
+      sendPanelRequest(
+        {
+          identity: panel.identity,
+          method,
+          path,
+          body,
+          p12Path: tls.p12Path,
+          p12Password: P12_PASSWORD,
+        },
+        { choose: CURL_ONLY },
+      );
 
     const configure = () =>
       configureWithFlags(

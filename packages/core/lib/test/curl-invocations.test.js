@@ -34,8 +34,6 @@ const BUILDERS = new Set([
 
 /** `file function` → literals there; none presents a client certificate. */
 const SITES = {
-  // `curl-check`'s default: the name the probe resolves and verifies.
-  'packages/server/cli/src/commands/curl-check.js runCurlCheck': 1,
   // The default binary handed to `assertCurlVerifiesInHandshake`.
   'packages/core/lib/src/agent/panel-curl-tls.ts verifiedAgentCurl': 1,
   'packages/core/lib/src/tls-transport.ts chooseTlsTransport': 2,
@@ -143,11 +141,7 @@ test('a curl literal is found however it is spelled or used, by its function', (
 
 test("the calls that present a certificate run the verified curl, or core's transport", () => {
   // The callers that run curl themselves execute exactly the probed binary.
-  const curlCallers = [
-    'packages/core/lib/src/tls-transport.ts',
-    'packages/server/cli/src/panel-api.js',
-    'packages/provisioners/admin/src/upgrade.js',
-  ];
+  const curlCallers = ['packages/core/lib/src/tls-transport.ts'];
   for (const file of curlCallers) {
     const text = readFileSync(path.join(ROOT, file), 'utf8');
     assert.match(text, /curl\.command\(/, file);
@@ -168,6 +162,24 @@ test("the calls that present a certificate run the verified curl, or core's tran
       file,
     );
   }
+  // The relay's lamaste-server and create-lamaste-admin present the admin certificate only
+  // through core's transport too: `tlsRequest` over `chooseTlsTransport`.
+  const adminTransportCallers = [
+    ['packages/server/cli/src/panel-api.js', 'packages/server/cli/src/panel-api.js'],
+    ['packages/provisioners/admin/src/upgrade.js', 'packages/provisioners/admin/src/panel-tls.js'],
+  ];
+  for (const [caller, transport] of adminTransportCallers) {
+    const text = readFileSync(path.join(ROOT, transport), 'utf8');
+    assert.match(text, /\bchooseTlsTransport\(/, transport);
+    assert.match(text, /\btlsRequest\b/, transport);
+    for (const file of new Set([caller, transport])) {
+      assert.doesNotMatch(
+        readFileSync(path.join(ROOT, file), 'utf8'),
+        /curl\.command\(|assertCurlVerifiesInHandshake|\bexeca\(\s*['"]curl/,
+        file,
+      );
+    }
+  }
   const api = readFileSync(
     path.join(ROOT, 'packages/clients/desktop/src-tauri/src/api.rs'),
     'utf8',
@@ -181,10 +193,12 @@ test("the calls that present a certificate run the verified curl, or core's tran
     'utf8',
   );
   assert.doesNotMatch(cloud, /auth_args\(/);
-  // The droplet's curl, as `lamaste-server curl-check` verified it, `-q` first.
+  // The cloud provisioner presents no certificate itself on the new server: its onboarding
+  // calls are `lamaste-server onboarding`, which goes through core's transport there.
   const provisioner = readFileSync(
     path.join(ROOT, 'packages/sdks/cloud/src/provisioner.ts'),
     'utf8',
   );
-  assert.match(provisioner, /`'\$\{curl\}' -q /);
+  assert.match(provisioner, /\['lamaste-server', '--json', 'onboarding'/);
+  assert.doesNotMatch(provisioner, /--cacert|--connect-to|-K "|cert-type=P12/);
 });

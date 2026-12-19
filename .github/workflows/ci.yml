@@ -535,6 +535,26 @@ jobs:
           LAMASTE_REQUIRE_UNIT_SANDBOX_TEST: '1'
           LAMASTE_REQUIRE_UNIT_SANDBOX_HELPER: '1'
 
+      # The relay's calls with the admin certificate on this binary:
+      # lamaste-server (the panel on loopback, verified for its public
+      # address) and create-lamaste-admin, each also over curl.
+      - name: lamaste-server and create-lamaste-admin through the helper
+        run: |
+          node --test --test-timeout=120000 packages/server/cli/test/panel-api.test.js
+          node --test --test-timeout=120000 packages/provisioners/admin/test/panel-tls.test.js
+        working-directory: .
+        env:
+          LAMASTE_REQUIRE_HELPER_TRANSPORT: '1'
+
+      # lamaste-server runs as root on a relay: the helper's cache is root's,
+      # and every directory above it must be root's.
+      - name: lamaste-server through the helper as root (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo env "PATH=$PATH" LAMASTE_REQUIRE_HELPER_TRANSPORT=1 \
+            "$(command -v node)" --test --test-timeout=120000 test/panel-api.test.js
+        working-directory: packages/server/cli
+
       # The root rule, a copy owned by another account and a noexec home.
       - name: Selection and integrity as root (Linux)
         if: runner.os == 'Linux'
