@@ -31,36 +31,70 @@ enum Kind {
 
 pub fn load(label: &str) -> Result<Arc<CertifiedKey>, Failure> {
     let not_found = Failure::because(Code::Identity, "keychain_not_found");
-    let identity = find_identity(label).ok_or(not_found)?;
+    let identity = match find_identities(label).as_slice() {
+        [] => return Err(not_found),
+        [one] => one.clone(),
+        _ => return Err(Failure::because(Code::Identity, "keychain_ambiguous")),
+    };
     let certificate = identity.certificate().map_err(|_| not_found)?.to_der();
     let key = identity.private_key().map_err(|_| not_found)?;
+    if !carries_key(&certificate, &key) {
+        return Err(Failure::because(Code::Identity, "key_mismatch"));
+    }
     let kind = key_kind(&certificate).ok_or(Failure::because(Code::Identity, "bad_key"))?;
     let signing: Arc<dyn SigningKey> = Arc::new(KeychainKey { key, kind });
     Ok(Arc::new(CertifiedKey::new(vec![CertificateDer::from(certificate)], signing)))
 }
 
-/// The identity whose private key is labelled exactly `label`: the name the P12 carried when it was
-/// imported (`security import`, `-name`), which is what Lamaste's own callers give. An identity's
-/// own attributes are its certificate's, whose label is its subject, and the keychain applies no
-/// label filter to an identity query at all; so the key is found by its label, and the identity
-/// by its certificate's public-key hash (`pkhh`), which equals the key's `klbl`.
-fn find_identity(label: &str) -> Option<SecIdentity> {
-    let keys = search(ItemClass::key(), Some(label))?;
+/// The identities whose private key is labelled exactly `label`: the name the P12 carried when it
+/// was imported (`security import`, `-name`), which is what Lamaste's own callers give. An
+/// identity's own attributes are its certificate's, whose label is its subject, and the keychain
+/// applies no label filter to an identity query at all; so the keys are found by their label, and
+/// the identities by their certificate's public-key hash (`pkhh`), which equals a key's `klbl`.
+/// More than one (a label on keys of different certificates, or one key with several
+/// certificates, an old one kept beside its renewal) is ambiguous, and the caller refuses it
+/// rather than pick one.
+fn find_identities(label: &str) -> Vec<SecIdentity> {
+    let Some(keys) = search(ItemClass::key(), Some(label)) else { return Vec::new() };
     let hashes: Vec<CFData> = keys
         .iter()
         .filter(|attributes| string(attributes, unsafe { kSecAttrLabel }).is_some_and(|l| l == label))
         .filter_map(|attributes| data(attributes, unsafe { kSecAttrApplicationLabel }))
         .collect();
     if hashes.is_empty() {
-        return None;
+        return Vec::new();
     }
-    search(ItemClass::identity(), None)?.iter().find_map(|attributes| {
-        let hash = data(attributes, unsafe { kSecAttrPublicKeyHash })?;
-        if !hashes.iter().any(|h| h.bytes() == hash.bytes()) {
-            return None;
-        }
-        value(attributes, unsafe { kSecValueRef })?.downcast::<SecIdentity>()
-    })
+    let Some(identities) = search(ItemClass::identity(), None) else { return Vec::new() };
+    identities
+        .iter()
+        .filter_map(|attributes| {
+            let hash = data(attributes, unsafe { kSecAttrPublicKeyHash })?;
+            if !hashes.iter().any(|h| h.bytes() == hash.bytes()) {
+                return None;
+            }
+            value(attributes, unsafe { kSecValueRef })?.downcast::<SecIdentity>()
+        })
+        .collect()
+}
+
+/// Whether the certificate's public key is the private key's, as the PEM and P12 paths check:
+/// the SPKI's BIT STRING (an EC point, or an RSAPublicKey) against the key's own public half in
+/// the keychain's external representation, which is that same encoding.
+fn carries_key(certificate: &[u8], key: &SecKey) -> bool {
+    let Some(public) = key.public_key().and_then(|k| k.external_representation()) else { return false };
+    spki_key_bits(certificate).is_some_and(|bits| bits == public.bytes())
+}
+
+fn spki_key_bits(certificate: &[u8]) -> Option<&[u8]> {
+    let info = cert::parse(certificate).ok()?;
+    let spki = asn1::parse_one(info.spki).ok()?;
+    let mut parts = spki.children();
+    parts.element().ok()?;
+    let bits = parts.element().ok()?.expect(asn1::TAG_BIT_STRING).ok()?;
+    match bits.body {
+        [0, key @ ..] if !key.is_empty() => Some(key),
+        _ => None,
+    }
 }
 
 /// Every item of `class` (with `label`, when given), each as its attributes and reference.

@@ -16,7 +16,7 @@ import { OPENSSL, Pki, frame, listen, runHelper, scratch } from './support.js';
 const enabled = process.platform === 'darwin' && process.env.LAMASTE_TLS_KEYCHAIN_TEST === '1';
 
 test(
-  'a keychain identity signs the handshake; a missing label is identity',
+  'a keychain identity signs the handshake; a missing or ambiguous label is identity',
   { skip: !enabled && 'macOS with LAMASTE_TLS_KEYCHAIN_TEST=1 only' },
   async (t) => {
     const pki = new Pki();
@@ -124,8 +124,78 @@ test(
         other,
       );
     }
+
+    const attempt = (name) =>
+      runHelper(
+        frame({
+          port,
+          serverName: 'panel.test',
+          anchors: [root.cert],
+          identity: { kind: 'keychain', label: name },
+        }),
+      );
+    const ambiguous = { v: 1, ok: false, code: 'identity', reason: 'keychain_ambiguous' };
+
+    // Two identities, each its own key, under one label: neither is picked.
+    const twice = `${label} twice`;
+    for (const name of ['first', 'second']) {
+      pki.issue(clients, name, {});
+      const file = path.join(dir, `${name}.p12`);
+      exportP12(pki.file(`${name}.pem`), pki.file(`${name}.key`), twice, file, p12Password);
+      security('import', file, '-k', keychain, '-x', '-A', '-P', p12Password);
+    }
+    assert.deepEqual((await attempt(twice)).status, ambiguous);
+
+    // One key with a second certificate (a renewal kept beside the old one): the label now names
+    // two identities.
+    execFileSync(
+      OPENSSL,
+      [
+        'x509',
+        '-req',
+        '-in',
+        'agent.csr',
+        '-CA',
+        'clients.pem',
+        '-CAkey',
+        'clients.key',
+        '-set_serial',
+        '99',
+        '-days',
+        '30',
+        '-sha256',
+        '-out',
+        'agent-renewed.pem',
+      ],
+      { cwd: pki.dir, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    security('import', pki.file('agent-renewed.pem'), '-k', keychain);
+    assert.deepEqual((await attempt(label)).status, ambiguous);
   },
 );
+
+function exportP12(cert, key, name, out, password) {
+  execFileSync(OPENSSL, [
+    'pkcs12',
+    '-export',
+    '-keypbe',
+    'PBE-SHA1-3DES',
+    '-certpbe',
+    'PBE-SHA1-3DES',
+    '-macalg',
+    'sha1',
+    '-in',
+    cert,
+    '-inkey',
+    key,
+    '-name',
+    name,
+    '-out',
+    out,
+    '-passout',
+    `pass:${password}`,
+  ]);
+}
 
 test(
   'a P12 macOS writes (security export): the helper accepts it exactly when Node does',
