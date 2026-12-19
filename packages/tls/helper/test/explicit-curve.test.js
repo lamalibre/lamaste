@@ -10,6 +10,7 @@ import { OPENSSL, Pki, frame, listen, runHelper } from './support.js';
 const require = createRequire(import.meta.url);
 const {
   CASES,
+  EXPLICIT_CLIENT_REFUSAL,
   SERVER_NAME,
   makeChain,
   nodeVerdict,
@@ -58,7 +59,7 @@ for (const testCase of CASES) {
       assert.equal(result.status?.ok, false, JSON.stringify(result.status));
       assert.ok(['untrusted', 'tls'].includes(result.status.code), JSON.stringify(result.status));
       assert.equal(presented, false, 'a client certificate was presented');
-      assert.notEqual(node, 'ok', `Node's client accepted it: ${node}`);
+      assert.match(node, EXPLICIT_CLIENT_REFUSAL, `Node's client did not refuse it: ${node}`);
     }
   });
 }

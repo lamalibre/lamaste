@@ -103,7 +103,12 @@ function makeChain(testCase, openssl = opensslPath()) {
   }
 }
 
-/** Whether Node's client accepts the chain: `'ok'`, or the error's code. */
+/**
+ * Whether Node's client accepts the chain: `'ok'`, or the error's code and message. A refusal of
+ * explicit parameters is the client's own chain verification
+ * (`X509_V_ERR_EC_KEY_EXPLICIT_PARAMS`, whose reason `EXPLICIT_CLIENT_REFUSAL` matches); a
+ * server that could not sign would end the handshake with an alert or a reset instead.
+ */
 function nodeVerdict(chain) {
   return new Promise((resolve) => {
     let server;
@@ -132,13 +137,22 @@ function nodeVerdict(chain) {
       );
       client.on('error', (error) => {
         server.close();
-        resolve(error.code || error.message);
+        resolve(`${error.code}: ${error.message}`);
       });
     });
   });
 }
 
-module.exports = { CASES, SERVER_NAME, makeChain, nodeVerdict, opensslPath };
+const EXPLICIT_CLIENT_REFUSAL = /: Certificate public key has explicit ECC parameters$/;
+
+module.exports = {
+  CASES,
+  EXPLICIT_CLIENT_REFUSAL,
+  SERVER_NAME,
+  makeChain,
+  nodeVerdict,
+  opensslPath,
+};
 
 if (require.main === module && process.argv[2] === 'check') {
   (async () => {
@@ -147,7 +161,7 @@ if (require.main === module && process.argv[2] === 'check') {
     for (const testCase of CASES) {
       const verdict = await nodeVerdict(makeChain(testCase, openssl));
       const named = !testCase.root && !testCase.leaf;
-      const pass = named ? verdict === 'ok' : verdict !== 'ok';
+      const pass = named ? verdict === 'ok' : EXPLICIT_CLIENT_REFUSAL.test(verdict);
       console.log(`${process.version} ${testCase.name}: ${verdict}${pass ? '' : ' (unexpected)'}`);
       if (!pass) failed = true;
     }
