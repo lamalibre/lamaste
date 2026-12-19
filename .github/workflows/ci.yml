@@ -279,7 +279,7 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Build the core library and the SDKs
-        run: npm run build -w packages/core/lib -w packages/sdks/tickets -w packages/sdks/identity
+        run: npm run build -w packages/core/lib -w packages/tls/client -w packages/sdks/tickets -w packages/sdks/identity
 
       - name: Core (the curl probe, the certificate-presenting calls, fetching a panel certificate through its pin, the Node canary)
         run: node --test test/curl-probe.test.js test/curl-invocations.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js
@@ -505,17 +505,17 @@ jobs:
           LAMASTE_TLS_KEYCHAIN_TEST: ${{ runner.os == 'macOS' && '1' || '' }}
 
       # @lamalibre/lamaste-tls with the built binary in this platform's package
-      # (npm ci links only the package of this platform).
+      # (npm ci links only the package of this platform), and the SDKs on it.
       - name: Build the client, the binary in its platform package
         run: |
           node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
-          npm run build -w packages/tls/client
+          npm run build -w packages/tls/client -w packages/sdks/tickets -w packages/sdks/identity
           test -L "node_modules/@lamalibre/lamaste-tls-$(node -p 'process.platform + "-" + process.arch')"
         working-directory: .
         env:
           LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
 
-      - name: The client through the binary, selection and integrity
+      - name: The client through the binary, selection and integrity, the SDKs' dispatchers
         run: npm run test:helper -w packages/tls/client
         working-directory: .
         env:
@@ -534,12 +534,20 @@ jobs:
       # Node must still give the verdicts recorded in the manifest.
       # And that Node's client refuses explicit-parameter EC chains, as the
       # helper does.
+      # And on each Node the SDKs' dispatchers give its client's err.code on the
+      # helper (node-errors) and choose their client as documented (sdks);
+      # Node 22 ran both in test:helper above.
       - name: P12 verdicts, Node 20
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '20'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
+      - name: The SDKs' error codes and dispatchers, Node 20
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+        working-directory: packages/tls/client
+        env:
+          LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
       - name: P12 verdicts, Node 22
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -552,12 +560,22 @@ jobs:
           node-version: '24'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
+      - name: The SDKs' error codes and dispatchers, Node 24
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+        working-directory: packages/tls/client
+        env:
+          LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
       - name: P12 verdicts, Node 26
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '26'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
+      - name: The SDKs' error codes and dispatchers, Node 26
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+        working-directory: packages/tls/client
+        env:
+          LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
 
   # The helper's dependencies (licences, advisories, sources, no C TLS
   # library) and a short fuzz run of every parser it feeds untrusted bytes.

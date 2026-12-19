@@ -22,7 +22,8 @@ export { TicketHttpError } from './types.js';
 
 // Dispatcher factory
 export { createTicketDispatcher } from './client.js';
-export type { CreateTicketDispatcherOptions } from './client.js';
+export type { CreateTicketDispatcherOptions, TicketDispatcher } from './client.js';
+export { TlsHelperError, type TlsClientMode } from '@lamalibre/lamaste-tls';
 
 // Client
 export { TicketClient } from './client.js';
@@ -34,4 +35,4 @@ export type { SessionState, TicketSessionManagerOptions } from './session-manage
 
 // Instance Manager (source side)
 export { TicketInstanceManager } from './instance-manager.js';
-export type { TicketInstanceManagerOptions } from './instance-manager.js';
+export type { TicketInstanceManagerOptions, TicketTlsClientChoice } from './instance-manager.js';
