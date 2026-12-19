@@ -16,12 +16,13 @@
  * directory of its own, as each panel call's does.
  *
  * Invoked as `curl-check`, it keeps 5.0's contract, which the published 5.0
- * cloud provisioner reads on a new server: exit 1 and `ok: false` when the
- * curl probe refuses the curl — `ok` is the curl's verdict alone, never the
- * transport's — and the `--json` line is 5.0's, `curl` the probed path
- * (`legacyCurlCheckLine`). A 5.0 provisioner presents the P12 through that
- * curl when `ok` is true, so `ok` must never be true for a curl the probe
- * refused.
+ * cloud provisioner reads on a new server: the `--json` line is 5.0's field
+ * for field (`legacyCurlCheckLine`), `curl` the probed path. A 5.0
+ * provisioner presents the P12 through that curl when `ok` is true, so `ok`
+ * is true only when the probe accepts the curl and the helper is not
+ * refused: nothing presents a certificate on a refused install, whatever
+ * the transport. An absent helper changes nothing. Exits 1 when `ok` is
+ * false.
  */
 
 import chalk from 'chalk';
@@ -35,19 +36,30 @@ function describeDecision(decision) {
   return chalk.yellow(`the probed curl (helper absent:${decision.why.reason})`);
 }
 
+/** `problem` when the helper is refused: a string, as 5.0's problems are. */
+export const HELPER_REFUSED_PROBLEM = 'tls_helper_refused';
+
 /**
- * The `--json` line of 5.0's `lamaste-server curl-check`, field for field: `ok` true only when
- * the probe found no problem with the curl, `curl` its resolved path.
+ * The `--json` line of 5.0's `lamaste-server curl-check`, field for field and of 5.0's types:
+ * `ok` true only when the probe found no problem with the curl and the helper is not refused,
+ * `curl` its resolved path, `problem` a string or null, `refusal` a message or null. A refused
+ * helper is reported in `problem` / `refusal`, so a 5.0 provisioner stops with its message.
  *
  * @param {import('@lamalibre/lamaste').CurlProbeResult} probed
+ * @param {import('@lamalibre/lamaste').HelperVerdict} helper
  */
-export function legacyCurlCheckLine(probed) {
+export function legacyCurlCheckLine(probed, helper) {
+  const refused = helper.status === 'refused';
   return {
-    ok: probed.problem === null,
+    ok: !refused && probed.problem === null,
     curl: probed.curlPath,
     version: probed.version.split('\n', 1)[0] ?? '',
-    problem: probed.problem,
-    refusal: probed.refusal,
+    problem: refused ? HELPER_REFUSED_PROBLEM : probed.problem,
+    refusal: refused
+      ? `lamaste-tls is refused (${helper.reason}: ${helper.detail}), so nothing on this server ` +
+        'presents the admin certificate, through the helper or curl. Reinstall Lamaste ' +
+        '(create-lamaste), then check with `lamaste-server tls-check`.'
+      : probed.refusal,
     outcomes: probed.outcomes,
     libraries: probed.libraries,
   };
@@ -71,8 +83,8 @@ export async function runTlsCheck(args, { json, command = 'tls-check' }, deps = 
   );
   const { helper, sandbox, curl: probed } = report;
   if (command === 'curl-check') {
-    // 5.0's contract: the curl's verdict alone decides `ok` and the exit status.
-    const legacy = legacyCurlCheckLine(probed);
+    // 5.0's contract: the curl's verdict, and a refused helper, decide `ok` and the exit status.
+    const legacy = legacyCurlCheckLine(probed, helper);
     if (json) console.log(JSON.stringify(legacy));
     else printReport(report);
     if (!legacy.ok) process.exitCode = 1;

@@ -962,14 +962,16 @@ what changes for a caller who opts into nothing, which is all of the following:
 - **`lamaste-server curl-check` keeps 5.0's contract; `tls-check` is new.** The published 5.0
   cloud provisioner runs `lamaste-server curl-check --json` on a new server and presents the
   admin P12 through the curl it names when `ok === true && typeof curl === 'string'`. So under
-  `curl-check` the line is 5.0's field for field — `ok`, `curl` (the probed path), `version`,
-  `problem`, `refusal`, `outcomes`, `libraries` — and `ok` and the exit status are still the curl
-  probe's verdict alone: a helper that would carry the call does not make a refused curl `ok`,
-  and a refused helper does not make a verifying curl not `ok` (that provisioner uses curl, not
-  the helper). Only `tls-check` gives the new report, where `ok` means a call with the admin P12
-  would be made (by the helper or by a probed curl) and `curl` is an object; the two shapes are
-  never mixed, since a string `curl` beside the new `ok` would have a 5.0 provisioner present the
-  certificate through a curl its probe refused. Test: server CLI `onboarding-tls-check`.
+  `curl-check` the line is 5.0's in shape, key order and types — `ok`, `curl` (the probed path),
+  `version`, `problem` (a string or null), `refusal` (a message or null), `outcomes`,
+  `libraries` — and `ok` is true only when the probe accepts the curl **and the helper is not
+  refused**: nothing presents a certificate on a `refused:*` install, by any transport, so there
+  `ok` is false, the exit status 1, `problem` is `tls_helper_refused` and `refusal` names the
+  helper's refusal, and a 5.0 provisioner stops with that message. An absent helper changes
+  nothing: the curl's verdict decides. Only `tls-check` gives the new report, where `ok` means a
+  call with the admin P12 would be made (by the helper or by a probed curl) and `curl` is an
+  object; the two shapes are never mixed. Tests: server CLI `onboarding-tls-check` (the line for
+  a refused curl, a refused helper and an absent one, and the real program run as both).
 - **The dependency tree** gains `@lamalibre/lamaste-tls` and one optional platform package, from
   the same release and registry.
 - **New, and opt-in only:** `tlsClient: 'helper'` and `tls-check`. `curl-check` stays as an alias.

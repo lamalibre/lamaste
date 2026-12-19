@@ -9,6 +9,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { onboardingRequest, runOnboarding } from '../src/commands/onboarding.js';
 import { runTlsCheck } from '../src/commands/tls-check.js';
@@ -186,7 +191,7 @@ test('tls-check: the helper and the P12 transport; exit 1 only when that call is
   assert.equal(refused.exitCode, 1);
 });
 
-test("curl-check keeps 5.0's line: ok is the curl's verdict alone, curl its path", async () => {
+test("curl-check keeps 5.0's line: ok false for a refused curl or a refused helper, curl its path", async () => {
   // What the published 5.0 cloud provisioner reads on a new server, and requires:
   // `ok === true && typeof curl === 'string'` before it presents the P12 through that curl.
   const probed = (problem) => ({
@@ -241,8 +246,9 @@ test("curl-check keeps 5.0's line: ok is the curl's verdict alone, curl its path
   });
   assert.equal(refused.exitCode, 1);
 
-  // A curl that verifies is `ok` even when the call itself would be refused (5.0's meaning).
-  const verifies = await captured(() =>
+  // A refused helper is `ok: false` whatever the curl: nothing presents on a refused install.
+  // Reported in 5.0's fields and types, so a 5.0 provisioner stops with the message.
+  const helperRefused = await captured(() =>
     runTlsCheck(
       [],
       { json: true, command: 'curl-check' },
@@ -257,8 +263,101 @@ test("curl-check keeps 5.0's line: ok is the curl's verdict alone, curl its path
       },
     ),
   );
-  const ok = JSON.parse(verifies.lines.at(-1));
-  assert.equal(ok.ok, true);
-  assert.equal(typeof ok.curl, 'string');
-  assert.equal(verifies.exitCode, undefined);
+  const tampered = JSON.parse(helperRefused.lines.at(-1));
+  assert.deepEqual(Object.keys(tampered), [
+    'ok',
+    'curl',
+    'version',
+    'problem',
+    'refusal',
+    'outcomes',
+    'libraries',
+  ]);
+  assert.equal(tampered.ok, false);
+  assert.equal(tampered.curl, '/usr/bin/curl');
+  assert.equal(tampered.problem, 'tls_helper_refused');
+  assert.match(tampered.refusal, /lamaste-tls is refused \(digest: another binary\)/);
+  assert.equal(helperRefused.exitCode, 1);
+
+  // An absent helper changes nothing: a curl that verifies is `ok`.
+  const absent = await captured(() =>
+    runTlsCheck(
+      [],
+      { json: true, command: 'curl-check' },
+      {
+        check: async () => ({
+          ...report(
+            { status: 'absent', reason: 'package', detail: 'not installed' },
+            { transport: 'curl', why: { kind: 'absent', reason: 'package' } },
+          ),
+          curl: probed(null),
+        }),
+      },
+    ),
+  );
+  const line2 = JSON.parse(absent.lines.at(-1));
+  assert.deepEqual(line2, {
+    ok: true,
+    curl: '/usr/bin/curl',
+    version: 'curl 8.18.0 (x86_64-pc-linux-gnu)',
+    problem: null,
+    refusal: null,
+    outcomes: [{ kind: 'verify', protocol: 'TLSv1.3' }],
+    libraries: [{ path: '/lib/libcurl.so.4' }],
+  });
+  assert.equal(absent.exitCode, undefined);
+});
+
+/**
+ * The real program, run as an operator or a 5.0 provisioner runs it. Its request directory goes
+ * in a temporary directory of its own: other test files count theirs in the shared one.
+ */
+function runBin(args) {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'lamaste-server-bin-'));
+  let result;
+  try {
+    result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL('../bin/lamaste-server.js', import.meta.url)), ...args],
+      { encoding: 'utf8', timeout: 120_000, env: { ...process.env, TMPDIR: tmp } },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  assert.equal(result.error, undefined);
+  const lines = result.stdout.trim().split('\n');
+  return { line: JSON.parse(lines.at(-1)), status: result.status };
+}
+
+test('the program: curl-check --json gives 5.0’s line, tls-check --json the new report', () => {
+  const legacy = runBin(['--json', 'curl-check']);
+  assert.deepEqual(Object.keys(legacy.line), [
+    'ok',
+    'curl',
+    'version',
+    'problem',
+    'refusal',
+    'outcomes',
+    'libraries',
+  ]);
+  assert.equal(typeof legacy.line.ok, 'boolean');
+  assert.equal(typeof legacy.line.curl, 'string');
+  assert.equal(typeof legacy.line.version, 'string');
+  assert.ok(legacy.line.problem === null || typeof legacy.line.problem === 'string');
+  assert.ok(legacy.line.refusal === null || typeof legacy.line.refusal === 'string');
+  assert.ok(Array.isArray(legacy.line.outcomes) && Array.isArray(legacy.line.libraries));
+  assert.equal(legacy.status, legacy.line.ok ? 0 : 1);
+
+  const current = runBin(['--json', 'tls-check']);
+  assert.deepEqual(Object.keys(current.line), ['ok', 'helper', 'sandbox', 'curl', 'p12']);
+  assert.equal(typeof current.line.ok, 'boolean');
+  assert.equal(typeof current.line.curl, 'object');
+  assert.equal(typeof current.line.curl.path, 'string');
+  assert.equal(typeof current.line.helper.status, 'string');
+  assert.equal(typeof current.line.p12.transport, 'string');
+  assert.equal(current.line.ok, current.line.p12.transport !== 'none');
+  assert.equal(current.status, current.line.ok ? 0 : 1);
+  // The same machine, so the same curl and the same verdict on a refused helper.
+  assert.equal(current.line.curl.path, legacy.line.curl);
+  if (current.line.helper.status === 'refused') assert.equal(legacy.line.ok, false);
 });
