@@ -35,4 +35,4 @@ export type { SessionState, TicketSessionManagerOptions } from './session-manage
 
 // Instance Manager (source side)
 export { TicketInstanceManager } from './instance-manager.js';
-export type { TicketInstanceManagerOptions } from './instance-manager.js';
+export type { TicketInstanceManagerOptions, TicketTlsClientChoice } from './instance-manager.js';

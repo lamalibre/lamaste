@@ -257,7 +257,11 @@ The fallback for `absent:*` is not silent:
 - the SDKs' dispatchers report the transport they chose (`dispatcher.lamasteTlsClient`:
   `'helper'` or `'node'`, with the `absent` reason), and accept `tlsClient: 'helper'` to require the
   helper (fail closed) or `'auto'` (the default, D3). `'helper'` is only ever chosen by the caller;
-  no Lamaste package passes it on a caller's behalf.
+  no Lamaste package passes it on a caller's behalf;
+- `TicketInstanceManager` builds its dispatcher itself, so its callers would see neither: it logs
+  the choice once per `start()` through the logger the caller supplies (`info` on the helper; a
+  `warn` with the `absent` reason and detail on Node's client) and exposes it as
+  `tlsClientChoice` (`{ client, absent }`, `null` before a start).
 
 **macOS keychain identities** (hardware-bound agent and admin keys). Today the key is imported
 with `-T /usr/bin/curl` and the partition list `apple-tool:,apple:`, so macOS lets only Apple's
@@ -556,7 +560,8 @@ the fuzz lockfile is current before the run (`cargo metadata --locked`) and unch
   `errno` and `timeout` as undici's own connect timeout. The helper's own code is kept as
   `err.lamasteTlsCode`. `pin` cannot occur, because the SDKs pass no pin.
 
-  What the test found (`packages/tls/client/test/node-errors.test.js`, Node 20–26 in CI): every
+  What the test found (`packages/tls/client/test/node-errors.test.js`, on Node 20, 22, 24 and 26 in
+  CI's `tls-helper` job, on every platform it builds): every
   case gives Node's code on the helper path — `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`,
   `DEPTH_ZERO_SELF_SIGNED_CERT`, `SELF_SIGNED_CERT_IN_CHAIN`, `INVALID_PURPOSE`,
   `ERR_TLS_CERT_ALTNAME_INVALID`, `CERT_HAS_EXPIRED`, `CERT_NOT_YET_VALID`, the `errno`
@@ -924,13 +929,18 @@ what changes for a caller who opts into nothing, which is all of the following:
     22, 24 and 26 (`tests/fixtures/explicit-curve.cjs check`, beside the P12 verdicts), and
     `test/explicit-curve.test.js` and `tests/verifier.rs` pin the helper's side.
 - **What its errors look like is unchanged** for the SDKs (the same `err.code`, plus
-  `lamasteTlsCode`), and for the CLIs (the same exit paths and messages).
+  `lamasteTlsCode`, but for the one divergence under _Mapping to today's errors_), and for the CLIs
+  (the same exit paths and messages).
+- **The SDKs' `engines` are now `>=20.18.1`** (they were `>=20.0.0`). That is undici `^7.8.0`'s own
+  floor, which the SDKs already depended on, so the effective floor is unchanged: no Node that ran
+  them before is excluded.
 - **TLS 1.3 only with a client certificate.** The SDKs already refuse TLS 1.2, so for them nothing
   changes. The CLIs, through curl, could reach a TLS 1.2-only endpoint. Every endpoint they present
   a certificate to is a panel vhost Lamaste writes, and all of those offer TLS 1.3.
 - **A missing or unusable helper** (`absent:*`: no package, platform, cache, exec) gives exactly
-  5.0.0's behaviour. The CLIs add one warning line on stderr. The SDKs set
-  `dispatcher.lamasteTlsClient` and write nothing.
+  5.0.0's behaviour. The CLIs add one warning line on stderr. The SDKs' dispatchers set
+  `dispatcher.lamasteTlsClient` and write nothing; `TicketInstanceManager` logs one warning through
+  the caller's logger.
 - **A new refusal, and the only one:** `refused:*`, when the helper's own bytes or package do not
   match this release. Its digest is wrong, its version is wrong, or it will not answer its version.
   That is a damaged or tampered install of a Lamaste package, the class of fault 5.0.0 already
@@ -980,10 +990,12 @@ Each item is one reviewable pull request into `develop`, in order:
    list what each mode guarantees. _Implemented:_ `chooseTlsClient` and `nodeCompatibleConnector`
    in `@lamalibre/lamaste-tls`; the dispatchers carry `lamasteTlsClient` and `lamasteTlsAbsent`
    (the `absent` reason and detail, `null` on the helper); `TicketInstanceManager` passes
-   `tlsClient` through; the SDKs' engines are `>=20.18.1`, undici 7's own floor. Tests:
+   `tlsClient` through, logs the choice and exposes it (`tlsClientChoice`); the SDKs' engines are
+   `>=20.18.1`, undici 7's own floor. Tests:
    `node-errors.test.js` (the differential table), `sdks.test.js` (both SDKs installed with the
    helper verified, absent and refused, in both modes, PEM and P12, with both documented `ca`
-   forms), in CI's `tls-helper` job.
+   forms, the refusal observed at the TLS layer by the curl probe's listener with a control;
+   `TicketInstanceManager`'s log and getter), in CI's `tls-helper` job on Node 20, 22, 24 and 26.
 5. **Core and the agent side:**
    - a core transport selection;
    - `lamaste-agent` / `lamaste-agentd` panel calls through `runRequest`;

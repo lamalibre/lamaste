@@ -17,6 +17,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { HELPER, PLATFORM, Pki, listen, scratch } from './support.js';
+import { startListener } from '../../helper/test/support.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(here, '../../../..');
@@ -169,22 +170,105 @@ execFileSync(
 const pemCerts = { certPath: pki.file('client.pem'), keyPath: pki.file('client.key') };
 const p12Certs = { p12Path: pki.file('client.p12'), p12Password: 'pw' };
 
-/** A panel stand-in presenting `identity`; records the client certificates that reached it. */
+/**
+ * A panel stand-in presenting `identity`. It records, at the TLS layer, the client certificate of
+ * every handshake that completed (`certificates`: a client that refuses the panel before sending
+ * its certificate adds nothing, one that sends it and refuses afterwards adds it), and counts TCP
+ * connections (`connections`).
+ */
 async function panelServer(identity) {
-  const seen = [];
-  const connections = [];
+  const certificates = [];
+  let connections = 0;
   const server = https.createServer(
     { ...identity, requestCert: true, rejectUnauthorized: false },
-    (request, response) => {
-      seen.push(request.socket.getPeerCertificate()?.subject?.CN ?? null);
-      response.end('{}');
-    },
+    (_, response) => response.end('{}'),
   );
-  server.on('secureConnection', (socket) => connections.push(socket));
+  server.on('connection', () => connections++);
+  server.on('secureConnection', (socket) =>
+    certificates.push(socket.getPeerCertificate()?.subject?.CN ?? null),
+  );
   server.on('tlsClientError', () => {});
   await listen(server);
-  return { port: server.address().port, seen, connections, close: () => server.close() };
+  return {
+    port: server.address().port,
+    certificates,
+    get connections() {
+      return connections;
+    },
+    close: () => server.close(),
+  };
 }
+
+/**
+ * Starts and stops a `TicketInstanceManager` in a child, as an installed SDK runs, and answers
+ * its TLS log entries (info and warn) and `tlsClientChoice`.
+ */
+async function manage({ root, entry }, options, port) {
+  const script = `
+    const { TicketInstanceManager } = await import(${JSON.stringify(entry)});
+    const logged = [];
+    const logger = {
+      child: () => logger,
+      debug: () => {},
+      error: () => {},
+      info: (fields, message) => fields?.tlsClient && logged.push({ level: 'info', fields, message }),
+      warn: (fields, message) => fields?.tlsClient && logged.push({ level: 'warn', fields, message }),
+    };
+    const manager = new TicketInstanceManager({
+      ...${JSON.stringify(options)},
+      panelUrl: 'https://127.0.0.1:${port}',
+      scope: 'example:connect',
+      transport: { strategies: ['tunnel'], preferred: 'tunnel' },
+      logger,
+    });
+    const before = manager.tlsClientChoice;
+    await manager.start();
+    await manager.stop();
+    process.stdout.write(JSON.stringify({ before, after: manager.tlsClientChoice, logged }));
+  `;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ['--input-type=module', '-e', script],
+    { encoding: 'utf8', cwd: root },
+  );
+  return JSON.parse(stdout);
+}
+
+test('TicketInstanceManager says once which TLS client it uses, and exposes it', async () => {
+  const tickets = SDKS[0];
+  const server = await panelServer(panel);
+  try {
+    const verified = await manage(
+      install(tickets, 'verified'),
+      { certs: pemCerts, ca: panel.cert },
+      server.port,
+    );
+    assert.equal(verified.before, null);
+    assert.deepEqual(verified.after, { client: 'helper', absent: null });
+    assert.deepEqual(
+      verified.logged.map((entry) => [entry.level, entry.fields.tlsClient]),
+      [['info', 'helper']],
+    );
+
+    const absent = await manage(
+      install(tickets, 'absent'),
+      { certs: pemCerts, ca: panel.cert },
+      server.port,
+    );
+    assert.equal(absent.after.client, 'node');
+    assert.equal(absent.after.absent.reason, 'package');
+    assert.equal(absent.logged.length, 1);
+    const [warning] = absent.logged;
+    assert.equal(warning.level, 'warn');
+    assert.deepEqual(
+      [warning.fields.tlsClient, warning.fields.helperAbsent, warning.fields.detail],
+      ['node', 'package', absent.after.absent.detail],
+    );
+    assert.ok(server.certificates.length >= 2, 'both managers reached the panel');
+  } finally {
+    server.close();
+  }
+});
 
 for (const sdk of SDKS) {
   test(`${sdk.name}: the helper verified — both documented ca forms, PEM and P12, through the helper`, async () => {
@@ -199,7 +283,7 @@ for (const sdk of SDKS) {
           assert.deepEqual(result, { client: 'helper', absent: null, status: 200 });
         }
       }
-      assert.deepEqual(ipPanel.seen, ['client', 'client', 'client', 'client']);
+      assert.deepEqual(ipPanel.certificates, ['client', 'client', 'client', 'client']);
 
       // The documented domain call: the public roots, here with the test CA beside them (the
       // whole set fits the anchor budget); with the public roots alone, refused, as Node refuses.
@@ -221,7 +305,38 @@ for (const sdk of SDKS) {
         [rootsAlone.error.code, rootsAlone.error.lamasteTlsCode, rootsAlone.error.reason],
         ['UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'untrusted', 'unknown_issuer'],
       );
-      assert.deepEqual(atDomain.seen, ['client'], 'the refused connection showed nothing');
+      assert.equal(atDomain.connections, 2);
+      assert.deepEqual(atDomain.certificates, ['client']);
+
+      // At the TLS layer, through the curl probe's listener, whose protocol trace sees a client
+      // Certificate even when the client aborts right after sending it: refused, the panel at its
+      // domain is shown no certificate; trusted (the control, same listener), it is.
+      const refusedListener = await startListener(domainPanel);
+      const refused = await call(
+        entry,
+        sdk.create,
+        { certs: pemCerts, ca: 'tls.rootCertificates' },
+        refusedListener.port,
+      );
+      assert.equal(refused.error.lamasteTlsCode, 'untrusted');
+      const refusedTrace = await refusedListener.finish();
+      assert.equal(refusedTrace.handshakeSeen, true, 'the listener saw the handshake');
+      assert.equal(refusedTrace.complete, true, 'the trace is whole');
+      assert.equal(refusedTrace.certificatePresented, false, 'no client certificate was presented');
+
+      const controlListener = await startListener(domainPanel);
+      await call(
+        entry,
+        sdk.create,
+        { certs: pemCerts, ca: 'tls.rootCertificates', extraCa: [ca.cert] },
+        controlListener.port,
+      );
+      const controlTrace = await controlListener.finish();
+      assert.equal(
+        controlTrace.certificatePresented,
+        true,
+        'probe_failed: the listener could not see a certificate',
+      );
     } finally {
       ipPanel.close();
       atDomain.close();
@@ -248,7 +363,7 @@ for (const sdk of SDKS) {
         [required.error.code, required.error.lamasteTlsCode, required.error.reason],
         ['ERR_LAMASTE_TLS', 'absent', 'package'],
       );
-      assert.deepEqual(ipPanel.seen, ['client', 'client']);
+      assert.deepEqual(ipPanel.certificates, ['client', 'client']);
     } finally {
       ipPanel.close();
     }
@@ -270,8 +385,8 @@ for (const sdk of SDKS) {
           ['ERR_LAMASTE_TLS', 'refused', 'digest'],
         );
       }
-      assert.deepEqual(server.seen, []);
-      assert.equal(server.connections.length, 0);
+      assert.equal(server.connections, 0);
+      assert.deepEqual(server.certificates, []);
     } finally {
       server.close();
     }

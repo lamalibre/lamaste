@@ -13,9 +13,8 @@
  * raw fetch duplication.
  */
 
-import type { Agent as UndiciAgent } from 'undici';
 import { TicketClient, createTicketDispatcher } from './client.js';
-import type { CreateTicketDispatcherOptions } from './client.js';
+import type { CreateTicketDispatcherOptions, TicketDispatcher } from './client.js';
 import { TicketHttpError } from './types.js';
 import type { TicketLogger, TicketCertConfig, TransportConfig } from './types.js';
 
@@ -48,6 +47,14 @@ export interface TicketInstanceManagerOptions {
   readonly ticketCooldownMs?: number;
 }
 
+/** The TLS client a started manager's dispatcher chose (`CreateTicketDispatcherOptions.tlsClient`). */
+export interface TicketTlsClientChoice {
+  /** `'helper'`: the panel verified inside the handshake. `'node'`: Node's TLS client. */
+  readonly client: TicketDispatcher['lamasteTlsClient'];
+  /** Why the helper was not used (`'node'` only), else `null`. */
+  readonly absent: TicketDispatcher['lamasteTlsAbsent'];
+}
+
 // ---------------------------------------------------------------------------
 // Defaults
 // ---------------------------------------------------------------------------
@@ -70,7 +77,8 @@ export class TicketInstanceManager {
   private readonly instanceHeartbeatIntervalMs: number;
   private readonly ticketCooldownMs: number;
 
-  private dispatcher: UndiciAgent | null = null;
+  private dispatcher: TicketDispatcher | null = null;
+  private tlsClientChosen: TicketTlsClientChoice | null = null;
   private client: TicketClient | null = null;
   private instanceId: string | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -99,6 +107,14 @@ export class TicketInstanceManager {
     this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS;
   }
 
+  /**
+   * The TLS client the dispatcher chose at the last `start()` (logged then: `info` on the helper,
+   * `warn` with the reason and detail on Node's client), or `null` before any start.
+   */
+  get tlsClientChoice(): TicketTlsClientChoice | null {
+    return this.tlsClientChosen;
+  }
+
   // -------------------------------------------------------------------------
   // Lifecycle
   // -------------------------------------------------------------------------
@@ -119,6 +135,24 @@ export class TicketInstanceManager {
       ca: this.ca,
       ...(this.tlsClient === undefined ? {} : { tlsClient: this.tlsClient }),
     });
+    this.tlsClientChosen = {
+      client: this.dispatcher.lamasteTlsClient,
+      absent: this.dispatcher.lamasteTlsAbsent,
+    };
+    // Its own dispatcher is private, so the manager says, once, which client connects: a
+    // fallback to Node's client is the residual 'auto' accepts, and must not pass unseen.
+    if (this.dispatcher.lamasteTlsAbsent === null) {
+      this.logger.info({ tlsClient: 'helper' }, 'Panel TLS: lamaste-tls helper');
+    } else {
+      this.logger.warn(
+        {
+          tlsClient: 'node',
+          helperAbsent: this.dispatcher.lamasteTlsAbsent.reason,
+          detail: this.dispatcher.lamasteTlsAbsent.detail,
+        },
+        "Panel TLS: lamaste-tls helper absent, using Node's TLS client (the panel is verified after the handshake)",
+      );
+    }
 
     this.client = new TicketClient({
       panelUrl: this.panelUrl,
