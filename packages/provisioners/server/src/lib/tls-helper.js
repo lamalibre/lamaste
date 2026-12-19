@@ -150,19 +150,46 @@ export async function deployVendoredTlsHelper(vendorDir, installDir, options = {
       detail: `the installed ${CLIENT} lists ${listed ?? 'no digest'} for ${platform}, not the vendored ${have}`,
     };
   }
+  // The package must be the one the installed client resolves: its own name, the client's
+  // version (the locator reads the package's manifest as well as its binary).
+  const packageName = `@lamalibre/lamaste-tls-${platform}`;
+  let clientVersion;
+  let vendored;
+  try {
+    clientVersion = JSON.parse(await readFile(join(client, 'package.json'), 'utf8')).version;
+    vendored = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
+  } catch {
+    vendored = null;
+  }
+  if (
+    vendored === null ||
+    typeof clientVersion !== 'string' ||
+    vendored.name !== packageName ||
+    vendored.version !== clientVersion
+  ) {
+    return {
+      placed: false,
+      detail: `the vendored package is ${vendored?.name ?? '(unreadable)'}@${vendored?.version ?? '?'}, not ${packageName}@${clientVersion ?? '?'} as the installed ${CLIENT}`,
+    };
+  }
   const target = join(dirname(client), `lamaste-tls-${platform}`);
   const staging = `${target}.create-lamaste-${process.pid}`;
   await rm(staging, { recursive: true, force: true });
-  await mkdir(join(staging, 'bin'), { recursive: true, mode: 0o755 });
-  await cp(join(source, 'package.json'), join(staging, 'package.json'));
-  await cp(binary, join(staging, 'bin', 'lamaste-tls'));
-  await chmod(join(staging, 'bin', 'lamaste-tls'), 0o755);
   try {
-    await lstat(target);
-    await rm(target, { recursive: true, force: true });
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+    await mkdir(join(staging, 'bin'), { recursive: true, mode: 0o755 });
+    await cp(join(source, 'package.json'), join(staging, 'package.json'));
+    await cp(binary, join(staging, 'bin', 'lamaste-tls'));
+    await chmod(join(staging, 'bin', 'lamaste-tls'), 0o755);
+    try {
+      await lstat(target);
+      await rm(target, { recursive: true, force: true });
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    await rename(staging, target);
+  } finally {
+    // Gone after a rename; what a failure left behind.
+    await rm(staging, { recursive: true, force: true });
   }
-  await rename(staging, target);
   return { placed: true, detail: `lamaste-tls ${platform} ${have}` };
 }

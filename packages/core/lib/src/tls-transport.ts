@@ -284,6 +284,10 @@ export interface TlsRequest {
    * verified for and what `Host` names: `lamaste-server` reaches the panel on loopback and
    * verifies its certificate for the public address it names (curl `--connect-to`, the helper's
    * `serverName`). Such a call uses no proxy.
+   *
+   * It changes where the connection goes, never whom it trusts: the URL's host stays the
+   * identity verified (against `trust`, the pin included), and `connectAddress` grants nothing
+   * — whatever listens there is refused unless it proves that identity.
    */
   readonly connectAddress?: string | undefined;
   /**

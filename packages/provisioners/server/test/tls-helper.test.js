@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -116,13 +116,19 @@ test('a platform the digests do not list is left out; a listed one without its b
 async function relay(listed, { nested = false } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'tls-vendor-relay-'));
   const vendor = path.join(dir, 'vendor');
-  await write(path.join(vendor, 'tls/linux-x64/package.json'), '{"name":"x64"}');
+  await write(
+    path.join(vendor, 'tls/linux-x64/package.json'),
+    JSON.stringify({ name: '@lamalibre/lamaste-tls-linux-x64', version: '5.0.1' }),
+  );
   await write(path.join(vendor, 'tls/linux-x64/bin/lamaste-tls'), X64, 0o755);
   const cli = path.join(dir, 'server');
   const clientDir = nested
     ? path.join(cli, 'node_modules/@lamalibre/lamaste/node_modules/@lamalibre/lamaste-tls')
     : path.join(cli, 'node_modules/@lamalibre/lamaste-tls');
-  await write(path.join(clientDir, 'package.json'), '{"name":"@lamalibre/lamaste-tls"}');
+  await write(
+    path.join(clientDir, 'package.json'),
+    JSON.stringify({ name: '@lamalibre/lamaste-tls', version: '5.0.1' }),
+  );
   await write(path.join(clientDir, 'digests.json'), JSON.stringify({ 'linux-x64': listed }));
   return { dir, vendor, cli, clientDir };
 }
@@ -170,6 +176,57 @@ test('another digest, no client, no vendored build or no platform: the tree is l
       platform: 'linux-x64',
     });
     assert.match(empty.detail, /is not installed in/);
+  } finally {
+    await rm(r.dir, { recursive: true, force: true });
+  }
+});
+
+test("the vendored package must be the client's: its platform's name, the client's version", async () => {
+  for (const manifest of [
+    { name: '@lamalibre/lamaste-tls-linux-x64', version: '5.0.0' },
+    { name: '@lamalibre/lamaste-tls-linux-arm64', version: '5.0.1' },
+    { name: '@other/lamaste-tls-linux-x64', version: '5.0.1' },
+    'not json',
+  ]) {
+    const r = await relay(sha(X64));
+    try {
+      await write(
+        path.join(r.vendor, 'tls/linux-x64/package.json'),
+        typeof manifest === 'string' ? manifest : JSON.stringify(manifest),
+      );
+      const target = path.join(path.dirname(r.clientDir), 'lamaste-tls-linux-x64');
+      await write(path.join(target, 'bin/lamaste-tls'), 'what npm installed', 0o755);
+      const result = await deployVendoredTlsHelper(r.vendor, r.cli, { platform: 'linux-x64' });
+      assert.equal(result.placed, false, JSON.stringify(manifest));
+      assert.match(result.detail, /not @lamalibre\/lamaste-tls-linux-x64@5\.0\.1/);
+      assert.equal(
+        await readFile(path.join(target, 'bin/lamaste-tls'), 'utf8'),
+        'what npm installed',
+      );
+    } finally {
+      await rm(r.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a failed rename leaves no staging directory behind', async () => {
+  const r = await relay(sha(X64));
+  try {
+    // npm's copy cannot be removed (its bin/ is read-only): the step after staging fails.
+    const parent = path.dirname(r.clientDir);
+    await write(path.join(parent, 'lamaste-tls-linux-x64/bin/lamaste-tls'), 'npm', 0o755);
+    await chmod(path.join(parent, 'lamaste-tls-linux-x64'), 0o555);
+    await chmod(path.join(parent, 'lamaste-tls-linux-x64/bin'), 0o555);
+    try {
+      await assert.rejects(deployVendoredTlsHelper(r.vendor, r.cli, { platform: 'linux-x64' }));
+    } finally {
+      await chmod(path.join(parent, 'lamaste-tls-linux-x64/bin'), 0o755);
+      await chmod(path.join(parent, 'lamaste-tls-linux-x64'), 0o755);
+    }
+    assert.deepEqual(
+      (await readdir(parent)).filter((n) => n.includes('.create-lamaste-')),
+      [],
+    );
   } finally {
     await rm(r.dir, { recursive: true, force: true });
   }

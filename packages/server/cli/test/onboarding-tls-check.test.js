@@ -185,3 +185,80 @@ test('tls-check: the helper and the P12 transport; exit 1 only when that call is
   assert.ok(refused.lines.some((l) => l.includes('Calls that present the admin certificate')));
   assert.equal(refused.exitCode, 1);
 });
+
+test("curl-check keeps 5.0's line: ok is the curl's verdict alone, curl its path", async () => {
+  // What the published 5.0 cloud provisioner reads on a new server, and requires:
+  // `ok === true && typeof curl === 'string'` before it presents the P12 through that curl.
+  const probed = (problem) => ({
+    curlPath: '/usr/bin/curl',
+    version: 'curl 8.18.0 (x86_64-pc-linux-gnu)\nmore',
+    problem,
+    refusal: problem === null ? null : 'curl presents its certificate before it verifies',
+    outcomes: [{ kind: 'verify', protocol: 'TLSv1.3' }],
+    libraries: [{ path: '/lib/libcurl.so.4' }],
+  });
+  const helperVerified = {
+    status: 'verified',
+    path: '/root/.cache/x/lamaste-tls',
+    installPath: '/opt/x/lamaste-tls',
+    digest: 'ab'.repeat(32),
+    version: '5.0.0',
+    protocol: 1,
+    platform: 'linux-x64',
+  };
+
+  // A helper that would carry the call does not make a refused curl `ok`.
+  const refused = await captured(() =>
+    runTlsCheck(
+      [],
+      { json: true, command: 'curl-check' },
+      {
+        check: async () => ({
+          ...report(helperVerified, { transport: 'helper' }),
+          curl: probed('presents_before_verifying'),
+        }),
+      },
+    ),
+  );
+  const line = JSON.parse(refused.lines.at(-1));
+  assert.deepEqual(Object.keys(line), [
+    'ok',
+    'curl',
+    'version',
+    'problem',
+    'refusal',
+    'outcomes',
+    'libraries',
+  ]);
+  assert.deepEqual(line, {
+    ok: false,
+    curl: '/usr/bin/curl',
+    version: 'curl 8.18.0 (x86_64-pc-linux-gnu)',
+    problem: 'presents_before_verifying',
+    refusal: 'curl presents its certificate before it verifies',
+    outcomes: [{ kind: 'verify', protocol: 'TLSv1.3' }],
+    libraries: [{ path: '/lib/libcurl.so.4' }],
+  });
+  assert.equal(refused.exitCode, 1);
+
+  // A curl that verifies is `ok` even when the call itself would be refused (5.0's meaning).
+  const verifies = await captured(() =>
+    runTlsCheck(
+      [],
+      { json: true, command: 'curl-check' },
+      {
+        check: async () => ({
+          ...report(
+            { status: 'refused', reason: 'digest', detail: 'another binary' },
+            { transport: 'none', reason: 'helper-refused', detail: 'refused' },
+          ),
+          curl: probed(null),
+        }),
+      },
+    ),
+  );
+  const ok = JSON.parse(verifies.lines.at(-1));
+  assert.equal(ok.ok, true);
+  assert.equal(typeof ok.curl, 'string');
+  assert.equal(verifies.exitCode, undefined);
+});

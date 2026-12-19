@@ -959,6 +959,17 @@ what changes for a caller who opts into nothing, which is all of the following:
   from the panel (curl `-f`, exit 22) was a `500` carrying curl's message. A caller that treated
   every failure as one kind still sees a failure; one that reads the status now sees the panel's
   (`404`, `409`, …). A call that gets no answer from the panel is still a `500`.
+- **`lamaste-server curl-check` keeps 5.0's contract; `tls-check` is new.** The published 5.0
+  cloud provisioner runs `lamaste-server curl-check --json` on a new server and presents the
+  admin P12 through the curl it names when `ok === true && typeof curl === 'string'`. So under
+  `curl-check` the line is 5.0's field for field — `ok`, `curl` (the probed path), `version`,
+  `problem`, `refusal`, `outcomes`, `libraries` — and `ok` and the exit status are still the curl
+  probe's verdict alone: a helper that would carry the call does not make a refused curl `ok`,
+  and a refused helper does not make a verifying curl not `ok` (that provisioner uses curl, not
+  the helper). Only `tls-check` gives the new report, where `ok` means a call with the admin P12
+  would be made (by the helper or by a probed curl) and `curl` is an object; the two shapes are
+  never mixed, since a string `curl` beside the new `ok` would have a 5.0 provisioner present the
+  certificate through a curl its probe refused. Test: server CLI `onboarding-tls-check`.
 - **The dependency tree** gains `@lamalibre/lamaste-tls` and one optional platform package, from
   the same release and registry.
 - **New, and opt-in only:** `tlsClient: 'helper'` and `tls-check`. `curl-check` stays as an alias.
@@ -1081,9 +1092,11 @@ Each item is one reviewable pull request into `develop`, in order:
    same digest (`lib/tls-helper.js`); the release check refuses a create-lamaste tarball without
    both, executable and verified. The cloud provisioner no longer runs curl on the droplet: each
    onboarding step is `lamaste-server --json onboarding status|domain|verify-dns|provision` over
-   SSH. `lamaste-server tls-check` (alias `curl-check`) prints the helper's install path, its
-   copy, digest, version and verdict, Landlock on Linux, the curl probe and the P12 decision.
-   Tests: server CLI `panel-api` (each transport, the helper refused, another address presented
+   SSH. `lamaste-server tls-check` prints the helper's install path, its
+   copy, digest, version and verdict, Landlock on Linux, the curl probe and the P12 decision;
+   `curl-check` keeps 5.0's `--json` line and verdict (_Versioning_). The vendored package
+   replaces npm's only when it is `@lamalibre/lamaste-tls-<platform>` at the installed client's
+   version. Tests: server CLI `panel-api` (each transport, the helper refused, another address presented
    nothing), `onboarding-tls-check`, admin `panel-tls`, create-lamaste `tls-helper`, the cloud
    SDK's `onboarding-answer`, core `tls-transport` (`connectAddress`), the client's
    `core-transport` (dialled on loopback, verified for the public address), the release check;

@@ -26,7 +26,7 @@
  *   reset-admin   Emergency admin authentication reset
  *   onboarding    The panel's onboarding from the server (the cloud provisioner's path)
  *   panel-pin     The public-key pin of the panel's IP listener
- *   tls-check     How calls with the admin certificate verify the panel (alias curl-check)
+ *   tls-check     How calls with the admin certificate verify the panel (curl-check: 5.0's report)
  *   uninstall     Full server teardown
  */
 
@@ -82,7 +82,7 @@ ${b('COMMANDS')}
   ${c('reset-admin')}     Emergency admin reset (reverts to P12, clears 2FA)
   ${c('onboarding')}      The panel's onboarding from the server (status, domain, verify-dns, provision)
   ${c('panel-pin')}       The panel's TLS key pin, to compare with what agents and the desktop pinned
-  ${c('tls-check')}       How calls with the admin certificate verify the panel: the TLS helper, the curl probe ([--curl <path>]; alias curl-check)
+  ${c('tls-check')}       How calls with the admin certificate verify the panel: the TLS helper, the curl probe ([--curl <path>]; curl-check: 5.0's report)
   ${c('chisel')}          Manage chisel tunnel-server credentials (rotate-credential)
   ${c('registry-credential')} Registry (Feria) service credential used to broker agent install tokens
   ${c('trusted-scopes')}      npm scopes whose plugins this relay trusts: list | add <scope> | remove <scope>
@@ -256,7 +256,8 @@ async function main() {
     case 'tls-check':
     case 'curl-check': {
       const { runTlsCheck } = await import('../src/commands/tls-check.js');
-      await runTlsCheck(args.slice(1), { json });
+      // `curl-check` keeps 5.0's contract (its `--json` line and exit status).
+      await runTlsCheck(args.slice(1), { json, command });
       break;
     }
     case 'onboarding': {
