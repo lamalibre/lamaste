@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`lamaste-agentd` passes the panel's answer on for the routes it forwards.** Creating, changing and deleting a tunnel (`POST /api/tunnels`, `PATCH` and `DELETE /api/tunnels/:id`) and rotating the agent certificate (`POST /api/certificate/rotate`) answer with the panel's own status and error. Before, any refusal from the panel (curl `-f`, exit 22) reached the caller as a `500` carrying curl's message, so a tunnel that did not exist (`404`) or a subdomain already taken (`409`) could not be told from a failure of the daemon. A call that gets no answer from the panel is still a `500`. Test: agentd `panel-forward.test.js`.
+
 ### Fixed
 
 - **The curl probe works on Node 20, and on Node 22 and 24 builds with OpenSSL before 3.2.** The probe that checks a curl before Lamaste gives it a client certificate reads its listener's OpenSSL protocol trace, and recognised only the record header OpenSSL 3.2 and later print (`Received TLS Record`). OpenSSL 1.1.1 to 3.1 print `Received Record`. That is the OpenSSL every Node 20 release bundles, as do Node 22.0–22.19, Node 24.0–24.4 and a Node built against such a system OpenSSL. There the probe never saw a handshake and answered `probe_failed`, so every call that presents a client certificate through curl was refused, whatever the curl: on such a Node, `lamaste-agent` (setup, sync, update, `curl-check`), `lamaste-agentd`, `lamaste-server`, `create-lamaste-agent` and `create-lamaste-admin` could not reach the panel: each refused the curl as `probe_failed`, naming its version and TLS library, though the curl was not at fault. Nothing was presented to a listener: the probe failed closed. The probe now reads both wordings; nothing else it reads differs between them. Tests: core `curl-probe.test.js` (each verdict the same from either wording; traces OpenSSL 3.0 and 3.6 printed, with and without a client certificate), and CI runs the probe and the certificate-presenting calls' tests on Node 20, 22, 24 and 26 on Ubuntu 24.04, Ubuntu 26.04 and macOS.

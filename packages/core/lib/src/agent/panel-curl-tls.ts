@@ -28,7 +28,12 @@ import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { assertCurlVerifiesInHandshake } from '../curl-probe.js';
 import type { VerifiedCurl } from '../curl-probe.js';
-import { CURL_PEER_FAILED_VERIFICATION, isUntrustedServerError } from '../tls-transport.js';
+import type { HelperVerdict } from '@lamalibre/lamaste-tls';
+import {
+  CURL_PEER_FAILED_VERIFICATION,
+  assertTlsHelperNotRefused,
+  isUntrustedServerError,
+} from '../tls-transport.js';
 import { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from '../panel-tls.js';
 import type { AgentConfig } from './config.js';
 import { updateAgentConfig } from './converge.js';
@@ -160,8 +165,16 @@ async function curlTlsFor(
   };
 }
 
-/** The curl on the PATH, once the probe has seen it verify inside the handshake. */
-function verifiedAgentCurl(dir: string): Promise<VerifiedCurl> {
+/**
+ * The curl on the PATH, once the probe has seen it verify inside the handshake — and never while
+ * the lamaste-tls helper is refused (core's transport rule: nothing presents a certificate after a
+ * refused verdict, whatever the transport).
+ */
+async function verifiedAgentCurl(
+  dir: string,
+  locate?: () => Promise<HelperVerdict>,
+): Promise<VerifiedCurl> {
+  await assertTlsHelperNotRefused(locate);
   return assertCurlVerifiesInHandshake('curl', { stateDir: dir });
 }
 
@@ -172,6 +185,8 @@ function verifiedAgentCurl(dir: string): Promise<VerifiedCurl> {
  * CA goes into a 0600 file in `dir`, named like a curl config file so a
  * start-up sweep (`sweepStaleCurlConfigs`) removes one a crash left behind.
  *
+ * Throws the refused `TlsHelperError` when the lamaste-tls helper is refused, before curl runs.
+ *
  * @deprecated Since 5.1 the agent's calls go through `panelRequest`, which takes the
  *   lamaste-tls helper when it is verified. Kept for callers outside Lamaste that run curl.
  */
@@ -179,8 +194,9 @@ export async function authenticatedPanelCurlTls(
   url: string,
   source: PanelPinSource | null | undefined,
   dir: string,
+  deps: Pick<RunWithPanelCurlTlsDeps, 'locate'> = {},
 ): Promise<PanelCurlTls> {
-  return curlTlsFor(await panelTrust(url, source), await verifiedAgentCurl(dir), dir);
+  return curlTlsFor(await panelTrust(url, source), await verifiedAgentCurl(dir, deps.locate), dir);
 }
 
 /** The same certificate, whatever its PEM layout. */
@@ -195,6 +211,8 @@ function sameCertificate(a: string, b: string): boolean {
 /** Injected in tests. */
 export interface RunWithPanelCurlTlsDeps {
   fetchCertificate?: (origin: string, pin: string) => Promise<string>;
+  /** The helper's locator, `locateTlsHelper` by default (the deprecated curl paths only). */
+  locate?: () => Promise<HelperVerdict>;
 }
 
 /**
@@ -260,7 +278,8 @@ export async function runWithPanelTrust<T>(
 /**
  * {@link runWithPanelTrust} over curl: each attempt checks the installed curl
  * (`assertCurlVerifiesInHandshake`) and gives it the TLS arguments of
- * {@link authenticatedPanelCurlTls}, removing the CA file afterwards.
+ * {@link authenticatedPanelCurlTls}, removing the CA file afterwards. Throws the refused
+ * `TlsHelperError` when the lamaste-tls helper is refused, before curl runs.
  *
  * @deprecated Since 5.1 the agent's calls go through `panelRequest`, which takes the lamaste-tls
  *   helper when it is verified. Kept for callers outside Lamaste that run curl.
@@ -276,7 +295,7 @@ export async function runWithPanelCurlTls<T>(
     url,
     source,
     async (trust) => {
-      const tls = await curlTlsFor(trust, await verifiedAgentCurl(dir), dir);
+      const tls = await curlTlsFor(trust, await verifiedAgentCurl(dir, deps.locate), dir);
       try {
         return await run(tls.args, tls.curl);
       } finally {

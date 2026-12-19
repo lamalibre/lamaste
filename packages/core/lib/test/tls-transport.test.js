@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -27,7 +27,13 @@ import {
   resolveCurlBinary,
   tlsRequest,
 } from '../dist/index.js';
-import { panelRequest, panelJson, PanelHttpError } from '../dist/agent/index.js';
+import {
+  authenticatedPanelCurlTls,
+  panelRequest,
+  panelJson,
+  PanelHttpError,
+  runWithPanelCurlTls,
+} from '../dist/agent/index.js';
 
 const VERIFIED = {
   status: 'verified',
@@ -77,6 +83,47 @@ test('a refused helper refuses the call, and no path reaches curl, a keychain id
       assert.equal(calls.curl, 0, `${reason} ${identity}`);
       assert.deepEqual(calls.warnings, []);
     }
+  }
+});
+
+test('the deprecated curl paths refuse a refused helper too, before any curl runs', async () => {
+  // A curl on the PATH that leaves a mark if anything runs it — the probe included.
+  const dir = mkdtempSync(path.join(tmpdir(), 'lamaste-deprecated-curl-'));
+  const mark = path.join(dir, 'curl-ran');
+  writeFileSync(path.join(dir, 'curl'), `#!/bin/sh\ntouch '${mark}'\nexit 1\n`, { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${savedPath}`;
+  try {
+    for (const reason of ['version', 'digest', 'protocol']) {
+      const locate = async () => ({ status: 'refused', reason, detail: 'test' });
+      const isRefused = (err) => {
+        assert.ok(err instanceof TlsHelperError);
+        assert.equal(err.lamasteTlsCode, 'refused');
+        assert.equal(err.reason, reason);
+        return true;
+      };
+      await assert.rejects(
+        authenticatedPanelCurlTls('https://panel.example.test', null, dir, { locate }),
+        isRefused,
+      );
+      let ran = false;
+      await assert.rejects(
+        runWithPanelCurlTls(
+          'https://panel.example.test',
+          null,
+          dir,
+          async () => {
+            ran = true;
+          },
+          { locate },
+        ),
+        isRefused,
+      );
+      assert.equal(ran, false, reason);
+    }
+    assert.equal(existsSync(mark), false, 'curl ran');
+  } finally {
+    process.env.PATH = savedPath;
   }
 });
 

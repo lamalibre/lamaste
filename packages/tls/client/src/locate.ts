@@ -85,6 +85,21 @@ export interface LocateOptions {
   versionDeadlineMs?: number;
 }
 
+/** The private copy's directory under a home directory, one segment at a time. */
+const CACHE_SEGMENTS = ['.lamalibre', 'lamaste', 'tls-helper'] as const;
+
+/**
+ * Where `locateTlsHelper` keeps its private copy: `<home>/.lamalibre/lamaste/tls-helper`, the home
+ * being this account's in the password database (`os.userInfo().homedir`), not `$HOME` — which a
+ * caller can point anywhere, so it never decides where verified bytes are written or run from.
+ * The one source of this path: a sandboxed service that presents a certificate through the helper
+ * (the agent's panel unit, `ReadWritePaths`) must be able to write it. Throws as `userInfo()` does
+ * for an account without a home.
+ */
+export function tlsHelperCacheDir(home: string = userInfo().homedir): string {
+  return path.join(home, ...CACHE_SEGMENTS);
+}
+
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ownRequire = createRequire(import.meta.url);
 
@@ -294,7 +309,7 @@ function writableByOthers(stats: Stats): boolean {
 }
 
 /**
- * Step 5's directory: `<home>/.lamalibre/lamaste/tls-helper`, the directories Lamaste owns made
+ * Step 5's directory: {@link tlsHelperCacheDir} under `home`, the directories Lamaste owns made
  * 0700 or repaired, and the whole chain up to `/` writable by nobody but `uid` or root (owned by
  * root when `uid` is 0). Answers the real path.
  */
@@ -307,7 +322,7 @@ function cacheDirectory(home: string, uid: number): string {
   }
   if (!homeStats.isDirectory()) absent('cache', `the home directory ${home} is not a directory`);
   let dir = home;
-  for (const name of ['.lamalibre', 'lamaste', 'tls-helper']) {
+  for (const name of CACHE_SEGMENTS) {
     dir = path.join(dir, name);
     try {
       mkdirSync(dir, { mode: 0o700 });
@@ -382,6 +397,35 @@ function cacheDirectory(home: string, uid: number): string {
     if (current === path.dirname(current)) break;
   }
   return real;
+}
+
+/** What {@link prepareTlsHelperCacheDir} found. */
+export type TlsHelperCacheDir =
+  | { readonly status: 'ready'; readonly path: string }
+  | { readonly status: 'unusable'; readonly detail: string };
+
+/**
+ * Make {@link tlsHelperCacheDir} and repair it as `locateTlsHelper` would: the directories Lamaste
+ * owns (`.lamalibre`, `lamaste`, `tls-helper`) made 0700, or with the group and other write bits
+ * dropped when an older Lamaste left them so, and the chain up to `/` checked. The same code as
+ * the locator's, for a caller that must do it where the locator cannot: a sandboxed service sees
+ * the parents read-only (`ProtectSystem=strict` names only the copy's directory writable), so the
+ * repair happens before its unit is written. Never throws: `unusable` says why the locator would
+ * answer `absent:cache`.
+ */
+export function prepareTlsHelperCacheDir(
+  options: { readonly home?: string; readonly uid?: number } = {},
+): TlsHelperCacheDir {
+  try {
+    const home = options.home ?? userInfo().homedir;
+    return { status: 'ready', path: cacheDirectory(home, options.uid ?? process.getuid?.() ?? -1) };
+  } catch (error) {
+    if (error instanceof Unavailable) return { status: 'unusable', detail: error.verdict.detail };
+    return {
+      status: 'unusable',
+      detail: `this account has no home directory (${errnoOf(error) ?? 'error'})`,
+    };
+  }
 }
 
 /** Whether `file` is a copy that may be reused: regular, `uid`'s, 0500, the same bytes. */

@@ -67,7 +67,9 @@ export {
   isLinux,
   assertSupportedPlatform,
   detectArch,
-  TLS_HELPER_CACHE_DIR,
+  prepareTlsHelperCacheDir,
+  tlsHelperCacheDir,
+  type TlsHelperCacheDir,
 } from './platform.js';
 
 // Agent registry

@@ -33,11 +33,14 @@ export {
 } from './frame.js';
 export {
   locateTlsHelper,
+  prepareTlsHelperCacheDir,
   PROTOCOLS,
+  tlsHelperCacheDir,
   type AbsentReason,
   type HelperUnavailable,
   type HelperVerdict,
   type RefusedReason,
+  type TlsHelperCacheDir,
   type VerifiedHelper,
 } from './locate.js';
 export { PLATFORMS, platformKey, platformPackageName, type PlatformKey } from './platform.js';

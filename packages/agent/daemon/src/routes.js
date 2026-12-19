@@ -107,18 +107,10 @@ function requireCap(cap) {
 }
 
 /**
- * Per-route guard for "owner-only" endpoints — admin cert and Bearer token
- * (desktop owner) only. Agent mTLS certs cannot reach these endpoints
- * regardless of capabilities. Use for endpoints that manage sibling agents,
- * install unsandboxed plugins, or touch the local plugin host.
- *
- * @param {import('fastify').FastifyRequest} request
- * @param {import('./panel-api.js').PanelApiClient} panelApi
- * @param {import('fastify').FastifyReply} reply
- */
-/**
  * Pass one panel call through: the panel's status and JSON body, as the
- * panel answered them (an error stays an error for the caller).
+ * panel answered them. Before 5.1 a refusal from the panel (curl `-f`, exit
+ * 22) reached the caller as a 500 with curl's message; now a 404 or 409
+ * stays a 404 or 409, with the panel's own error.
  *
  * @param {import('./panel-api.js').PanelApiClient} panelApi
  * @param {import('fastify').FastifyReply} reply
@@ -130,6 +122,15 @@ async function forwardToPanel(panelApi, reply, config, request) {
   return reply.code(status).send(body);
 }
 
+/**
+ * Per-route guard for "owner-only" endpoints — admin cert and Bearer token
+ * (desktop owner) only. Agent mTLS certs cannot reach these endpoints
+ * regardless of capabilities. Use for endpoints that manage sibling agents,
+ * install unsandboxed plugins, or touch the local plugin host.
+ *
+ * @param {import('fastify').FastifyRequest} request
+ * @param {import('fastify').FastifyReply} reply
+ */
 async function requireOwner(request, reply) {
   if (request.certRole === 'admin') return;
   if (request.certCapabilities === null) return; // Bearer token (owner)

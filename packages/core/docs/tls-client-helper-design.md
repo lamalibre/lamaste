@@ -241,6 +241,12 @@ install file and the copy. Any change re-runs steps 4–6.
 | Tickets and identity SDKs with `tlsClient: 'helper'`                | helper          | **refused** (the dispatcher throws `absent:<reason>`)                           | **refused**                                         |
 | Desktop app (D4)                                                    | not used        | —                                                                               | —                                                   |
 
+**`absent:node`.** For the CLIs, `lamaste-agentd` and the provisioners, a Node older than
+undici's floor (20.18.1) is one more `absent` reason, `node`: core's `engines` are `>=20.4.0`, so
+it is reachable on Node 20.4 to 20.18.0. Such a call takes curl behind the probe with the same
+warning, as for any `absent:*`; a refused helper is still refused first. (The SDKs' `engines` are
+`>=20.18.1`, so they never meet it.)
+
 There is one rule and no switch: a helper whose bytes or package are wrong (`refused:*`, which
 is only `version`, `digest` or `protocol`) is a fault or tampering, and the call fails closed.
 Anything about the environment that keeps the helper from running is `absent:*` and takes the
@@ -938,7 +944,9 @@ what changes for a caller who opts into nothing, which is all of the following:
   changes. The CLIs, through curl, could reach a TLS 1.2-only endpoint. Every endpoint they present
   a certificate to is a panel vhost Lamaste writes, and all of those offer TLS 1.3.
 - **A missing or unusable helper** (`absent:*`: no package, platform, cache, exec) gives exactly
-  5.0.0's behaviour. The CLIs add one warning line on stderr. The SDKs' dispatchers set
+  5.0.0's behaviour. So does `absent:node` for core's callers: core's `engines` stay `>=20.4.0`,
+  and on Node 20.4 to 20.18.0 (below undici's floor) the CLIs and `lamaste-agentd` take curl
+  behind the probe, as 5.0.0 did, with the warning. The CLIs add one warning line on stderr. The SDKs' dispatchers set
   `dispatcher.lamasteTlsClient` and write nothing; `TicketInstanceManager` logs one warning through
   the caller's logger.
 - **A new refusal, and the only one:** `refused:*`, when the helper's own bytes or package do not
@@ -1019,21 +1027,31 @@ Each item is one reviewable pull request into `develop`, in order:
    follows a certificate re-issued with the pinned key on either transport's `untrusted` refusal
    (helper `untrusted`, curl exit 60) — never on a pin mismatch — and `PanelHttpError` names a
    non-2xx status and the panel's `error`. `lamaste-agent`, `lamaste-agentd` (whose proxied
-   tunnel and certificate routes now pass the panel's status on instead of a 200) and
+   tunnel and certificate routes now pass the panel's status and error on; before, a panel
+   refusal — curl `-f`, exit 22 — reached the caller as a 500 carrying curl's message) and
    `create-lamaste-agent` make every certificate-presenting call through them; the multipart site
    upload is built in JavaScript. `authenticatedPanelCurlTls` and `runWithPanelCurlTls` stay
-   exported (5.0 API), deprecated. `lamaste-agent tls-check` (alias `curl-check`) prints
+   exported (5.0 API), deprecated, and refuse a refused helper before curl runs, as every path
+   does (`assertTlsHelperNotRefused`). `lamaste-agent tls-check` (alias `curl-check`) prints
    `checkTlsTransports`: the helper located afresh (install path, copy, digest, version, verdict),
    on Linux the sandbox level (`helperSandbox`, `lamaste-tls sandbox`), the curl probe, and each
    identity's transport; exit 1 when a call would be refused. The agent panel unit's
-   `ReadWritePaths` gains `-<home>/.lamalibre/lamaste/tls-helper` (core `TLS_HELPER_CACHE_DIR`;
-   with `ProtectSystem=strict` the copy was otherwise read-only and agentd `absent:cache`),
-   `lamaste-agent` makes it before writing the unit, and a 5.0 unit is refreshed without a
-   `.bak`. Every `mkdir` in core's agent subpath and the agent CLI has a mode (0700). Tests: core
+   `ReadWritePaths` gains `-<home>/.lamalibre/lamaste/tls-helper` (with `ProtectSystem=strict`
+   the copy was otherwise read-only and agentd `absent:cache`). The path has one source,
+   `@lamalibre/lamaste-tls` `tlsHelperCacheDir` (the home from the password database, as the
+   locator uses, not `$HOME`), re-exported by core's `/agent`. Before writing the unit,
+   `lamaste-agent` makes it and repairs its Lamaste-owned parents with the locator's own code
+   (`prepareTlsHelperCacheDir`: `.lamalibre` and `lamaste` lose the group and other write bits an
+   older Lamaste left under umask 002 — inside the unit they are read-only, so the locator could
+   not); a 5.0 unit is refreshed without a `.bak`. Every `mkdir` in core's agent subpath and the agent CLI has a mode (0700). Tests: core
    `tls-transport.test.js` (selection for every verdict and identity, no curl after a refusal,
    one warning per reason, `tlsRequest` over a real curl against a stand-in requiring a client
-   certificate, the follow, `checkTlsTransports`), the agent CLI's `panel-service`,
-   `panel-unit-sandbox` (the copy writable under systemd) and `panel-tls`, and
+   certificate, the follow, `checkTlsTransports`), core `tls-helper-cache-dir.test.js`
+   (one path, whatever `$HOME` says), agentd's `panel-forward.test.js` (a panel 404 or 409 reaches
+   the caller as it was), the agent CLI's `panel-service` (0775 parents repaired),
+   `panel-unit-sandbox` (the copy writable under systemd; in the `tls-helper` job on Linux, the
+   helper's locator inside the unit: `absent:cache` with 0775 parents, verified once they are
+   repaired) and `panel-tls`, and
    `packages/tls/client/test/core-transport.test.js` — core's transport on the genuine helper (an
    IP panel, a re-issued one followed, a domain by `CURL_CA_BUNDLE`, nothing presented to a panel
    not verified) in CI's `tls-helper` job on Node 20, 22, 24 and 26.

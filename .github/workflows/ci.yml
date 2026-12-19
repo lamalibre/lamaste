@@ -524,6 +524,17 @@ jobs:
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
 
+      # The agent panel unit's sandbox under systemd, with this binary to
+      # locate: the helper's parents repaired before the unit is written
+      # (the test job runs the other cases there, without a binary).
+      - name: The helper's locator inside the agent panel unit (Linux)
+        if: runner.os == 'Linux'
+        run: node --test --test-timeout=300000 test/panel-unit-sandbox.test.js
+        working-directory: packages/agent/cli
+        env:
+          LAMASTE_REQUIRE_UNIT_SANDBOX_TEST: '1'
+          LAMASTE_REQUIRE_UNIT_SANDBOX_HELPER: '1'
+
       # The root rule, a copy owned by another account and a noexec home.
       - name: Selection and integrity as root (Linux)
         if: runner.os == 'Linux'

@@ -133,6 +133,19 @@ function refusedError(verdict: HelperUnavailable): TlsHelperError {
 }
 
 /**
+ * Throw the refused error of {@link chooseTlsTransport} when the helper is refused, and nothing
+ * otherwise. For the deprecated curl paths of `@lamalibre/lamaste/agent`
+ * (`authenticatedPanelCurlTls`, `runWithPanelCurlTls`), which take curl by contract: a tampered
+ * install refuses them too, so the rule has no exception. Not exported from the package.
+ */
+export async function assertTlsHelperNotRefused(
+  locate: () => Promise<HelperVerdict> = locateTlsHelper,
+): Promise<void> {
+  const verdict = await locate();
+  if (verdict.status === 'refused') throw refusedError(verdict);
+}
+
+/**
  * The transport of a certificate-presenting call (the module comment). Throws a `TlsHelperError`
  * (`lamasteTlsCode` `refused`) for a refused helper, and curl's `CurlTlsRefusedError` when the
  * call would take curl and the probe refuses it.

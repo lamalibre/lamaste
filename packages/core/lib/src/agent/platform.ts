@@ -43,11 +43,18 @@ const HOME = homedir();
 export const LAMASTE_DIR = userProductRoot();
 
 /**
- * Where the lamaste-tls helper keeps its private copy (`@lamalibre/lamaste-tls` `locateTlsHelper`,
- * step 5: `<home>/.lamalibre/lamaste/tls-helper`). A sandboxed service that presents the agent's
- * certificate (the panel unit's `ReadWritePaths`) must be able to write it.
+ * Where the lamaste-tls helper keeps its private copy: `@lamalibre/lamaste-tls`
+ * `tlsHelperCacheDir`, its one source (`<home>/.lamalibre/lamaste/tls-helper`, the home from the
+ * password database, not `$HOME`). A sandboxed service that presents the agent's certificate (the
+ * panel unit's `ReadWritePaths`) must be able to write it; `prepareTlsHelperCacheDir` makes and
+ * repairs it as the helper's locator does, for a caller about to write such a unit. Functions: an
+ * account without a home makes `tlsHelperCacheDir` throw, which must not fail loading this module.
  */
-export const TLS_HELPER_CACHE_DIR = path.join(LAMASTE_DIR, 'tls-helper');
+export {
+  prepareTlsHelperCacheDir,
+  tlsHelperCacheDir,
+  type TlsHelperCacheDir,
+} from '@lamalibre/lamaste-tls';
 
 /** Chisel binary directory. */
 export const CHISEL_BIN_DIR = path.join(LAMASTE_DIR, 'bin');
