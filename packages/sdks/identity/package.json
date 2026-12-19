@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/lamaste-identity",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "SDK for Lamaste identity system — Authelia identity header parsing and user metadata queries",
   "type": "module",
   "exports": {
@@ -24,7 +24,7 @@
     "node": ">=20.18.1"
   },
   "dependencies": {
-    "@lamalibre/lamaste-tls": "5.0.0",
+    "@lamalibre/lamaste-tls": "5.1.0",
     "undici": "^7.8.0"
   },
   "devDependencies": {
