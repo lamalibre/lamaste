@@ -242,6 +242,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # The tests make their certificates with OpenSSL 3 or later; macOS's own
+      # openssl is LibreSSL, so name Homebrew's there.
+      - name: Name the OpenSSL the tests use
+        run: |
+          echo "openssl on PATH: $(command -v openssl): $(openssl version)"
+          if [ "$RUNNER_OS" = macOS ]; then bin="$(brew --prefix openssl@3)/bin/openssl"; else bin="$(command -v openssl)"; fi
+          echo "the tests use: $bin: $("$bin" version)"
+          echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV"
+
       - name: Unit tests, the verifier's table, the P12 fixtures
         run: cargo test --locked
 
@@ -282,16 +291,6 @@ jobs:
         run: npm ci --no-audit --no-fund && npm run build -w packages/core/lib
         working-directory: .
 
-      # The tests make their certificates with OpenSSL 3 or later; macOS's own
-      # openssl is LibreSSL, so name Homebrew's there.
-      - name: Name the OpenSSL the tests use
-        working-directory: .
-        run: |
-          echo "openssl on PATH: $(command -v openssl): $(openssl version)"
-          if [ "$RUNNER_OS" = macOS ]; then bin="$(brew --prefix openssl@3)/bin/openssl"; else bin="$(command -v openssl)"; fi
-          echo "the tests use: $bin: $("$bin" version)"
-          echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV"
-
       - name: Behaviour of the built binary
         run: node --test --test-timeout=120000 packages/tls/helper/test/*.test.js
         working-directory: .
@@ -301,26 +300,32 @@ jobs:
 
       # The P12 rule is the union of what every supported Node accepts: each
       # Node must still give the verdicts recorded in the manifest.
+      # And that Node's client refuses explicit-parameter EC chains, as the
+      # helper does.
       - name: P12 verdicts, Node 20
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '20'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
       - name: P12 verdicts, Node 22
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
       - name: P12 verdicts, Node 24
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
       - name: P12 verdicts, Node 26
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '26'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
 
   # The helper's dependencies (licences, advisories, sources, no C TLS
   # library) and a short fuzz run of every parser it feeds untrusted bytes.

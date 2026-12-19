@@ -429,3 +429,58 @@ fn a_chain_verifies_for_each_signature_algorithm() {
         chain_of(rsa(alg));
     }
 }
+
+/// What `openssl` makes (`LAMASTE_TLS_TEST_OPENSSL`, else the one on PATH), in a fresh directory.
+fn openssl(dir: &std::path::Path, args: &[&str]) {
+    let openssl = std::env::var("LAMASTE_TLS_TEST_OPENSSL").unwrap_or_else(|_| "openssl".into());
+    let out = std::process::Command::new(openssl).args(args).current_dir(dir).output().expect("openssl");
+    assert!(out.status.success(), "openssl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// An EC P-256 key, its curve written by name or as explicit parameters (as LibreSSL writes it
+/// from `-newkey ec`; RFC 5480 forbids the form in certificates).
+fn ec_key(dir: &std::path::Path, name: &str, explicit: bool) {
+    let encoding = if explicit { "ec_param_enc:explicit" } else { "ec_param_enc:named_curve" };
+    openssl(dir, &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", encoding, "-out", &format!("{name}.key")]);
+}
+
+fn der(dir: &std::path::Path, name: &str) -> CertificateDer<'static> {
+    openssl(dir, &["x509", "-in", &format!("{name}.pem"), "-outform", "DER", "-out", &format!("{name}.der")]);
+    CertificateDer::from(std::fs::read(dir.join(format!("{name}.der"))).unwrap())
+}
+
+/// A root and a server certificate issued by it, each key named or explicit as asked.
+fn explicit_chain(root_explicit: bool, leaf_explicit: bool) -> (CertificateDer<'static>, CertificateDer<'static>) {
+    let dir = std::env::temp_dir().join(format!("lamaste-tls-explicit-{}-{root_explicit}-{leaf_explicit}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ec_key(&dir, "root", root_explicit);
+    openssl(&dir, &["req", "-x509", "-key", "root.key", "-subj", "/CN=root", "-days", "3650", "-sha256",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", "root.pem"]);
+    ec_key(&dir, "leaf", leaf_explicit);
+    openssl(&dir, &["req", "-new", "-key", "leaf.key", "-subj", "/CN=panel.example.test", "-out", "leaf.csr"]);
+    std::fs::write(dir.join("leaf.ext"), "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:panel.example.test\n").unwrap();
+    openssl(&dir, &["x509", "-req", "-in", "leaf.csr", "-CA", "root.pem", "-CAkey", "root.key", "-set_serial", "2",
+        "-days", "3650", "-sha256", "-extfile", "leaf.ext", "-out", "leaf.pem"]);
+    let chain = (der(&dir, "root"), der(&dir, "leaf"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    chain
+}
+
+/// An anchor with explicit curve parameters cannot verify the signature it made (webpki reads
+/// named curves only), so a chain to it is `untrusted` / `bad_signature`. A server certificate
+/// with explicit parameters under a named root passes the chain: its key is first read for the
+/// handshake signature, which fails (row 6, before the client certificate is sent;
+/// `test/explicit-curve.test.js` runs that end to end). Node's client refuses all three.
+#[test]
+fn row_3_an_anchor_with_explicit_curve_parameters_is_untrusted() {
+    let check_chain = |root: &CertificateDer<'_>, leaf: &CertificateDer<'_>| {
+        verifier(&[root], None).check(leaf, &[], &name("panel.example.test"), now())
+    };
+    let (root, leaf) = explicit_chain(false, false);
+    assert_eq!(check_chain(&root, &leaf), Ok(()), "the control, named curves");
+    for leaf_explicit in [true, false] {
+        let (root, leaf) = explicit_chain(true, leaf_explicit);
+        assert_eq!(check_chain(&root, &leaf), untrusted("bad_signature"), "server explicit {leaf_explicit}");
+    }
+}

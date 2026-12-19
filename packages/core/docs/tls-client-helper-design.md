@@ -376,8 +376,9 @@ Over the helper's stdio, version 1:
        certificate's public-key hash, which equals the key's application label. Exactly one
        identity must match: two or more (a label on keys of different certificates, or one key
        with several certificates, such as an old one kept beside its renewal) are refused rather
-       than one picked. As on the PEM and P12 paths, the certificate's public key must be the
-       private key's;
+       than one picked; so is the same identity imported into two keychains of the search list,
+       an accepted side effect. As on the PEM and P12 paths, the certificate's public key must be
+       the private key's;
      - `none`: for a certificate-free fetch.
 
      A failure here is `identity`, with reason `bad_certificate`, `bad_key`, `key_mismatch`,
@@ -681,7 +682,7 @@ and runs:
    close exiting 0), `test/trust.test.js` the
    `system` source (bundles, hashed directories, `trust_file`, `trust_empty`, and that
    `SSL_CERT_FILE` in the helper's environment changes nothing), `test/p12.test.js` the union
-   over every fixture, and `test/p12-structure.test.js` the hand-built P12s. The tests make their
+   over every fixture, and `test/p12-structure.test.js` the hand-built P12s, `test/explicit-curve.test.js` chains with explicit EC parameters (refused, nothing presented, as Node refuses them). The tests make their
    certificates with OpenSSL 3 or later (`LAMASTE_TLS_TEST_OPENSSL`, Homebrew's on the macOS
    runners) and refuse to run with LibreSSL. Each test closes what
    it opened (servers, connections, the listener) whatever its outcome, and the step has a
@@ -805,11 +806,15 @@ what changes for a caller who opts into nothing, which is all of the following:
   - **Found in implementation and accepted in review:** the old SGC usages in place of
     `serverAuth` (`untrusted` / `purpose`), and a critical extension OpenSSL handles but webpki
     does not (`untrusted` / `critical_extension`).
-  - **Found in implementation, for review: an EC key with explicit curve parameters** (as LibreSSL 3.3, macOS's `/usr/bin/openssl`,
-    writes it from `-newkey ec`) is `identity` / `bad_key`: ring signs only with named curves.
-    Node loads such a key; RFC 5480 forbids the form in certificates, and no Lamaste producer
-    writes it. A server certificate or anchor with explicit parameters is no narrowing: Node's
-    client refuses that chain too.
+  - **Found in implementation and accepted in review: an EC identity key with explicit curve
+    parameters** (as LibreSSL 3.3, macOS's `/usr/bin/openssl`, writes it from `-newkey ec`) is
+    `identity` / `bad_key`: ring signs only with named curves. Node loads such a key, but RFC 5480
+    requires named curves in PKIX, and no Lamaste producer writes the form. Explicit parameters in
+    the anchor or the server certificate are no narrowing: the helper refuses such a chain before
+    presenting its certificate (an anchor `untrusted` / `bad_signature`, a server key at the
+    handshake signature), and Node's own client refuses it too. CI proves the latter on Node 20,
+    22, 24 and 26 (`tests/fixtures/explicit-curve.cjs check`, beside the P12 verdicts), and
+    `test/explicit-curve.test.js` and `tests/verifier.rs` pin the helper's side.
 - **What its errors look like is unchanged** for the SDKs (the same `err.code`, plus
   `lamasteTlsCode`), and for the CLIs (the same exit paths and messages).
 - **TLS 1.3 only with a client certificate.** The SDKs already refuse TLS 1.2, so for them nothing
