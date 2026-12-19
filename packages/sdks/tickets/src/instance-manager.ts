@@ -38,6 +38,8 @@ export interface TicketInstanceManagerOptions {
    * `CreateTicketDispatcherOptions.ca`.
    */
   readonly ca: CreateTicketDispatcherOptions['ca'];
+  /** Which TLS client connects: see `CreateTicketDispatcherOptions.tlsClient`. */
+  readonly tlsClient?: CreateTicketDispatcherOptions['tlsClient'];
 
   // Timing overrides (all in ms)
   /** Instance heartbeat interval. Default: 60000. */
@@ -64,6 +66,7 @@ export class TicketInstanceManager {
   private readonly transport: TransportConfig;
   private readonly logger: TicketLogger;
   private readonly ca: CreateTicketDispatcherOptions['ca'];
+  private readonly tlsClient: CreateTicketDispatcherOptions['tlsClient'];
   private readonly instanceHeartbeatIntervalMs: number;
   private readonly ticketCooldownMs: number;
 
@@ -90,6 +93,7 @@ export class TicketInstanceManager {
     this.transport = options.transport;
     this.logger = options.logger.child({ component: 'ticket-instance-manager' });
     this.ca = options.ca;
+    this.tlsClient = options.tlsClient;
     this.instanceHeartbeatIntervalMs =
       options.instanceHeartbeatIntervalMs ?? DEFAULT_INSTANCE_HEARTBEAT_INTERVAL_MS;
     this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS;
@@ -110,10 +114,11 @@ export class TicketInstanceManager {
     this.logger.info({ scope: this.scope }, 'Starting ticket instance manager');
 
     // Read certificates and create mTLS dispatcher
-    this.dispatcher = (await createTicketDispatcher({
+    this.dispatcher = await createTicketDispatcher({
       certs: this.certs,
       ca: this.ca,
-    })) as UndiciAgent;
+      ...(this.tlsClient === undefined ? {} : { tlsClient: this.tlsClient }),
+    });
 
     this.client = new TicketClient({
       panelUrl: this.panelUrl,

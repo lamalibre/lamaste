@@ -2,7 +2,8 @@
 
 > **Status:** approved after three reviews (see _Review record_). The helper crate
 > (`packages/tls/helper`, _Delivery_ step 2) and `@lamalibre/lamaste-tls` with its platform
-> packages and their release (step 3) are implemented as described here; steps 4–7 are not yet.
+> packages and their release (step 3) and the SDKs' dispatchers (step 4) are implemented as
+> described here; steps 5–7 are not yet.
 > Each implementing pull request updates this note.
 > **Target:** Lamaste 5.1.0 (a minor release, see _Versioning_), on `develop` (based on `a48e8df`,
 > the 5.0.0 release merge). No version is bumped, tagged or published here.
@@ -555,6 +556,20 @@ the fuzz lockfile is current before the run (`cargo metadata --locked`) and unch
   `errno` and `timeout` as undici's own connect timeout. The helper's own code is kept as
   `err.lamasteTlsCode`. `pin` cannot occur, because the SDKs pass no pin.
 
+  What the test found (`packages/tls/client/test/node-errors.test.js`, Node 20–26 in CI): every
+  case gives Node's code on the helper path — `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`,
+  `DEPTH_ZERO_SELF_SIGNED_CERT`, `SELF_SIGNED_CERT_IN_CHAIN`, `INVALID_PURPOSE`,
+  `ERR_TLS_CERT_ALTNAME_INVALID`, `CERT_HAS_EXPIRED`, `CERT_NOT_YET_VALID`, the `errno`
+  (`ECONNREFUSED`), `UND_ERR_CONNECT_TIMEOUT`, `ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`, `ECONNRESET`
+  (closed before the handshake) and `ERR_OSSL_X509_KEY_VALUES_MISMATCH` — and a P12 with a wrong
+  password or that is not one carries no `code` on either, as Node's does not. One divergence
+  remains, which protocol version 1 cannot resolve: for an issuer the anchors do not hold, Node
+  says `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` when the server sends its chain (every panel at its
+  domain) and `UNABLE_TO_VERIFY_LEAF_SIGNATURE` when it sends its certificate alone; the helper
+  reports `unknown_issuer` for both, and the first is given. A failure the table does not list
+  (`config`, the process-boundary codes, conditions Node's client never reports) keeps
+  `ERR_LAMASTE_TLS`; `lamasteTlsCode` says which.
+
 ### Failures at the process boundary
 
 Each of these has a defined outcome and a test in PR 3:
@@ -594,9 +609,12 @@ Each of these has a defined outcome and a test in PR 3:
 Every failure is a `TlsHelperError`: `code` is `'ERR_LAMASTE_TLS'`, `lamasteTlsCode` the helper's
 status code (`untrusted`, `pin`, …), a process-boundary code (`helper_timeout`, `helper_exit`,
 `helper_protocol`, `truncated`) or `absent` / `refused`; `reason`, `errno`, `exitCode`, `signal`
-and (for `absent` / `refused`) the verdict as `helper` carry the rest. The Node `err.code` each
-maps to, the same as Node's own client gives, is the SDKs' dispatcher's (step 4), not the
-package's.
+and (for `absent` / `refused`) the verdict as `helper` carry the rest. `code` stays
+`'ERR_LAMASTE_TLS'` for every caller but the SDKs: their dispatchers (step 4) connect through
+`nodeCompatibleConnector`, which gives each failure the `code` Node's own client gives for it
+(`withNodeErrorCode`, `NODE_ERROR_CODES`; _Mapping to today's errors_). `chooseTlsClient(mode)` is
+their choice of client (_Which transport a call uses_). Both live in the package so the two SDKs
+share one table and one rule.
 
 ## Attack surface
 
@@ -824,8 +842,10 @@ tag and installs nothing; it runs no package's code, only `verify-release.mjs` (
 
 Only this job creates the GitHub Release, and `feria.yml` publishes only the Release's assets, so
 both carry helper binaries that are the ones built and attested. What it does not establish is
-that the other packages were built from the tag's sources: they come from the pack job, as before
-this design.
+that any JavaScript was built from the tag's sources — and that includes `@lamalibre/lamaste-tls`'s
+own: its `dist/` (`locate.js`, which checks the binary, among it) comes from the pack job, like
+every other package, as before this design. Of `@lamalibre/lamaste-tls` only `digests.json` and the
+platform packages' binaries are verified here.
 
 Pull-request CI exercises these paths before any tag. `ci.yml`'s `release-path` job runs
 actionlint (a pinned release, checksum verified) on `release.yml` and `feria.yml`, then places
@@ -957,7 +977,13 @@ Each item is one reviewable pull request into `develop`, in order:
 
 4. **The SDKs' dispatchers** (tickets, identity): the helper when installed, today's path when
    absent (`'auto'`), `tlsClient: 'helper'`, a refusal when it is refused, `lamasteTlsClient`. Docs
-   list what each mode guarantees.
+   list what each mode guarantees. _Implemented:_ `chooseTlsClient` and `nodeCompatibleConnector`
+   in `@lamalibre/lamaste-tls`; the dispatchers carry `lamasteTlsClient` and `lamasteTlsAbsent`
+   (the `absent` reason and detail, `null` on the helper); `TicketInstanceManager` passes
+   `tlsClient` through; the SDKs' engines are `>=20.18.1`, undici 7's own floor. Tests:
+   `node-errors.test.js` (the differential table), `sdks.test.js` (both SDKs installed with the
+   helper verified, absent and refused, in both modes, PEM and P12, with both documented `ca`
+   forms), in CI's `tls-helper` job.
 5. **Core and the agent side:**
    - a core transport selection;
    - `lamaste-agent` / `lamaste-agentd` panel calls through `runRequest`;

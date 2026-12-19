@@ -6,7 +6,14 @@
  */
 
 import { readFile } from 'node:fs/promises';
-import { Agent as UndiciAgent, fetch, type Dispatcher } from 'undici';
+import {
+  chooseTlsClient,
+  nodeCompatibleConnector,
+  type HelperUnavailable,
+  type IdentityOptions,
+  type TlsClientMode,
+} from '@lamalibre/lamaste-tls';
+import { Agent as UndiciAgent, fetch, type Dispatcher, type buildConnector } from 'undici';
 import type { IdentityLogger, IdentityCertConfig, UserMetadata } from './types.js';
 import { IdentityHttpError } from './types.js';
 
@@ -25,17 +32,46 @@ export interface CreateIdentityDispatcherOptions {
    * panel is always verified (`rejectUnauthorized: true`).
    */
   readonly ca: string | Buffer | readonly (string | Buffer)[];
+  /**
+   * Which TLS client connects (tls-client-helper-design.md, _Which transport a call uses_):
+   * - `'auto'` (the default): the `lamaste-tls` helper when it can run here — the panel
+   *   verified inside the handshake, before the client certificate is sent; Node's TLS client
+   *   when the helper is `absent` (no build for this platform, the optional package not
+   *   installed, no usable cache, a system that will not run it), with the residual described
+   *   below;
+   * - `'helper'`: the helper or nothing — creating the dispatcher throws a `TlsHelperError`
+   *   (`code` `'ERR_LAMASTE_TLS'`, `lamasteTlsCode` `'absent'`, `reason`) when it is absent.
+   *
+   * In both modes a helper whose bytes or package are wrong (`refused`: `version`, `digest`,
+   * `protocol`) throws `lamasteTlsCode` `'refused'`; Node's client is never used then.
+   */
+  readonly tlsClient?: TlsClientMode;
 }
+
+/** The dispatcher, with the TLS client it chose. */
+export type IdentityDispatcher = UndiciAgent & {
+  /** `'helper'`: verified inside the handshake. `'node'`: Node's TLS client (helper absent). */
+  readonly lamasteTlsClient: 'helper' | 'node';
+  /** Why the helper was not used (`'node'` only), else `null`. */
+  readonly lamasteTlsAbsent: Pick<HelperUnavailable, 'reason' | 'detail'> | null;
+};
 
 /**
  * Create an undici dispatcher configured with mTLS client certificates.
  *
  * Supports both PEM (cert + key files) and P12 (single .p12 bundle). The
- * panel's server certificate is verified against `ca`, over TLS 1.3 only.
- * Node's TLS client checks it once the handshake is over, so a listener that
- * holds the panel's address can still be shown the client certificate (its
- * public identity: name, serial, validity) before the connection is refused
- * — no private key and no request data reach it (see the CHANGELOG).
+ * panel's server certificate is verified against `ca`, over TLS 1.3 only,
+ * by the client `tlsClient` selects:
+ * - the `lamaste-tls` helper verifies it inside the handshake, before the
+ *   client certificate is sent, so a listener that holds the panel's
+ *   address is shown nothing of the client's identity;
+ * - Node's TLS client (`'auto'` with the helper absent) checks it once the
+ *   handshake is over, so such a listener can still be shown the client
+ *   certificate (its public identity: name, serial, validity) before the
+ *   connection is refused — no private key and no request data reach it.
+ * `lamasteTlsClient` says which was chosen. A failure carries the `code`
+ * Node's own client gives for the same condition, on either client (the
+ * helper's own code is `lamasteTlsCode`).
  *
  * The returned dispatcher can be passed to `IdentityClient` or used directly.
  * The caller is responsible for closing the dispatcher when done
@@ -43,27 +79,45 @@ export interface CreateIdentityDispatcherOptions {
  */
 export async function createIdentityDispatcher(
   options: CreateIdentityDispatcherOptions,
-): Promise<UndiciAgent> {
+): Promise<IdentityDispatcher> {
   const { certs } = options;
   const ca = panelTrust(options);
-  const verify = { ca, rejectUnauthorized: true, minVersion: 'TLSv1.3' } as const;
+  const choice = await chooseTlsClient(options.tlsClient ?? 'auto');
 
+  let identity: IdentityOptions;
   if ('p12Path' in certs) {
     const pfx = await readFile(certs.p12Path);
     if (pfx.length === 0) {
       throw new Error(`P12 certificate file is empty: ${certs.p12Path}`);
     }
-    return new UndiciAgent({
-      connect: { pfx, passphrase: certs.p12Password, ...verify },
-    });
+    identity = { kind: 'p12', data: pfx, password: certs.p12Password };
+  } else {
+    const [cert, key] = await Promise.all([
+      readFile(certs.certPath, 'utf-8'),
+      readFile(certs.keyPath, 'utf-8'),
+    ]);
+    identity = { kind: 'pem', certChain: cert, key };
   }
 
-  const [cert, key] = await Promise.all([
-    readFile(certs.certPath, 'utf-8'),
-    readFile(certs.keyPath, 'utf-8'),
-  ]);
-  return new UndiciAgent({
-    connect: { cert, key, ...verify },
+  if (choice.client === 'helper') {
+    // undici takes a Duplex from a custom connector (tls-client-helper-design.md, _The Node
+    // side_); its types name a TLSSocket.
+    const connect = nodeCompatibleConnector({
+      ca,
+      identity,
+    }) as unknown as buildConnector.connector;
+    const agent = new UndiciAgent({ connect });
+    return Object.assign(agent, { lamasteTlsClient: 'helper' as const, lamasteTlsAbsent: null });
+  }
+  const verify = { ca, rejectUnauthorized: true, minVersion: 'TLSv1.3' } as const;
+  const credentials =
+    identity.kind === 'p12'
+      ? { pfx: identity.data, passphrase: identity.password }
+      : { cert: identity.certChain, key: identity.key };
+  const agent = new UndiciAgent({ connect: { ...credentials, ...verify } });
+  return Object.assign(agent, {
+    lamasteTlsClient: 'node' as const,
+    lamasteTlsAbsent: choice.absent,
   });
 }
 

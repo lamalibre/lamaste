@@ -21,9 +21,10 @@
     "test": "node --test test/*.test.js"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.18.1"
   },
   "dependencies": {
+    "@lamalibre/lamaste-tls": "5.0.0",
     "undici": "^7.8.0"
   },
   "devDependencies": {

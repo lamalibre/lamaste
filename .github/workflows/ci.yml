@@ -279,7 +279,7 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Build the core library and the SDKs
-        run: npm run build -w packages/core/lib -w packages/sdks/tickets -w packages/sdks/identity
+        run: npm run build -w packages/core/lib -w packages/tls/client -w packages/sdks/tickets -w packages/sdks/identity
 
       - name: Core (the curl probe, the certificate-presenting calls, fetching a panel certificate through its pin, the Node canary)
         run: node --test test/curl-probe.test.js test/curl-invocations.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js
@@ -465,17 +465,17 @@ jobs:
           LAMASTE_TLS_KEYCHAIN_TEST: ${{ runner.os == 'macOS' && '1' || '' }}
 
       # @lamalibre/lamaste-tls with the built binary in this platform's package
-      # (npm ci links only the package of this platform).
+      # (npm ci links only the package of this platform), and the SDKs on it.
       - name: Build the client, the binary in its platform package
         run: |
           node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
-          npm run build -w packages/tls/client
+          npm run build -w packages/tls/client -w packages/sdks/tickets -w packages/sdks/identity
           test -L "node_modules/@lamalibre/lamaste-tls-$(node -p 'process.platform + "-" + process.arch')"
         working-directory: .
         env:
           LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
 
-      - name: The client through the binary, selection and integrity
+      - name: The client through the binary, selection and integrity, the SDKs' dispatchers
         run: npm run test:helper -w packages/tls/client
         working-directory: .
         env:

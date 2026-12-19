@@ -6,6 +6,17 @@ export {
 } from './connect.js';
 export { helperConnector, type HelperConnectorOptions } from './connector.js';
 export {
+  chooseTlsClient,
+  nodeCompatibleConnector,
+  nodeErrorCode,
+  withNodeErrorCode,
+  NODE_ERROR_CODES,
+  TLS_CLIENT_MODES,
+  type NodeCompatibleConnectorOptions,
+  type TlsClientChoice,
+  type TlsClientMode,
+} from './dispatcher.js';
+export {
   TlsHelperError,
   HELPER_CODES,
   type HelperCode,

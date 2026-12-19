@@ -22,7 +22,8 @@ export { TicketHttpError } from './types.js';
 
 // Dispatcher factory
 export { createTicketDispatcher } from './client.js';
-export type { CreateTicketDispatcherOptions } from './client.js';
+export type { CreateTicketDispatcherOptions, TicketDispatcher } from './client.js';
+export { TlsHelperError, type TlsClientMode } from '@lamalibre/lamaste-tls';
 
 // Client
 export { TicketClient } from './client.js';
