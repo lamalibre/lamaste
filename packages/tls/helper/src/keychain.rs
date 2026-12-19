@@ -8,10 +8,12 @@ use rustls::pki_types::CertificateDer;
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 use core_foundation::base::{CFType, TCFType};
-use core_foundation::string::CFString;
+use core_foundation::data::CFData;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::string::{CFString, CFStringRef};
 use security_framework::identity::SecIdentity;
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit, SearchResult};
-use security_framework_sys::item::{kSecAttrLabel, kSecValueRef};
+use security_framework_sys::item::{kSecAttrApplicationLabel, kSecAttrLabel, kSecAttrPublicKeyHash, kSecValueRef};
 use security_framework::key::{Algorithm, SecKey};
 use std::sync::Arc;
 
@@ -37,32 +39,61 @@ pub fn load(label: &str) -> Result<Arc<CertifiedKey>, Failure> {
     Ok(Arc::new(CertifiedKey::new(vec![CertificateDer::from(certificate)], signing)))
 }
 
-/// The first identity whose label is exactly `label`. The keychain's own label match is not
-/// exact for identities (a query for "a b" was answered with the identity labelled "a"), so
-/// every candidate comes back with its attributes and the label is compared here.
+/// The identity whose private key is labelled exactly `label`: the name the P12 carried when it was
+/// imported (`security import`, `-name`), which is what Lamaste's own callers give. An identity's
+/// own attributes are its certificate's, whose label is its subject, and the keychain applies no
+/// label filter to an identity query at all; so the key is found by its label, and the identity
+/// by its certificate's public-key hash (`pkhh`), which equals the key's `klbl`.
 fn find_identity(label: &str) -> Option<SecIdentity> {
-    let results = ItemSearchOptions::new()
-        .class(ItemClass::identity())
-        .label(label)
-        .load_refs(true)
-        .load_attributes(true)
-        .limit(Limit::All)
-        .search()
-        .ok()?;
-    results.into_iter().find_map(|result| {
-        let SearchResult::Dict(attributes) = result else { return None };
-        // SAFETY: the keys are the framework's constant CFStrings; the values found are retained
-        // by `attributes`, which outlives them, and are type-checked before use.
-        let (found, value) = unsafe {
-            let found = attributes.find(kSecAttrLabel.cast())?;
-            let value = attributes.find(kSecValueRef.cast())?;
-            (CFType::wrap_under_get_rule(*found), CFType::wrap_under_get_rule(*value))
-        };
-        if found.downcast::<CFString>()? != label {
+    let keys = search(ItemClass::key(), Some(label))?;
+    let hashes: Vec<CFData> = keys
+        .iter()
+        .filter(|attributes| string(attributes, unsafe { kSecAttrLabel }).is_some_and(|l| l == label))
+        .filter_map(|attributes| data(attributes, unsafe { kSecAttrApplicationLabel }))
+        .collect();
+    if hashes.is_empty() {
+        return None;
+    }
+    search(ItemClass::identity(), None)?.iter().find_map(|attributes| {
+        let hash = data(attributes, unsafe { kSecAttrPublicKeyHash })?;
+        if !hashes.iter().any(|h| h.bytes() == hash.bytes()) {
             return None;
         }
-        value.downcast::<SecIdentity>()
+        value(attributes, unsafe { kSecValueRef })?.downcast::<SecIdentity>()
     })
+}
+
+/// Every item of `class` (with `label`, when given), each as its attributes and reference.
+fn search(class: ItemClass, label: Option<&str>) -> Option<Vec<CFDictionary>> {
+    let mut options = ItemSearchOptions::new();
+    options.class(class).load_refs(true).load_attributes(true).limit(Limit::All);
+    if let Some(label) = label {
+        options.label(label);
+    }
+    let results = options.search().ok()?;
+    Some(
+        results
+            .into_iter()
+            .filter_map(|result| match result {
+                SearchResult::Dict(attributes) => Some(attributes),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+fn value(attributes: &CFDictionary, key: CFStringRef) -> Option<CFType> {
+    let found = attributes.find(key.cast())?;
+    // SAFETY: a value of `attributes`, which retains it while it is wrapped (get rule).
+    Some(unsafe { CFType::wrap_under_get_rule(*found) })
+}
+
+fn string(attributes: &CFDictionary, key: CFStringRef) -> Option<String> {
+    value(attributes, key)?.downcast::<CFString>().map(|s| s.to_string())
+}
+
+fn data(attributes: &CFDictionary, key: CFStringRef) -> Option<CFData> {
+    value(attributes, key)?.downcast::<CFData>()
 }
 
 fn key_kind(certificate: &[u8]) -> Option<Kind> {

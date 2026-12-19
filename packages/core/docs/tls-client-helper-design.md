@@ -368,9 +368,12 @@ Over the helper's stdio, version 1:
        bytes); as OpenSSL's `PKCS12_parse`, the certificate presented is the first one whose
        public key is the key's, and the others follow it as the chain;
      - `keychain`: macOS only, an identity label (at most 256 bytes), signed through
-       `SecKeyCreateSignature`, so a non-extractable key stays in the keychain. The label is
-       compared exactly by the helper: the keychain's own label query is not exact for
-       identities (asked for `a b`, it answered with the identity labelled `a`);
+       `SecKeyCreateSignature`, so a non-extractable key stays in the keychain. The label is the
+       name the P12 carried when it was imported (`security import`; Lamaste's own callers'),
+       which macOS stores on the private key, and it is matched exactly. The keychain applies no
+       label filter to an identity query, and an identity's attributes are its certificate's
+       (labelled with its subject), so the helper finds the key by label and the identity by its
+       certificate's public-key hash, which equals the key's application label;
      - `none`: for a certificate-free fetch.
 
      A failure here is `identity`, with reason `bad_certificate`, `bad_key`, `key_mismatch`,
@@ -699,8 +702,8 @@ and runs:
 
 5. **macOS keychain (both macOS runners, `test/keychain.test.js`):** a temporary keychain added to
    the runner's search list, with an identity imported `-x`. A `keychain` identity completes the
-   handshake and the server sees its certificate. A label that only begins with the identity's
-   is `identity` / `keychain_not_found`. It changes the user's keychain search list for its run, so it runs only
+   handshake and the server sees its certificate. A longer label, a prefix of it and the
+   certificate's subject are each `identity` / `keychain_not_found`. It changes the user's keychain search list for its run, so it runs only
    where `LAMASTE_TLS_KEYCHAIN_TEST=1` is set, as CI sets it on its disposable runners.
 
 The **release workflow** runs tests 2 and 4 again on each platform against the exact binary it

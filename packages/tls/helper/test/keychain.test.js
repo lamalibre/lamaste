@@ -107,20 +107,23 @@ test(
     assert.equal(ok.status?.ok, true, JSON.stringify(ok.status));
     assert.equal(peer, 'agent');
 
-    const missing = await runHelper(
-      frame({
-        port,
-        serverName: 'panel.test',
-        anchors: [root.cert],
-        identity: { kind: 'keychain', label: `${label} missing` },
-      }),
-    );
-    assert.deepEqual(missing.status, {
-      v: 1,
-      ok: false,
-      code: 'identity',
-      reason: 'keychain_not_found',
-    });
+    // The label is the name the P12 carried (the private key's label), matched exactly: not a
+    // longer one, not a prefix, not the certificate's own label (its subject, `agent`).
+    for (const other of [`${label} missing`, 'Lamaste TLS Test', 'agent']) {
+      const missing = await runHelper(
+        frame({
+          port,
+          serverName: 'panel.test',
+          anchors: [root.cert],
+          identity: { kind: 'keychain', label: other },
+        }),
+      );
+      assert.deepEqual(
+        missing.status,
+        { v: 1, ok: false, code: 'identity', reason: 'keychain_not_found' },
+        other,
+      );
+    }
   },
 );
 
