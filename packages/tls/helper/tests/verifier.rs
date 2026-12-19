@@ -406,14 +406,18 @@ fn generated(alg: &'static rcgen::SignatureAlgorithm) -> [KeyPair; 3] {
     std::array::from_fn(|_| KeyPair::generate_for(alg).unwrap())
 }
 
+/// RSA keys from `openssl genpkey` (`LAMASTE_TLS_TEST_OPENSSL`, else the one on PATH): ring signs
+/// RSA but cannot generate it, and no key is committed.
 fn rsa(alg: &'static rcgen::SignatureAlgorithm) -> [KeyPair; 3] {
-    // Test-only keys: ring signs RSA but cannot generate it.
-    let pems = [
-        include_str!("fixtures/rsa-2048-1.pem"),
-        include_str!("fixtures/rsa-2048-2.pem"),
-        include_str!("fixtures/rsa-2048-3.pem"),
-    ];
-    pems.map(|pem| KeyPair::from_pem_and_sign_algo(pem, alg).unwrap())
+    let openssl = std::env::var("LAMASTE_TLS_TEST_OPENSSL").unwrap_or_else(|_| "openssl".into());
+    std::array::from_fn(|_| {
+        let out = std::process::Command::new(&openssl)
+            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+            .output()
+            .expect("openssl genpkey");
+        assert!(out.status.success(), "openssl genpkey failed");
+        KeyPair::from_pem_and_sign_algo(std::str::from_utf8(&out.stdout).unwrap(), alg).unwrap()
+    })
 }
 
 #[test]
@@ -421,7 +425,7 @@ fn a_chain_verifies_for_each_signature_algorithm() {
     chain_of(generated(&rcgen::PKCS_ECDSA_P256_SHA256));
     chain_of(generated(&rcgen::PKCS_ECDSA_P384_SHA384));
     chain_of(generated(&rcgen::PKCS_ED25519));
-    chain_of(rsa(&rcgen::PKCS_RSA_SHA256));
-    chain_of(rsa(&rcgen::PKCS_RSA_SHA384));
-    chain_of(rsa(&rcgen::PKCS_RSA_SHA512));
+    for alg in [&rcgen::PKCS_RSA_SHA256, &rcgen::PKCS_RSA_SHA384, &rcgen::PKCS_RSA_SHA512] {
+        chain_of(rsa(alg));
+    }
 }
