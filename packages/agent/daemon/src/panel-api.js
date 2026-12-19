@@ -1,172 +1,23 @@
 /**
  * Authenticated HTTP proxy to the Lamaste panel server.
  *
- * All requests use mTLS (P12 or macOS Keychain) via curl. The P12 password
- * is passed through a temp config file (-K) so it never appears in process
- * argument lists.
+ * Every request presents the agent's certificate (P12 or macOS Keychain)
+ * through core's transport (`@lamalibre/lamaste/agent` `panelRequest`): the
+ * lamaste-tls helper when it is verified, else curl behind the probe (the
+ * P12 password in a 0600 config file, never in process arguments), the panel
+ * verified inside the TLS handshake either way.
  *
  * Extracted from lamaste-agent/src/lib/panel-api.js — only the functions
  * needed by the daemon's REST API routes are included here.
  */
 
-import crypto from 'node:crypto';
-import { writeFile, unlink } from 'node:fs/promises';
-import path from 'node:path';
-import { execa } from 'execa';
 import { isNpmScope } from '@lamalibre/lamaste';
-import { agentDataDir, runWithPanelCurlTls, sweepStaleCurlConfigs } from '@lamalibre/lamaste/agent';
-
-// ---------------------------------------------------------------------------
-// Curl config file management
-// ---------------------------------------------------------------------------
-
-/**
- * Validate that p12Path and p12Password contain no injection characters.
- * @param {string} p12Path
- * @param {string} p12Password
- */
-function validateCertInputs(p12Path, p12Password) {
-  if (/[\r\n\0]/.test(p12Path)) {
-    throw new Error('p12Path must not contain newline or null characters');
-  }
-  if (/[\r\n\0]/.test(p12Password)) {
-    throw new Error('p12Password must not contain newline or null characters');
-  }
-}
-
-/**
- * Create a temporary curl config file with mTLS cert credentials.
- * Written with mode 0600 — password never in process arg lists.
- * @param {string} baseDir - Directory for temp files
- * @param {string} p12Path
- * @param {string} p12Password
- * @returns {Promise<string>} Path to the temp config file
- */
-async function createCurlConfig(baseDir, p12Path, p12Password) {
-  validateCertInputs(p12Path, p12Password);
-  const suffix = crypto.randomBytes(8).toString('hex');
-  const configPath = path.join(baseDir, `.curl-config-${suffix}.tmp`);
-  const escapedPath = p12Path.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const escapedPass = p12Password.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const content = `cert = "${escapedPath}:${escapedPass}"\ncert-type = "P12"\n`;
-  await writeFile(configPath, content, { flag: 'wx', mode: 0o600 });
-  return configPath;
-}
-
-/**
- * Remove a temporary curl config file.
- * @param {string} configPath
- */
-async function removeCurlConfig(configPath) {
-  try {
-    await unlink(configPath);
-  } catch {
-    // Ignore
-  }
-}
-
-/**
- * Build common curl args for mTLS authentication via config file. The
- * panel is verified inside the TLS handshake, before the client certificate
- * goes out (core `runWithPanelCurlTls`: an IP panel by its own
- * certificate as the only CA, a domain panel by the system's CAs; never
- * `-k`).
- *
- * @param {string} configPath
- * @param {string[]} tlsArgs
- * @returns {string[]}
- */
-function certArgs(configPath, tlsArgs) {
-  return ['-K', configPath, '-s', '-f', '--max-time', '30', ...tlsArgs];
-}
-
-/**
- * Validate and extract a safe HTTPS URL from the last element of a curl
- * argument list.
- * @param {string[]} args
- * @returns {{ safeUrl: string, preArgs: string[] }}
- */
-function extractSafeUrl(args) {
-  const parsed = new URL(args[args.length - 1]);
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Refusing to call curl with non-HTTPS URL: ${parsed.protocol}`);
-  }
-  const preArgs = [];
-  for (let i = 0; i < args.length - 1; i++) {
-    preArgs.push(`${args[i]}`);
-  }
-  return { safeUrl: parsed.href, preArgs };
-}
-
-// ---------------------------------------------------------------------------
-// Core curl execution
-// ---------------------------------------------------------------------------
-
-/**
- * Execute curl with mTLS credentials via a temporary config file.
- * @param {string} baseDir - Directory for temp files
- * @param {string} p12Path
- * @param {string} p12Password
- * @param {string[]} extraArgs
- * @param {object|null|undefined} [pinSource]
- * @returns {Promise<import('execa').ExecaReturnValue>}
- */
-async function curlWithConfig(baseDir, p12Path, p12Password, extraArgs, pinSource) {
-  const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return runWithPanelCurlTls(safeUrl, pinSource, baseDir, async (tlsArgs, curl) => {
-    const configPath = await createCurlConfig(baseDir, p12Path, p12Password);
-    try {
-      // The binary the probe saw, `-q` first (no .curlrc): core `curlCommand`.
-      const command = curl.command([...certArgs(configPath, tlsArgs), ...preArgs, safeUrl]);
-      return await execa(command.file, command.args);
-    } finally {
-      await removeCurlConfig(configPath);
-    }
-  });
-}
-
-/**
- * Execute curl using a macOS Keychain identity for mTLS.
- * @param {string} baseDir - Directory for the panel CA file
- * @param {string} keychainIdentity
- * @param {string[]} extraArgs
- * @param {object|null|undefined} [pinSource]
- * @returns {Promise<import('execa').ExecaReturnValue>}
- */
-async function curlWithKeychain(baseDir, keychainIdentity, extraArgs, pinSource) {
-  const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return runWithPanelCurlTls(safeUrl, pinSource, baseDir, (tlsArgs, curl) => {
-    const command = curl.command([
-      '--cert',
-      keychainIdentity,
-      '-s',
-      '-f',
-      '--max-time',
-      '30',
-      ...tlsArgs,
-      ...preArgs,
-      safeUrl,
-    ]);
-    return execa(command.file, command.args);
-  });
-}
-
-/**
- * Execute an authenticated curl command, dispatching to the correct auth
- * method based on the config. The agent config is also the pin source
- * (`panelServerPubkeySha256`, `panelServerCertificate`).
- *
- * @param {string} baseDir - Directory for temp files
- * @param {object} config - Agent config object
- * @param {string[]} extraArgs
- * @returns {Promise<import('execa').ExecaReturnValue>}
- */
-async function curlAuthenticated(baseDir, config, extraArgs) {
-  if (config.authMethod === 'keychain') {
-    return curlWithKeychain(baseDir, config.keychainIdentity, extraArgs, config);
-  }
-  return curlWithConfig(baseDir, config.p12Path, config.p12Password, extraArgs, config);
-}
+import {
+  agentDataDir,
+  panelJson,
+  panelRequest,
+  sweepStaleCurlConfigs,
+} from '@lamalibre/lamaste/agent';
 
 /**
  * Resolve and validate the panel URL from a config object.
@@ -218,14 +69,37 @@ export function createPanelApiClient(label) {
 
   return {
     /**
-     * Execute an authenticated curl command and parse JSON response.
-     * @param {object} config - Agent config with auth credentials
-     * @param {string[]} curlArgs
-     * @returns {Promise<object>}
+     * One authenticated JSON call whose answer is passed on as it came:
+     * `{ status, body }` with the panel's status and its parsed JSON body
+     * (`null` when empty). A body that is not JSON is refused.
+     * @param {object} config
+     * @param {{ method?: string, url: string, json?: unknown }} request
+     * @returns {Promise<{ status: number, body: unknown }>}
      */
-    async curlAuthenticatedJson(config, curlArgs) {
-      const { stdout } = await curlAuthenticated(baseDir, config, curlArgs);
-      return JSON.parse(stdout);
+    async panelForwardJson(config, { json, ...request }) {
+      const response = await panelRequest(
+        config,
+        json === undefined
+          ? request
+          : {
+              ...request,
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(json),
+            },
+        baseDir,
+      );
+      const text = response.body.toString('utf8');
+      let body = null;
+      if (text.trim() !== '') {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          throw new Error(
+            `The panel answered HTTP ${response.status} with a body that is not JSON`,
+          );
+        }
+      }
+      return { status: response.status, body };
     },
 
     /**
@@ -237,8 +111,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/tunnels`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [url]);
-        return JSON.parse(stdout);
+        return await panelJson(config, { url }, baseDir);
       } catch (err) {
         throw new Error(
           `Failed to fetch tunnels from panel. Details: ${err.stderr || err.message}`,
@@ -255,8 +128,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/tunnels/agent-config`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [url]);
-        return JSON.parse(stdout);
+        return await panelJson(config, { url }, baseDir);
       } catch (err) {
         throw new Error(
           `Failed to fetch agent config from panel. Details: ${err.stderr || err.message}`,
@@ -273,8 +145,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/agents/me/chisel-credential`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [url]);
-        return parseChiselCredential(JSON.parse(stdout));
+        return parseChiselCredential(await panelJson(config, { url }, baseDir));
       } catch (err) {
         throw new Error(
           `Failed to fetch chisel credential from panel. Details: ${err.stderr || err.message}`,
@@ -294,8 +165,7 @@ export function createPanelApiClient(label) {
       const url = `${panelUrl}/api/agents/me/plugin-config/${encodeURIComponent(route)}`;
       let parsed;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [url]);
-        parsed = JSON.parse(stdout);
+        parsed = await panelJson(config, { url }, baseDir);
       } catch (err) {
         throw new Error(
           `Failed to fetch the plugin config for "${route}" from panel. Details: ${err.stderr || err.message}`,
@@ -338,16 +208,7 @@ export function createPanelApiClient(label) {
       const url = `${panelUrl}/api/agents/me/plugin-config/${encodeURIComponent(route)}/ack`;
       let parsed;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [
-          '-X',
-          'POST',
-          '-H',
-          'Content-Type: application/json',
-          '-d',
-          JSON.stringify({ issuedAt }),
-          url,
-        ]);
-        parsed = JSON.parse(stdout);
+        parsed = await panelJson(config, { method: 'POST', url, json: { issuedAt } }, baseDir);
       } catch (err) {
         throw new Error(
           `Failed to acknowledge the plugin config for "${route}". Details: ${err.stderr || err.message}`,
@@ -370,17 +231,17 @@ export function createPanelApiClient(label) {
     async fetchRegistryCredential(config) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/agents/me/registry-credential`;
-      let stdout;
+      let status;
+      let body;
       try {
-        ({ stdout } = await curlAuthenticated(baseDir, config, ['-w', '\n%{http_code}', url]));
+        const response = await panelRequest(config, { url }, baseDir);
+        status = response.status;
+        body = response.body.toString('utf8');
       } catch (err) {
         throw new Error(
           `Failed to fetch registry credential from panel. Details: ${err.stderr || err.message}`,
         );
       }
-      const newline = stdout.lastIndexOf('\n');
-      const status = Number.parseInt(stdout.slice(newline + 1), 10);
-      const body = stdout.slice(0, newline);
       if (status === 404) return null;
       let parsed;
       try {
@@ -427,8 +288,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/agents/me/chisel-credential/rotate`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, ['-X', 'POST', url]);
-        return parseChiselCredential(JSON.parse(stdout));
+        return parseChiselCredential(await panelJson(config, { method: 'POST', url }, baseDir));
       } catch (err) {
         throw new Error(
           `Failed to rotate the chisel credential on the panel. Details: ${err.stderr || err.message}`,
@@ -446,16 +306,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/tunnels/expose-panel`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [
-          '-X',
-          'POST',
-          '-H',
-          'Content-Type: application/json',
-          '-d',
-          JSON.stringify({ port }),
-          url,
-        ]);
-        return JSON.parse(stdout);
+        return await panelJson(config, { method: 'POST', url, json: { port } }, baseDir);
       } catch (err) {
         throw new Error(`Failed to expose panel tunnel. Details: ${err.stderr || err.message}`);
       }
@@ -470,8 +321,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/tunnels/retract-panel`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, ['-X', 'DELETE', url]);
-        return JSON.parse(stdout);
+        return await panelJson(config, { method: 'DELETE', url }, baseDir);
       } catch (err) {
         throw new Error(`Failed to retract panel tunnel. Details: ${err.stderr || err.message}`);
       }
@@ -490,8 +340,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/agents/me/capabilities`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [url]);
-        const parsed = JSON.parse(stdout);
+        const parsed = await panelJson(config, { url }, baseDir);
         // Defensive shape check — bad upstream responses must not produce
         // capability bypass (e.g. an unexpected null becoming "all caps").
         const capabilities = Array.isArray(parsed?.capabilities) ? parsed.capabilities : [];
@@ -513,8 +362,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/agents/me/relay-keys`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [url]);
-        return JSON.parse(stdout);
+        return await panelJson(config, { url }, baseDir);
       } catch (err) {
         throw new Error(`Failed to fetch relay keys. Details: ${err.stderr || err.message}`);
       }
@@ -529,8 +377,7 @@ export function createPanelApiClient(label) {
       const panelUrl = resolvePanelUrl(config);
       const url = `${panelUrl}/api/tunnels/agent-panel-status`;
       try {
-        const { stdout } = await curlAuthenticated(baseDir, config, [url]);
-        return JSON.parse(stdout);
+        return await panelJson(config, { url }, baseDir);
       } catch (err) {
         throw new Error(
           `Failed to fetch panel tunnel status. Details: ${err.stderr || err.message}`,

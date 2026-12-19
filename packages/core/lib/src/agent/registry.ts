@@ -441,7 +441,7 @@ async function migrateServiceFile(label: string): Promise<void> {
       // Write to new path
       const newPath = plistPath(label);
       const dir = path.dirname(newPath);
-      await mkdir(dir, { recursive: true });
+      await mkdir(dir, { recursive: true, mode: 0o700 });
       const tmp = newPath + '.tmp';
       await writeFile(tmp, updated, 'utf8');
       await rename(tmp, newPath);
@@ -461,7 +461,7 @@ async function migrateServiceFile(label: string): Promise<void> {
       // Write to new (user-level) path
       const newPath = systemdUnitPath(label);
       const dir = path.dirname(newPath);
-      await mkdir(dir, { recursive: true });
+      await mkdir(dir, { recursive: true, mode: 0o700 });
       const tmp = newPath + '.tmp';
       await writeFile(tmp, updated, { encoding: 'utf8', mode: 0o644 });
       await rename(tmp, newPath);

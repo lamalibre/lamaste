@@ -10,7 +10,7 @@ import {
   resolveInstalledAgentCli,
   installSyncService,
 } from '@lamalibre/lamaste/agent';
-import { curlAuthenticatedJson } from '../lib/panel-api.js';
+import { panelCallJson } from '../lib/panel-api.js';
 import { convergeWithPanel, describeConverge } from '../lib/converge.js';
 import { refreshPanelServiceUnit } from '../lib/panel-service.js';
 
@@ -108,15 +108,11 @@ export async function runUpdate({ label }) {
             capabilities: p.capabilities || [],
           }));
           try {
-            await curlAuthenticatedJson(config, [
-              '-X',
-              'POST',
-              '-H',
-              'Content-Type: application/json',
-              '-d',
-              JSON.stringify({ plugins: pluginReport }),
-              `${config.panelUrl}/api/agents/plugins/report`,
-            ]);
+            await panelCallJson(config, {
+              method: 'POST',
+              url: `${config.panelUrl}/api/agents/plugins/report`,
+              json: { plugins: pluginReport },
+            });
             task.output = `Reported ${enabledPlugins.length} plugin(s)`;
           } catch {
             task.skip('Server does not support plugin reporting yet');

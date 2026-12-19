@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
-import { writeFile, unlink } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { execa } from 'execa';
 import { assertNoCurlCertificateOption, isNpmScope } from '@lamalibre/lamaste';
 import {
   LAMASTE_DIR,
-  authenticatedPanelCurlTls,
+  PanelHttpError,
   ensurePanelCertificate,
-  runWithPanelCurlTls,
+  panelJson,
+  panelRequest,
   sweepStaleCurlConfigs,
 } from '@lamalibre/lamaste/agent';
 import { formatCurlPinnedPubkey } from './panel-cert.js';
@@ -34,8 +35,8 @@ function warnMissingPin(panelUrl) {
  * enrollment POST): the pin when there is one, checked by curl after the
  * handshake and before the request is sent, with `-k` because an IP panel's
  * certificate is self-signed; `-k` alone on the very first contact. Calls
- * that present the agent's certificate use `authenticatedTlsArgs`, which
- * never uses `-k`.
+ * that present the agent's certificate go through core's `panelRequest`,
+ * which never skips verification.
  *
  * @param {object|null|undefined} pinSource - May carry `panelServerPubkeySha256`
  * @returns {string[]}
@@ -49,210 +50,78 @@ function tlsVerifyArgs(pinSource) {
   return ['-k'];
 }
 
-/**
- * How curl verifies the panel for a call that presents the agent's client
- * certificate (core `authenticatedPanelCurlTls`: inside the TLS handshake,
- * never `-k`). Exported for tests.
- *
- * @param {string} url
- * @param {{ panelServerPubkeySha256?: string, panelServerCertificate?: string } | null | undefined} pinSource
- */
-export function authenticatedTlsArgs(url, pinSource) {
-  return authenticatedPanelCurlTls(url, pinSource, AGENT_DIR);
-}
-
 export { ensurePanelCertificate };
 
 // Curl configs a crash left behind (only stale ones: the directory is shared).
 sweepStaleCurlConfigs(AGENT_DIR);
 
 /**
- * Validate that p12Path and p12Password do not contain newlines or other
- * characters that could break the curl config file format.
- * @param {string} p12Path
- * @param {string} p12Password
- */
-function validateCertInputs(p12Path, p12Password) {
-  if (/[\r\n\0]/.test(p12Path)) {
-    throw new Error('p12Path must not contain newline or null characters');
-  }
-  if (/[\r\n\0]/.test(p12Password)) {
-    throw new Error('p12Password must not contain newline or null characters');
-  }
-}
-
-/**
- * Create a temporary curl config file containing the mTLS cert credentials.
- * The file is written with mode 0600 so only the owner can read it, keeping
- * the P12 password out of process argument lists (invisible to `ps aux`).
- * @param {string} p12Path - Path to client.p12
- * @param {string} p12Password - P12 password
- * @returns {Promise<string>} Path to the temporary config file
- */
-async function createCurlConfig(p12Path, p12Password) {
-  validateCertInputs(p12Path, p12Password);
-  const suffix = crypto.randomBytes(8).toString('hex');
-  const configPath = path.join(AGENT_DIR, `.curl-config-${suffix}.tmp`);
-  // Escape backslashes and double-quotes in the cert path and password to prevent
-  // curl config injection. Curl config files use \" for literal quote and \\ for backslash.
-  const escapedPath = p12Path.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const escapedPass = p12Password.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const content = `cert = "${escapedPath}:${escapedPass}"\ncert-type = "P12"\n`;
-  // O_EXCL (wx flag) prevents symlink attacks — fails if the file already exists
-  await writeFile(configPath, content, { flag: 'wx', mode: 0o600 });
-  return configPath;
-}
-
-/**
- * Remove a temporary curl config file. Errors are silently ignored
- * (the file may already have been cleaned up).
- * @param {string} configPath
- */
-async function removeCurlConfig(configPath) {
-  try {
-    await unlink(configPath);
-  } catch {
-    // Ignore — file may already be gone
-  }
-}
-
-/**
- * Build the common curl args for mTLS authentication.
- * The cert credentials are passed via a config file (-K) so the P12
- * password never appears in process argument lists.
+ * One authenticated call to the panel, over the transport core chooses
+ * (`@lamalibre/lamaste/agent` `panelRequest`: the lamaste-tls helper, or curl
+ * behind the probe when the helper is absent or the identity is a keychain
+ * one; refused when the helper is refused), the panel verified inside the
+ * TLS handshake. Resolves with any HTTP status.
  *
- * The panel is verified inside the TLS handshake (`authenticatedTlsArgs`).
- *
- * @param {string} configPath - Path to the temporary curl config file
- * @param {string[]} tlsArgs - From `authenticatedTlsArgs`
- * @returns {string[]}
- */
-function certArgs(configPath, tlsArgs) {
-  return [
-    '-K',
-    configPath,
-    '-s', // silent
-    '-f', // fail on HTTP errors
-    '--max-time',
-    '30',
-    ...tlsArgs,
-  ];
-}
-
-/**
- * Validate and extract a safe HTTPS URL from the last element of a curl
- * argument list. Parses via `new URL()` (CodeQL-recognised taint sanitiser)
- * and rejects non-HTTPS schemes. Returns just the sanitised href string.
- *
- * @param {string[]} args - curl arguments; the last element must be the URL
- * @returns {{ safeUrl: string, preArgs: string[] }}
- */
-function extractSafeUrl(args) {
-  const parsed = new URL(args[args.length - 1]);
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Refusing to call curl with non-HTTPS URL: ${parsed.protocol}`);
-  }
-  // Build preArgs from scratch — each element is a new string so that
-  // CodeQL's array-level taint from the original args does not propagate.
-  const preArgs = [];
-  for (let i = 0; i < args.length - 1; i++) {
-    preArgs.push(`${args[i]}`);
-  }
-  return { safeUrl: parsed.href, preArgs };
-}
-
-/**
- * Execute a curl command with mTLS credentials passed via a temporary config
- * file.  The config file is created before the call and removed afterwards,
- * regardless of success or failure.
- * @param {string} p12Path
- * @param {string} p12Password
- * @param {string[]} extraArgs - Additional curl arguments (must end with the URL)
- * @param {object|null|undefined} [pinSource] - Optional config carrying the panel server pubkey pin
- * @returns {Promise<import('execa').ExecaReturnValue>}
- */
-async function curlWithConfig(p12Path, p12Password, extraArgs, pinSource) {
-  const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, async (tlsArgs, curl) => {
-    const configPath = await createCurlConfig(p12Path, p12Password);
-    try {
-      // The binary the probe saw, `-q` first (no .curlrc): core `curlCommand`.
-      const command = curl.command([...certArgs(configPath, tlsArgs), ...preArgs, safeUrl]);
-      return await execa(command.file, command.args);
-    } finally {
-      await removeCurlConfig(configPath);
-    }
-  });
-}
-
-/**
- * Execute a curl command using a macOS Keychain identity for mTLS.
- * curl on macOS natively supports Keychain identities via --cert.
- *
- * @param {string} keychainIdentity - Keychain identity name (e.g. "Lamaste Agent (macbook-pro)")
- * @param {string[]} extraArgs - Additional curl arguments (must end with the URL)
- * @param {object|null|undefined} [pinSource] - Optional config carrying the panel server pubkey pin
- * @returns {Promise<import('execa').ExecaReturnValue>}
- */
-async function curlWithKeychain(keychainIdentity, extraArgs, pinSource) {
-  const { safeUrl, preArgs } = extractSafeUrl(extraArgs);
-  return runWithPanelCurlTls(safeUrl, pinSource, AGENT_DIR, (tlsArgs, curl) => {
-    const command = curl.command([
-      '--cert',
-      keychainIdentity,
-      '-s', // silent
-      '-f', // fail on HTTP errors
-      '--max-time',
-      '30',
-      ...tlsArgs,
-      ...preArgs,
-      safeUrl,
-    ]);
-    return execa(command.file, command.args);
-  });
-}
-
-/**
- * Execute an authenticated curl command, dispatching to the correct auth
- * method based on the config.
- *
- * @param {object} config - Agent config carrying `authMethod`, `p12Path`,
- *   `p12Password`, `keychainIdentity`, and the optional pin source.
- * @param {string[]} extraArgs - Curl arguments (must end with the URL).
- * @returns {Promise<import('execa').ExecaReturnValue>}
- */
-async function curlAuthenticated(config, extraArgs) {
-  if (config.authMethod === 'keychain') {
-    return curlWithKeychain(config.keychainIdentity, extraArgs, config);
-  }
-
-  // Default to P12
-  return curlWithConfig(config.p12Path, config.p12Password, extraArgs, config);
-}
-
-/**
- * Execute an authenticated curl command and return the HTTP status with the
- * body — also for an error status, which `-f` turns into curl exit 22 with
- * no body (the write-out still names the status).
- *
- * @param {object} config - Agent config
- * @param {string[]} extraArgs - Curl arguments (must end with the URL)
+ * @param {object} config - Agent config: `authMethod`, `p12Path`,
+ *   `p12Password`, `keychainIdentity`, the pin and the panel certificate
+ * @param {{ method?: string, url: string, json?: unknown }} request
  * @returns {Promise<{ status: number, body: string }>}
  */
-async function curlAuthenticatedStatus(config, extraArgs) {
-  const url = extraArgs[extraArgs.length - 1];
-  const args = [...extraArgs.slice(0, -1), '-w', '\n%{http_code}', url];
-  let stdout;
-  try {
-    ({ stdout } = await curlAuthenticated(config, args));
-  } catch (err) {
-    if (err?.exitCode !== 22 || typeof err.stdout !== 'string') throw err;
-    stdout = err.stdout;
+async function callStatus(config, { json, ...request }) {
+  const response = await panelRequest(
+    config,
+    json === undefined
+      ? request
+      : {
+          ...request,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(json),
+        },
+    AGENT_DIR,
+  );
+  return { status: response.status, body: response.body.toString('utf8') };
+}
+
+/**
+ * {@link callStatus} for a JSON answer: a 2xx is parsed, anything else is a
+ * `PanelHttpError` naming the status (and the panel's `error`).
+ *
+ * @param {object} config
+ * @param {{ method?: string, url: string, json?: unknown }} request
+ * @returns {Promise<any>}
+ */
+function callJson(config, request) {
+  return panelJson(config, request, AGENT_DIR);
+}
+
+/**
+ * The files of a site upload as a `multipart/form-data` body, each a `file`
+ * part named by its base name (as curl's `-F file=@<path>` sent them).
+ *
+ * @param {string[]} localFilePaths
+ * @returns {Promise<{ contentType: string, body: Buffer }>}
+ */
+export async function multipartFiles(localFilePaths) {
+  const boundary = `----lamaste-${crypto.randomBytes(16).toString('hex')}`;
+  const parts = [];
+  for (const filePath of localFilePaths) {
+    const name = path.basename(filePath);
+    if (/["\r\n\\]/.test(name)) {
+      throw new Error(
+        `Cannot upload a file whose name holds a quote, a backslash or a line break: ${name}`,
+      );
+    }
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\n` +
+          'Content-Type: application/octet-stream\r\n\r\n',
+      ),
+      await readFile(filePath),
+      Buffer.from('\r\n'),
+    );
   }
-  const newline = stdout.lastIndexOf('\n');
-  const status = Number.parseInt(stdout.slice(newline + 1), 10);
-  if (!Number.isInteger(status)) throw new Error('curl reported no HTTP status');
-  return { status, body: newline === -1 ? '' : stdout.slice(0, newline) };
+  parts.push(Buffer.from(`--${boundary}--\r\n`));
+  return { contentType: `multipart/form-data; boundary=${boundary}`, body: Buffer.concat(parts) };
 }
 
 /**
@@ -282,8 +151,7 @@ export async function fetchHealth(config) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/health`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(
       `Cannot reach panel at ${url}. ` +
@@ -304,8 +172,7 @@ export async function fetchAgentConfig(config) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/tunnels/agent-config`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(
       `Failed to fetch agent config from panel. ` + `Details: ${err.stderr || err.message}`,
@@ -344,8 +211,8 @@ export async function fetchChiselCredential(config) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/agents/me/chisel-credential`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return parseChiselCredential(JSON.parse(stdout));
+    const parsed = await callJson(config, { url });
+    return parseChiselCredential(parsed);
   } catch (err) {
     throw new Error(
       `Failed to fetch chisel credential from panel. Details: ${err.stderr || err.message}`,
@@ -364,8 +231,8 @@ export async function rotateChiselCredential(config) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/agents/me/chisel-credential/rotate`;
   try {
-    const { stdout } = await curlAuthenticated(config, ['-X', 'POST', url]);
-    return parseChiselCredential(JSON.parse(stdout));
+    const parsed = await callJson(config, { method: 'POST', url });
+    return parseChiselCredential(parsed);
   } catch (err) {
     throw new Error(
       `Failed to rotate the chisel credential on the panel. Details: ${err.stderr || err.message}`,
@@ -416,8 +283,8 @@ export async function fetchPluginConfig(config, route) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/agents/me/plugin-config/${encodeURIComponent(route)}`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return parsePluginConfig(JSON.parse(stdout));
+    const parsed = await callJson(config, { url });
+    return parsePluginConfig(parsed);
   } catch (err) {
     throw new Error(
       `Failed to fetch the plugin config for "${route}" from panel. Details: ${err.stderr || err.message}`,
@@ -437,16 +304,7 @@ export async function acknowledgePluginConfig(config, route, issuedAt) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/agents/me/plugin-config/${encodeURIComponent(route)}/ack`;
   try {
-    const { stdout } = await curlAuthenticated(config, [
-      '-X',
-      'POST',
-      '-H',
-      'Content-Type: application/json',
-      '-d',
-      JSON.stringify({ issuedAt }),
-      url,
-    ]);
-    const parsed = JSON.parse(stdout);
+    const parsed = await callJson(config, { method: 'POST', url, json: { issuedAt } });
     if (parsed?.acknowledged !== true) {
       throw new Error(
         `the panel now issues the secret of ${parsed?.secretIssuedAt ?? 'an unknown time'}`,
@@ -473,7 +331,7 @@ export async function fetchRegistryCredential(config) {
   const url = `${panelUrl}/api/agents/me/registry-credential`;
   let response;
   try {
-    response = await curlAuthenticatedStatus(config, [url]);
+    response = await callStatus(config, { url });
   } catch (err) {
     throw new Error(
       `Failed to fetch a registry credential from the panel. Details: ${err.stderr || err.message}`,
@@ -527,15 +385,7 @@ export async function putHostFacts(config, facts) {
   const url = `${panelUrl}/api/agents/me/host-facts`;
   let response;
   try {
-    response = await curlAuthenticatedStatus(config, [
-      '-X',
-      'PUT',
-      '-H',
-      'Content-Type: application/json',
-      '-d',
-      JSON.stringify(facts),
-      url,
-    ]);
+    response = await callStatus(config, { method: 'PUT', url, json: facts });
   } catch (err) {
     throw new Error(`Failed to report host facts. Details: ${err.stderr || err.message}`);
   }
@@ -566,8 +416,7 @@ export async function fetchRelayKeys(config) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/agents/me/relay-keys`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(`Failed to fetch the relay keys. Details: ${err.stderr || err.message}`);
   }
@@ -582,8 +431,7 @@ export async function fetchTunnels(config) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/tunnels`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(
       `Failed to fetch tunnels from panel. ` + `Details: ${err.stderr || err.message}`,
@@ -600,8 +448,7 @@ export async function fetchSites(config) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/sites`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(`Failed to fetch sites from panel. ` + `Details: ${err.stderr || err.message}`);
   }
@@ -616,18 +463,8 @@ export async function fetchSites(config) {
 export async function createSite(config, body) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/sites`;
-  const curlArgs = [
-    '-X',
-    'POST',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify(body),
-    url,
-  ];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url, json: body });
   } catch (err) {
     throw new Error(`Failed to create site on panel. ` + `Details: ${err.stderr || err.message}`);
   }
@@ -642,10 +479,8 @@ export async function createSite(config, body) {
 export async function deleteSite(config, siteId) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/sites/${encodeURIComponent(siteId)}`;
-  const curlArgs = ['-X', 'DELETE', url];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'DELETE', url });
   } catch (err) {
     throw new Error(`Failed to delete site from panel. ` + `Details: ${err.stderr || err.message}`);
   }
@@ -662,8 +497,7 @@ export async function fetchSiteFiles(config, siteId, dirPath = '.') {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/sites/${encodeURIComponent(siteId)}/files?path=${encodeURIComponent(dirPath)}`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(
       `Failed to fetch site files from panel. ` + `Details: ${err.stderr || err.message}`,
@@ -682,11 +516,18 @@ export async function fetchSiteFiles(config, siteId, dirPath = '.') {
 export async function uploadSiteFiles(config, siteId, dirPath, localFilePaths) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/sites/${encodeURIComponent(siteId)}/files?path=${encodeURIComponent(dirPath)}`;
-  const fileArgs = localFilePaths.flatMap((fp) => ['-F', `file=@${fp}`]);
-  const curlArgs = ['-X', 'POST', ...fileArgs, url];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    const { contentType, body } = await multipartFiles(localFilePaths);
+    const response = await panelRequest(
+      config,
+      { method: 'POST', url, headers: { 'Content-Type': contentType }, body, timeoutMs: 300_000 },
+      AGENT_DIR,
+    );
+    const text = response.body.toString('utf8');
+    if (response.status < 200 || response.status > 299) {
+      throw new PanelHttpError(response.status, text);
+    }
+    return JSON.parse(text);
   } catch (err) {
     throw new Error(`Failed to upload files to site. ` + `Details: ${err.stderr || err.message}`);
   }
@@ -702,18 +543,8 @@ export async function uploadSiteFiles(config, siteId, dirPath, localFilePaths) {
 export async function deleteSiteFile(config, siteId, filePath) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/sites/${encodeURIComponent(siteId)}/files`;
-  const curlArgs = [
-    '-X',
-    'DELETE',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify({ path: filePath }),
-    url,
-  ];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'DELETE', url, json: { path: filePath } });
   } catch (err) {
     throw new Error(
       `Failed to delete site file from panel. ` + `Details: ${err.stderr || err.message}`,
@@ -738,8 +569,7 @@ export async function deleteSiteFile(config, siteId, filePath) {
 export async function fetchTicketInbox(config) {
   const url = `${config.panelUrl}/api/tickets/inbox`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(`Failed to fetch ticket inbox. Details: ${err.stderr || err.message}`);
   }
@@ -753,18 +583,8 @@ export async function fetchTicketInbox(config) {
  */
 export async function validateTicket(config, ticketId) {
   const url = `${config.panelUrl}/api/tickets/validate`;
-  const curlArgs = [
-    '-X',
-    'POST',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify({ ticketId }),
-    url,
-  ];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url, json: { ticketId } });
   } catch (err) {
     throw new Error(`Failed to validate ticket. Details: ${err.stderr || err.message}`);
   }
@@ -779,18 +599,8 @@ export async function validateTicket(config, ticketId) {
  */
 export async function registerTicketInstance(config, scope, transport) {
   const url = `${config.panelUrl}/api/tickets/instances`;
-  const curlArgs = [
-    '-X',
-    'POST',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify({ scope, transport }),
-    url,
-  ];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url, json: { scope, transport } });
   } catch (err) {
     throw new Error(`Failed to register ticket instance. Details: ${err.stderr || err.message}`);
   }
@@ -804,10 +614,8 @@ export async function registerTicketInstance(config, scope, transport) {
  */
 export async function sendInstanceHeartbeat(config, instanceId) {
   const url = `${config.panelUrl}/api/tickets/instances/${encodeURIComponent(instanceId)}/heartbeat`;
-  const curlArgs = ['-X', 'POST', url];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url });
   } catch (err) {
     throw new Error(`Failed to send instance heartbeat. Details: ${err.stderr || err.message}`);
   }
@@ -823,18 +631,8 @@ export async function sendInstanceHeartbeat(config, instanceId) {
  */
 export async function requestTicket(config, scope, instanceId, target) {
   const url = `${config.panelUrl}/api/tickets`;
-  const curlArgs = [
-    '-X',
-    'POST',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify({ scope, instanceId, target }),
-    url,
-  ];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url, json: { scope, instanceId, target } });
   } catch (err) {
     throw new Error(`Failed to request ticket. Details: ${err.stderr || err.message}`);
   }
@@ -848,18 +646,8 @@ export async function requestTicket(config, scope, instanceId, target) {
  */
 export async function reportSessionCreation(config, ticketId) {
   const url = `${config.panelUrl}/api/tickets/sessions`;
-  const curlArgs = [
-    '-X',
-    'POST',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify({ ticketId }),
-    url,
-  ];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url, json: { ticketId } });
   } catch (err) {
     throw new Error(`Failed to report session creation. Details: ${err.stderr || err.message}`);
   }
@@ -873,10 +661,8 @@ export async function reportSessionCreation(config, ticketId) {
  */
 export async function sendSessionHeartbeat(config, sessionId) {
   const url = `${config.panelUrl}/api/tickets/sessions/${encodeURIComponent(sessionId)}/heartbeat`;
-  const curlArgs = ['-X', 'POST', url];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url });
   } catch (err) {
     throw new Error(`Failed to send session heartbeat. Details: ${err.stderr || err.message}`);
   }
@@ -891,18 +677,8 @@ export async function sendSessionHeartbeat(config, sessionId) {
  */
 export async function updateSessionStatus(config, sessionId, status) {
   const url = `${config.panelUrl}/api/tickets/sessions/${encodeURIComponent(sessionId)}`;
-  const curlArgs = [
-    '-X',
-    'PATCH',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify({ status }),
-    url,
-  ];
   try {
-    const { stdout } = await curlAuthenticated(config, curlArgs);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'PATCH', url, json: { status } });
   } catch (err) {
     throw new Error(`Failed to update session status. Details: ${err.stderr || err.message}`);
   }
@@ -995,16 +771,16 @@ export async function curlPostUnauthenticated(url, body, pinSource) {
 // ---------------------------------------------------------------------------
 
 /**
- * Execute an authenticated curl command and parse JSON response.
- * Exported so panel-api-routes.js can proxy requests to the panel server.
+ * One authenticated JSON call to the panel (`{ method, url, json }`), for
+ * commands that call an endpoint this module has no function for. A 2xx
+ * answer is parsed; anything else is a `PanelHttpError`.
  *
  * @param {object} config - Agent config with auth credentials
- * @param {string[]} curlArgs - Curl arguments
- * @returns {Promise<object>}
+ * @param {{ method?: string, url: string, json?: unknown }} request
+ * @returns {Promise<any>}
  */
-export async function curlAuthenticatedJson(config, curlArgs) {
-  const { stdout } = await curlAuthenticated(config, curlArgs);
-  return JSON.parse(stdout);
+export function panelCallJson(config, request) {
+  return callJson(config, request);
 }
 
 /**
@@ -1018,16 +794,7 @@ export async function curlAuthenticatedJson(config, curlArgs) {
 export async function exposePanelTunnel(config, port) {
   const url = `${config.panelUrl}/api/tunnels/expose-panel`;
   try {
-    const { stdout } = await curlAuthenticated(config, [
-      '-X',
-      'POST',
-      '-H',
-      'Content-Type: application/json',
-      '-d',
-      JSON.stringify({ port }),
-      url,
-    ]);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'POST', url, json: { port } });
   } catch (err) {
     throw new Error(`Failed to expose panel tunnel. Details: ${err.stderr || err.message}`);
   }
@@ -1042,8 +809,7 @@ export async function exposePanelTunnel(config, port) {
 export async function retractPanelTunnel(config) {
   const url = `${config.panelUrl}/api/tunnels/retract-panel`;
   try {
-    const { stdout } = await curlAuthenticated(config, ['-X', 'DELETE', url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { method: 'DELETE', url });
   } catch (err) {
     throw new Error(`Failed to retract panel tunnel. Details: ${err.stderr || err.message}`);
   }
@@ -1058,8 +824,7 @@ export async function retractPanelTunnel(config) {
 export async function fetchPanelTunnelStatus(config) {
   const url = `${config.panelUrl}/api/tunnels/agent-panel-status`;
   try {
-    const { stdout } = await curlAuthenticated(config, [url]);
-    return JSON.parse(stdout);
+    return await callJson(config, { url });
   } catch (err) {
     throw new Error(`Failed to fetch panel tunnel status. Details: ${err.stderr || err.message}`);
   }
@@ -1078,16 +843,7 @@ export async function reportJobResult(config, id, result) {
   const panelUrl = resolvePanelUrl(config);
   const url = `${panelUrl}/api/agents/me/jobs/${encodeURIComponent(id)}/result`;
   try {
-    const { stdout } = await curlAuthenticated(config, [
-      '-X',
-      'POST',
-      '-H',
-      'Content-Type: application/json',
-      '-d',
-      JSON.stringify(result),
-      url,
-    ]);
-    const parsed = JSON.parse(stdout);
+    const parsed = await callJson(config, { method: 'POST', url, json: result });
     if (parsed?.ok !== true) throw new Error(parsed?.error ?? 'the panel refused the result');
   } catch (err) {
     throw new Error(`Failed to report job ${id}. Details: ${err.stderr || err.message}`);

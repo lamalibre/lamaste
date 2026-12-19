@@ -113,7 +113,9 @@ function installedPackageDir(name) {
 
 /**
  * A consumer of a copy of the built package (`package.json` and `dist`),
- * with only `zod` and `@types/node` installed beside it, plus `extra`;
+ * with only `@types/node` and the dependencies its declarations name
+ * installed beside it (`zod`; `@lamalibre/lamaste-tls`, whose own name
+ * undici's types), plus `extra`;
  * returns the diagnostics of type-checking `source` with `skipLibCheck` off.
  */
 function typeCheckConsumer(source, extra = []) {
@@ -123,7 +125,7 @@ function typeCheckConsumer(source, extra = []) {
     mkdirSync(own, { recursive: true });
     cpSync(resolve(PACKAGE_DIR, 'package.json'), resolve(own, 'package.json'));
     cpSync(resolve(PACKAGE_DIR, 'dist'), resolve(own, 'dist'), { recursive: true });
-    for (const name of ['zod', '@types/node', ...extra]) {
+    for (const name of ['zod', '@lamalibre/lamaste-tls', 'undici', '@types/node', ...extra]) {
       const link = resolve(root, 'node_modules', name);
       mkdirSync(dirname(link), { recursive: true });
       symlinkSync(installedPackageDir(name), link, 'dir');

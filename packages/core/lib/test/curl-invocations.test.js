@@ -35,10 +35,14 @@ const BUILDERS = new Set([
 /** `file function` → literals there; none presents a client certificate. */
 const SITES = {
   // `curl-check`'s default: the name the probe resolves and verifies.
-  'packages/agent/cli/src/commands/curl-check.js runCurlCheck': 1,
   'packages/server/cli/src/commands/curl-check.js runCurlCheck': 1,
   // The default binary handed to `assertCurlVerifiesInHandshake`.
-  'packages/core/lib/src/agent/panel-curl-tls.ts authenticatedPanelCurlTls': 1,
+  'packages/core/lib/src/agent/panel-curl-tls.ts verifiedAgentCurl': 1,
+  'packages/core/lib/src/tls-transport.ts chooseTlsTransport': 2,
+  // `tls-check`'s probe of the curl on the PATH, and the transport's name in its report.
+  'packages/core/lib/src/tls-transport.ts checkTlsTransports': 2,
+  // The transport's name (`kind: 'curl'`, `transport: 'curl'`), not a program run.
+  'packages/core/lib/src/tls-transport.ts (top level)': 2,
   // The enrollment POST: the token is the credential, no certificate exists
   // yet (`-q` first, its arguments pass `assertNoCurlCertificateOption`).
   'packages/agent/cli/src/lib/panel-api.js curlPostUnauthenticated': 1,
@@ -137,17 +141,32 @@ test('a curl literal is found however it is spelled or used, by its function', (
   assert.deepEqual(curlLiteralSites('x.rs', rs), { 'x.rs c': 1 });
 });
 
-test('the calls that present a certificate run the verified curl', () => {
-  const presenting = [
-    'packages/agent/cli/src/lib/panel-api.js',
-    'packages/agent/daemon/src/panel-api.js',
+test("the calls that present a certificate run the verified curl, or core's transport", () => {
+  // The callers that run curl themselves execute exactly the probed binary.
+  const curlCallers = [
+    'packages/core/lib/src/tls-transport.ts',
     'packages/server/cli/src/panel-api.js',
     'packages/provisioners/admin/src/upgrade.js',
-    'packages/provisioners/agent/src/upgrade.js',
   ];
-  for (const file of presenting) {
+  for (const file of curlCallers) {
     const text = readFileSync(path.join(ROOT, file), 'utf8');
     assert.match(text, /curl\.command\(/, file);
+  }
+  // The agent's callers present its certificate only through core's transport (the lamaste-tls
+  // helper, else the verified curl): no curl of their own for an authenticated call.
+  const transportCallers = [
+    'packages/agent/cli/src/lib/panel-api.js',
+    'packages/agent/daemon/src/panel-api.js',
+    'packages/provisioners/agent/src/upgrade.js',
+  ];
+  for (const file of transportCallers) {
+    const text = readFileSync(path.join(ROOT, file), 'utf8');
+    assert.match(text, /\bpanel(?:Request|Json)\(/, file);
+    assert.doesNotMatch(
+      text,
+      /curl\.command\(|authenticatedPanelCurlTls|runWithPanelCurlTls/,
+      file,
+    );
   }
   const api = readFileSync(
     path.join(ROOT, 'packages/clients/desktop/src-tauri/src/api.rs'),

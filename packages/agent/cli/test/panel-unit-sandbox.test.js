@@ -4,7 +4,8 @@
  * `NoNewPrivileges=`, `ProtectSystem=`, `PrivateTmp=` and `ReadWritePaths=`
  * lines as rendered): agentd calls `assertCurlVerifiesInHandshake` with the
  * agent's data directory as its state directory, and the probe must run
- * there. A second run drops `PrivateTmp=yes`, so /tmp is read-only as
+ * there, and the lamaste-tls helper's private copy must stay writable
+ * (core `tlsHelperCacheDir`, here under this test's home). A second run drops `PrivateTmp=yes`, so /tmp is read-only as
  * `ProtectSystem=strict` leaves it, and adds `ProtectHome=read-only`, so
  * that only the unit's `ReadWritePaths=` are writable (strict alone leaves
  * /home, /root and /run/user writable — the unit sets no `ProtectHome=`,
@@ -23,13 +24,22 @@
  * where `LAMASTE_REQUIRE_UNIT_SANDBOX_TEST=1` (CI's test job): there a
  * missing condition fails the test, so the check cannot quietly stop
  * running.
+ *
+ * A last case runs the helper's own locator (`locateTlsHelper`) inside the
+ * unit, with `.lamalibre` and `lamaste` left 0775 as an older Lamaste under
+ * umask 002 made them: with the parents read-only it cannot repair them and
+ * answers `absent:cache`; after `ensurePanelUnitPaths` (what `lamaste-agent`
+ * runs before writing the unit) it verifies and runs its copy. It needs the
+ * helper's binary in its platform package (CI's tls-helper jobs on Linux);
+ * skipped otherwise — except where `LAMASTE_REQUIRE_UNIT_SANDBOX_HELPER=1`,
+ * where a missing binary fails it.
  */
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -54,6 +64,12 @@ let sandbox;
 let agent;
 let script;
 let curl;
+let service;
+let helperDir;
+let locateScript;
+/** Why the helper case cannot run here, or null. */
+let helperMissing = null;
+const helperRequired = process.env['LAMASTE_REQUIRE_UNIT_SANDBOX_HELPER'] === '1';
 
 before(async () => {
   if (missing && required) throw new Error(`the unit sandbox test cannot run here: ${missing}`);
@@ -65,8 +81,10 @@ before(async () => {
   process.env.HOME = home;
   process.env.LAMALIBRE_LAMASTE_AGENTD_PATH = process.execPath;
   agent = await import('@lamalibre/lamaste/agent');
-  const service = await import('../src/lib/panel-service.js');
-  const unit = await service.generatePanelServiceConfig(LABEL, 9393);
+  service = await import('../src/lib/panel-service.js');
+  // The helper's directory under this test's home, not the account's own.
+  helperDir = agent.tlsHelperCacheDir(home);
+  const unit = await service.generatePanelServiceConfig(LABEL, 9393, { tlsHelperHome: home });
   sandbox = unit
     .split('\n')
     .filter((l) =>
@@ -75,6 +93,7 @@ before(async () => {
   assert.ok(sandbox.includes('ProtectSystem=strict'), unit);
   await mkdir(agent.agentLogsDir(LABEL), { recursive: true, mode: 0o700 });
   await mkdir(agent.agentDataDir(LABEL), { recursive: true, mode: 0o700 });
+  await mkdir(helperDir, { recursive: true, mode: 0o700 });
 
   curl = path.join(work, 'bin', 'curl');
   await mkdir(path.dirname(curl), { mode: 0o755 });
@@ -88,7 +107,16 @@ before(async () => {
 import { assertCurlVerifiesInHandshake } from ${JSON.stringify(core)};
 const curlPath = process.argv[2];
 const stateDir = process.argv[3];
+const helperDir = process.argv[4];
 const out = {};
+try {
+  writeFileSync(helperDir + '/.sandbox-' + process.pid, '');
+  unlinkSync(helperDir + '/.sandbox-' + process.pid);
+  out.helperWritable = true;
+} catch (err) {
+  out.helperWritable = false;
+  out.helperError = err.code;
+}
 try {
   writeFileSync('/tmp/lamaste-sandbox-' + process.pid, '');
   unlinkSync('/tmp/lamaste-sandbox-' + process.pid);
@@ -112,6 +140,25 @@ try {
 console.log(JSON.stringify(out));
 `,
   );
+
+  // The helper's locator, as agentd runs it: this test's home, every step re-run.
+  const tlsClient = import.meta.resolve('@lamalibre/lamaste-tls');
+  locateScript = path.join(work, 'locate.mjs');
+  await writeFile(
+    locateScript,
+    `import { locateTlsHelper } from ${JSON.stringify(tlsClient)};
+const verdict = await locateTlsHelper({ home: process.argv[2], force: true });
+console.log(JSON.stringify(verdict));
+`,
+  );
+  // Is there a helper to locate at all? Asked under another home, so this
+  // home's chain stays as the case sets it.
+  const probeHome = path.join(work, 'probe-home');
+  await mkdir(probeHome, { mode: 0o700 });
+  const { locateTlsHelper } = await import('@lamalibre/lamaste-tls');
+  const found = await locateTlsHelper({ home: probeHome, force: true });
+  if (found.status !== 'verified')
+    helperMissing = `no verified helper here (${found.status}:${found.reason}: ${found.detail})`;
 });
 
 /**
@@ -161,6 +208,11 @@ function onlyItsWritablePaths() {
 
 /** Run the probe script under `properties`, as this user, through systemd. */
 function underSystemd(properties, stateDir) {
+  return runUnderSystemd(properties, [script, curl, stateDir, helperDir]);
+}
+
+/** Run a Node script with `scriptArgs` under `properties`, as this user, through systemd. */
+function runUnderSystemd(properties, scriptArgs) {
   const user = os.userInfo().username;
   const args = [
     '--quiet',
@@ -172,9 +224,7 @@ function underSystemd(properties, stateDir) {
     `--setenv=PATH=${process.env.PATH}`,
     ...properties.map((p) => `--property=${p}`),
     process.execPath,
-    script,
-    curl,
-    stateDir,
+    ...scriptArgs,
   ];
   const root = typeof process.getuid === 'function' && process.getuid() === 0;
   const run = root
@@ -192,6 +242,8 @@ test(
     const out = underSystemd(sandbox, agent.agentDataDir(LABEL));
     assert.equal(out.ok, true, out.error);
     assert.equal(out.tmpWritable, true, 'PrivateTmp=yes: a /tmp of its own');
+    // The lamaste-tls helper makes, repairs and prunes its private copy there.
+    assert.equal(out.helperWritable, true, out.helperError);
     assert.ok(out.entries.includes('curl-verdicts.json'), JSON.stringify(out.entries));
     assert.ok(!out.entries.some((n) => n.startsWith('.curl-probe-')), JSON.stringify(out.entries));
   },
@@ -205,6 +257,7 @@ test(
     const out = underSystemd(onlyItsWritablePaths(), agent.agentDataDir(LABEL));
     assert.equal(out.tmpWritable, false, 'ProtectSystem=strict leaves /tmp read-only');
     assert.equal(out.tmpError, 'EROFS');
+    assert.equal(out.helperWritable, true, out.helperError);
     assert.equal(out.ok, true, out.error);
     assert.ok(out.entries.includes('curl-verdicts.json'), JSON.stringify(out.entries));
     assert.ok(!out.entries.some((n) => n.startsWith('.curl-probe-')), JSON.stringify(out.entries));
@@ -224,5 +277,40 @@ test(
     assert.match(out.error, /could not be made in .*: (EROFS|ENOENT)/);
     assert.match(out.error, /not a finding about curl/);
     assert.doesNotMatch(out.error, /presented a client certificate/);
+  },
+);
+
+test(
+  'the helper’s locator inside the unit: parents an older Lamaste left 0775 are repaired before the unit is written',
+  { skip },
+  async (t) => {
+    // Known only once `before` has asked for a helper, so decided here.
+    if (helperMissing) {
+      if (helperRequired) throw new Error(`the helper case cannot run here: ${helperMissing}`);
+      t.skip(helperMissing);
+      return;
+    }
+    const lamaste = path.dirname(helperDir);
+    const lamalibre = path.dirname(lamaste);
+    await rm(helperDir, { recursive: true, force: true });
+    await mkdir(helperDir, { recursive: true, mode: 0o700 });
+    await chmod(lamalibre, 0o775);
+    await chmod(lamaste, 0o775);
+
+    // Nothing writable but the unit's paths: the locator cannot repair the parents.
+    const before = runUnderSystemd(onlyItsWritablePaths(), [locateScript, home]);
+    assert.equal(before.status, 'absent', JSON.stringify(before));
+    assert.equal(before.reason, 'cache', JSON.stringify(before));
+
+    await service.ensurePanelUnitPaths(LABEL, home);
+    assert.equal((await stat(lamalibre)).mode & 0o777, 0o755);
+    assert.equal((await stat(lamaste)).mode & 0o777, 0o755);
+    assert.equal((await stat(helperDir)).mode & 0o777, 0o700);
+
+    for (const properties of [sandbox, onlyItsWritablePaths()]) {
+      const after = runUnderSystemd(properties, [locateScript, home]);
+      assert.equal(after.status, 'verified', JSON.stringify(after));
+      assert.equal(path.dirname(after.path), helperDir, JSON.stringify(after));
+    }
   },
 );

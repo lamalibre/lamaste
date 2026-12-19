@@ -24,6 +24,8 @@ import {
   panelErrorLogFile,
   agentLogsDir,
   agentDataDir,
+  prepareTlsHelperCacheDir,
+  tlsHelperCacheDir,
   runUserSystemctl,
   restartPanelService,
 } from '@lamalibre/lamaste/agent';
@@ -72,29 +74,40 @@ async function resolveAgentdPath() {
 }
 
 /**
+ * Options of the panel unit's writers. `tlsHelperHome` is the home whose
+ * `.lamalibre/lamaste/tls-helper` the unit keeps writable — the account's
+ * own (core `tlsHelperCacheDir`, from the password database) unless a test
+ * names another.
+ *
+ * @typedef {{ tlsHelperHome?: string }} PanelUnitOptions
+ */
+
+/**
  * Generate the panel service config (plist or systemd unit).
  * @param {string} label - Agent label
  * @param {number} port - HTTP server port
+ * @param {PanelUnitOptions} [options]
  * @returns {Promise<string>}
  */
-export async function generatePanelServiceConfig(label, port) {
+export async function generatePanelServiceConfig(label, port, { tlsHelperHome } = {}) {
   const agentdPath = await resolveAgentdPath();
   if (isDarwin()) {
     return generatePanelPlist(label, port, agentdPath);
   }
-  return generatePanelSystemdUnit(label, port, agentdPath);
+  return generatePanelSystemdUnit(label, port, agentdPath, tlsHelperHome);
 }
 
 /**
  * Write the panel service config file to the appropriate location.
  * @param {string} content - Config file content
  * @param {string} label - Agent label
+ * @param {PanelUnitOptions} [options]
  */
-export async function writePanelServiceConfig(content, label) {
+export async function writePanelServiceConfig(content, label, { tlsHelperHome } = {}) {
   if (isDarwin()) {
     return writePanelPlist(content, label);
   }
-  return writePanelSystemdUnit(content, label);
+  return writePanelSystemdUnit(content, label, tlsHelperHome);
 }
 
 /**
@@ -177,9 +190,9 @@ function generatePanelPlist(label, port, agentdPath) {
 async function writePanelPlist(content, label) {
   const filePath = panelPlistPath(label);
   const dir = path.dirname(filePath);
-  await mkdir(dir, { recursive: true });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
   // Ensure logs directory exists for launchd stdout/stderr
-  await mkdir(agentLogsDir(label), { recursive: true });
+  await mkdir(agentLogsDir(label), { recursive: true, mode: 0o700 });
   const tmp = filePath + '.tmp';
   await writeFile(tmp, content, 'utf8');
   await rename(tmp, filePath);
@@ -200,23 +213,58 @@ const PANEL_UNIT_INSTALL_TARGET = 'default.target';
 /**
  * The panel unit's sandbox. `ProtectSystem=strict` makes every path
  * read-only except those named in `ReadWritePaths`: the agent's logs
- * directory (stdout/stderr) and its data directory
+ * directory (stdout/stderr), its data directory
  * (`~/.lamalibre/lamaste/agents/<label>`: config, plugins, curl configs,
  * the curl verdicts and the curl probe's working directory — core
- * `assertCurlVerifiesInHandshake` with that directory as `stateDir`).
+ * `assertCurlVerifiesInHandshake` with that directory as `stateDir`), and
+ * the lamaste-tls helper's private copy (core `tlsHelperCacheDir`), which
+ * the daemon's calls to the panel make, repair and prune — read-only, the
+ * helper would be `absent:cache` and every call would take curl. `-`: a
+ * directory that does not exist does not fail the unit (the helper makes
+ * it, and `lamaste-agent` makes it before writing the unit).
  * `PrivateTmp=yes` gives the daemon a /tmp of its own, empty and not shared
  * with other processes; nothing the daemon needs lives there.
  *
  * @param {string} label
+ * An account without a home in the password database names no helper
+ * directory: the helper could keep no copy there anyway (`absent:cache`).
+ *
+ * @param {string} label
+ * @param {{ privateTmp?: boolean, tlsHelper?: boolean, tlsHelperHome?: string }} [shape] -
+ *   Earlier versions' units: without `PrivateTmp=yes` (before 5.0), without
+ *   the helper's directory (before 5.1)
  * @returns {string[]}
  */
-export function panelUnitSandbox(label) {
+export function panelUnitSandbox(
+  label,
+  { privateTmp = true, tlsHelper = true, tlsHelperHome } = {},
+) {
+  const helperDir = tlsHelper ? helperCacheDirOf(tlsHelperHome) : null;
   return [
     'NoNewPrivileges=true',
     'ProtectSystem=strict',
-    'PrivateTmp=yes',
-    `ReadWritePaths=${agentLogsDir(label)} ${agentDataDir(label)}`,
+    ...(privateTmp ? ['PrivateTmp=yes'] : []),
+    `ReadWritePaths=${[
+      agentLogsDir(label),
+      agentDataDir(label),
+      ...(helperDir !== null ? [`-${helperDir}`] : []),
+    ].join(' ')}`,
   ];
+}
+
+/**
+ * The helper's directory under `home` (the account's own by default), or
+ * null for an account without a home.
+ *
+ * @param {string | undefined} home
+ * @returns {string | null}
+ */
+function helperCacheDirOf(home) {
+  try {
+    return tlsHelperCacheDir(home);
+  } catch {
+    return null;
+  }
 }
 
 /** @param {string} s */
@@ -268,22 +316,32 @@ export function panelUnitInvocation(content, label) {
 /**
  * The units earlier versions wrote for an agentd and port, byte for byte:
  * 4.0–4.2 (`WantedBy=multi-user.target`) and 4.3–4.16 (`default.target`),
- * both without `PrivateTmp=yes`. A unit that is none of these, nor this
- * version's, was edited by hand.
+ * both without `PrivateTmp=yes`, and 5.0 (without the lamaste-tls helper's
+ * directory). A unit that is none of these, nor this version's, was edited
+ * by hand.
  */
 function earlierPanelSystemdUnits(label, port, agentdPath) {
-  const sandbox = panelUnitSandbox(label).filter((l) => l !== 'PrivateTmp=yes');
-  return ['multi-user.target', PANEL_UNIT_INSTALL_TARGET].map((target) =>
-    renderPanelSystemdUnit(label, port, agentdPath, sandbox, target),
-  );
+  const before50 = panelUnitSandbox(label, { privateTmp: false, tlsHelper: false });
+  return [
+    ...['multi-user.target', PANEL_UNIT_INSTALL_TARGET].map((target) =>
+      renderPanelSystemdUnit(label, port, agentdPath, before50, target),
+    ),
+    renderPanelSystemdUnit(
+      label,
+      port,
+      agentdPath,
+      panelUnitSandbox(label, { tlsHelper: false }),
+      PANEL_UNIT_INSTALL_TARGET,
+    ),
+  ];
 }
 
-function generatePanelSystemdUnit(label, port, agentdPath) {
+function generatePanelSystemdUnit(label, port, agentdPath, tlsHelperHome) {
   return renderPanelSystemdUnit(
     label,
     port,
     agentdPath,
-    panelUnitSandbox(label),
+    panelUnitSandbox(label, { tlsHelperHome }),
     PANEL_UNIT_INSTALL_TARGET,
   );
 }
@@ -444,10 +502,13 @@ async function systemctlAnswer(args) {
  * `ExecStart=` lamaste-agent did not write is refused. Linux only.
  *
  * @param {string} label - Agent label
- * @param {{ restart?: (label: string) => Promise<unknown> }} [deps]
+ * @param {{ restart?: (label: string) => Promise<unknown> } & PanelUnitOptions} [deps]
  * @returns {Promise<{ rewritten: boolean, reenabled: boolean, restarted: boolean, pruned: string[], backup: string | null }>}
  */
-export async function refreshPanelServiceUnit(label, { restart = restartPanelService } = {}) {
+export async function refreshPanelServiceUnit(
+  label,
+  { restart = restartPanelService, tlsHelperHome } = {},
+) {
   const unchanged = {
     rewritten: false,
     reenabled: false,
@@ -475,7 +536,7 @@ export async function refreshPanelServiceUnit(label, { restart = restartPanelSer
     );
   }
   const { port, agentdPath } = invocation;
-  const desired = generatePanelSystemdUnit(label, port, agentdPath);
+  const desired = generatePanelSystemdUnit(label, port, agentdPath, tlsHelperHome);
   const unit = panelSystemdUnitName(label);
 
   if (content === desired) {
@@ -505,6 +566,7 @@ export async function refreshPanelServiceUnit(label, { restart = restartPanelSer
     restart: active && runningAs !== '' ? { invocation: runningAs } : null,
   };
   await writePanelUnitPending(label, owed);
+  await ensurePanelUnitPaths(label, tlsHelperHome);
   await writeFileAtomic(filePath, desired, 0o644);
   const done = await completePanelUnitSteps(label, unit, owed, {
     retry: false,
@@ -611,9 +673,42 @@ async function completePanelUnitSteps(
   return { reenabled, restarted, pruned };
 }
 
-async function writePanelSystemdUnit(content, label) {
-  const logsDir = agentLogsDir(label);
-  await mkdir(logsDir, { recursive: true });
+/**
+ * The directories the panel unit names in `ReadWritePaths`, made (0700)
+ * before a unit naming them is written: systemd's namespace needs them to
+ * exist when the unit starts (the helper's carries `-`, so one removed later
+ * does not fail it, and the helper makes it again).
+ *
+ * The helper's directory is made and repaired by the helper's own code (core
+ * `prepareTlsHelperCacheDir`): its locator drops the group and other write
+ * bits an older Lamaste left on `.lamalibre` and `lamaste`, but inside the
+ * unit those parents are read-only (`ProtectSystem=strict`), so the repair
+ * has to happen here or agentd's calls would be `absent:cache` and take
+ * curl. A directory the repair cannot make usable (another owner, a home
+ * others can write to) is said, not fatal: the panel still runs, on curl.
+ *
+ * Exported for the unit sandbox test, which runs the helper's locator under
+ * systemd before and after it.
+ *
+ * @param {string} label
+ * @param {string} [tlsHelperHome]
+ */
+export async function ensurePanelUnitPaths(label, tlsHelperHome) {
+  await mkdir(agentLogsDir(label), { recursive: true, mode: 0o700 });
+  await mkdir(agentDataDir(label), { recursive: true, mode: 0o700 });
+  const helper = prepareTlsHelperCacheDir(
+    tlsHelperHome === undefined ? {} : { home: tlsHelperHome },
+  );
+  if (helper.status === 'unusable') {
+    process.stderr.write(
+      `  Note: the lamaste-tls helper cannot keep its copy for the panel service: ${helper.detail}.\n` +
+        '        The panel calls the relay through curl until this is fixed; `lamaste-agent tls-check` reports it.\n',
+    );
+  }
+}
+
+async function writePanelSystemdUnit(content, label, tlsHelperHome) {
+  await ensurePanelUnitPaths(label, tlsHelperHome);
 
   const filePath = panelSystemdUnitPath(label);
   await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });

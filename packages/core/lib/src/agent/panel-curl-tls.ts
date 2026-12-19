@@ -28,6 +28,12 @@ import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { assertCurlVerifiesInHandshake } from '../curl-probe.js';
 import type { VerifiedCurl } from '../curl-probe.js';
+import type { HelperVerdict } from '@lamalibre/lamaste-tls';
+import {
+  CURL_PEER_FAILED_VERIFICATION,
+  assertTlsHelperNotRefused,
+  isUntrustedServerError,
+} from '../tls-transport.js';
 import { fetchPanelCertificate, isIpPanelUrl, panelKeyPinOf } from '../panel-tls.js';
 import type { AgentConfig } from './config.js';
 import { updateAgentConfig } from './converge.js';
@@ -61,8 +67,8 @@ const fetched = new Map<string, Promise<string>>();
 /** Certificates found re-issued (same key) by this process, by origin and pin. */
 const renewed = new Map<string, string>();
 
-/** curl's exit code for a server certificate that did not verify. */
-export const CURL_PEER_FAILED_VERIFICATION = 60;
+/** curl's exit code for a server certificate that did not verify (core `tls-transport`). */
+export { CURL_PEER_FAILED_VERIFICATION };
 
 /** The panel's certificate cannot be used to verify it: the remedy is in the message. */
 export class PanelCertificateError extends Error {
@@ -97,6 +103,38 @@ export function pinnedPanelCertificate(
   return pending;
 }
 
+/** How a panel is verified for one authenticated call, whatever the transport. */
+export interface PanelTrust {
+  /** The certificate given as the only anchor (an IP panel), else null: the system's CAs. */
+  readonly certificate: string | null;
+  /** The pinned key, checked as well when there is one. */
+  readonly pin: string | null;
+}
+
+/**
+ * How a call to `url` that presents the agent's client certificate verifies the panel: an IP
+ * panel by its own certificate (stored, or fetched through the pin) and the pin; a domain panel
+ * by the system's CAs, and the pin when there is one. An IP panel without a pin is refused.
+ */
+export async function panelTrust(
+  url: string,
+  source: PanelPinSource | null | undefined,
+): Promise<PanelTrust> {
+  const pin = pinOf(source);
+  if (!isIpPanelUrl(url)) return { certificate: null, pin };
+  const origin = new URL(url).origin;
+  if (!pin) {
+    throw new Error(
+      `No TLS key is pinned for the panel at ${origin}, so it cannot be verified before the client ` +
+        'certificate is presented. Run `lamaste-agent panel reset-pin` or set the agent up again.',
+    );
+  }
+  return {
+    certificate: await pinnedPanelCertificate(origin, pin, source?.panelServerCertificate),
+    pin,
+  };
+}
+
 /** curl's TLS arguments for one authenticated call, and the cleanup of its CA file. */
 export interface PanelCurlTls {
   readonly args: string[];
@@ -107,47 +145,58 @@ export interface PanelCurlTls {
   cleanup(): Promise<void>;
 }
 
+async function curlTlsFor(
+  trust: PanelTrust,
+  curl: VerifiedCurl,
+  dir: string,
+): Promise<PanelCurlTls> {
+  const pinArgs = trust.pin ? ['--pinnedpubkey', `sha256//${trust.pin}`] : [];
+  if (trust.certificate === null) {
+    return { args: pinArgs, curl, certificate: null, cleanup: async () => {} };
+  }
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const caPath = path.join(dir, `.curl-config-${randomBytes(8).toString('hex')}.ca.tmp`);
+  await writeFile(caPath, trust.certificate, { flag: 'wx', mode: 0o600 });
+  return {
+    args: ['--cacert', caPath, ...pinArgs],
+    curl,
+    certificate: trust.certificate,
+    cleanup: () => unlink(caPath).catch(() => {}),
+  };
+}
+
+/**
+ * The curl on the PATH, once the probe has seen it verify inside the handshake — and never while
+ * the lamaste-tls helper is refused (core's transport rule: nothing presents a certificate after a
+ * refused verdict, whatever the transport).
+ */
+async function verifiedAgentCurl(
+  dir: string,
+  locate?: () => Promise<HelperVerdict>,
+): Promise<VerifiedCurl> {
+  await assertTlsHelperNotRefused(locate);
+  return assertCurlVerifiesInHandshake('curl', { stateDir: dir });
+}
+
 /**
  * Check the installed curl verifies in the handshake (core
  * `assertCurlVerifiesInHandshake`), then build curl's TLS arguments for a
  * call to `url` that presents the agent's client certificate. An IP panel's
  * CA goes into a 0600 file in `dir`, named like a curl config file so a
  * start-up sweep (`sweepStaleCurlConfigs`) removes one a crash left behind.
+ *
+ * Throws the refused `TlsHelperError` when the lamaste-tls helper is refused, before curl runs.
+ *
+ * @deprecated Since 5.1 the agent's calls go through `panelRequest`, which takes the
+ *   lamaste-tls helper when it is verified. Kept for callers outside Lamaste that run curl.
  */
 export async function authenticatedPanelCurlTls(
   url: string,
   source: PanelPinSource | null | undefined,
   dir: string,
+  deps: Pick<RunWithPanelCurlTlsDeps, 'locate'> = {},
 ): Promise<PanelCurlTls> {
-  const curl = await assertCurlVerifiesInHandshake('curl', { stateDir: dir });
-  const pin = pinOf(source);
-  const pinArgs = pin ? ['--pinnedpubkey', `sha256//${pin}`] : [];
-  if (!isIpPanelUrl(url)) {
-    return { args: pinArgs, curl, certificate: null, cleanup: async () => {} };
-  }
-  const origin = new URL(url).origin;
-  if (!pin) {
-    throw new Error(
-      `No TLS key is pinned for the panel at ${origin}, so it cannot be verified before the client ` +
-        'certificate is presented. Run `lamaste-agent panel reset-pin` or set the agent up again.',
-    );
-  }
-  const certificate = await pinnedPanelCertificate(origin, pin, source?.panelServerCertificate);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const caPath = path.join(dir, `.curl-config-${randomBytes(8).toString('hex')}.ca.tmp`);
-  await writeFile(caPath, certificate, { flag: 'wx', mode: 0o600 });
-  return {
-    args: ['--cacert', caPath, ...pinArgs],
-    curl,
-    certificate,
-    cleanup: () => unlink(caPath).catch(() => {}),
-  };
-}
-
-function exitCodeOf(err: unknown): unknown {
-  return typeof err === 'object' && err !== null
-    ? (err as { exitCode?: unknown }).exitCode
-    : undefined;
+  return curlTlsFor(await panelTrust(url, source), await verifiedAgentCurl(dir, deps.locate), dir);
 }
 
 /** The same certificate, whatever its PEM layout. */
@@ -162,41 +211,41 @@ function sameCertificate(a: string, b: string): boolean {
 /** Injected in tests. */
 export interface RunWithPanelCurlTlsDeps {
   fetchCertificate?: (origin: string, pin: string) => Promise<string>;
+  /** The helper's locator, `locateTlsHelper` by default (the deprecated curl paths only). */
+  locate?: () => Promise<HelperVerdict>;
 }
 
 /**
- * Run one authenticated curl call to `url` with the TLS arguments of
- * {@link authenticatedPanelCurlTls}, removing the CA file afterwards. When
- * curl refuses an IP panel's certificate (exit 60), the certificate the
- * panel presents now is fetched through the pin, on a connection that
- * presents nothing:
+ * Run one authenticated call to `url` with the trust of {@link panelTrust}, over any transport.
+ * When the server's certificate does not verify against an IP panel's stored certificate (curl's
+ * exit 60, the helper's `untrusted`: core `isUntrustedServerError`), the certificate the panel
+ * presents now is fetched through the pin, on a connection that presents nothing:
  *
  * - another certificate with the pinned key (re-issued): kept for this
  *   process, and the call is retried once with it (converge stores it);
  * - another key, or the same certificate: {@link PanelCertificateError},
  *   naming the remedy. A certificate the pin admits that still does not
  *   verify (expired, not made for this address) is refused the same way.
+ *
+ * A pin the panel's key fails (curl's exit 90, the helper's `pin`) is not followed.
  */
-export async function runWithPanelCurlTls<T>(
+export async function runWithPanelTrust<T>(
   url: string,
   source: PanelPinSource | null | undefined,
-  dir: string,
-  run: (tlsArgs: string[], curl: VerifiedCurl) => Promise<T>,
+  run: (trust: PanelTrust) => Promise<T>,
   deps: RunWithPanelCurlTlsDeps = {},
 ): Promise<T> {
-  const first = await authenticatedPanelCurlTls(url, source, dir);
+  const first = await panelTrust(url, source);
   let refused: unknown;
   try {
-    return await run(first.args, first.curl);
+    return await run(first);
   } catch (err) {
-    if (exitCodeOf(err) !== CURL_PEER_FAILED_VERIFICATION || first.certificate === null) throw err;
+    if (!isUntrustedServerError(err) || first.certificate === null) throw err;
     refused = err;
-  } finally {
-    await first.cleanup();
   }
   const origin = new URL(url).origin;
-  // A certificate was given to curl only with a pin (authenticatedPanelCurlTls).
-  const pin = pinOf(source) as string;
+  // A certificate is used only with a pin (panelTrust).
+  const pin = first.pin as string;
   let current: string;
   try {
     current = await (deps.fetchCertificate ?? fetchPanelCertificate)(origin, pin);
@@ -218,15 +267,43 @@ export async function runWithPanelCurlTls<T>(
   const key = `${origin} ${pin}`;
   renewed.set(key, current);
   fetched.set(key, Promise.resolve(current));
-  const retry = await authenticatedPanelCurlTls(url, source, dir);
   try {
-    return await run(retry.args, retry.curl);
+    return await run(await panelTrust(url, source));
   } catch (err) {
-    if (exitCodeOf(err) === CURL_PEER_FAILED_VERIFICATION) throw unverifiable();
+    if (isUntrustedServerError(err)) throw unverifiable();
     throw err;
-  } finally {
-    await retry.cleanup();
   }
+}
+
+/**
+ * {@link runWithPanelTrust} over curl: each attempt checks the installed curl
+ * (`assertCurlVerifiesInHandshake`) and gives it the TLS arguments of
+ * {@link authenticatedPanelCurlTls}, removing the CA file afterwards. Throws the refused
+ * `TlsHelperError` when the lamaste-tls helper is refused, before curl runs.
+ *
+ * @deprecated Since 5.1 the agent's calls go through `panelRequest`, which takes the lamaste-tls
+ *   helper when it is verified. Kept for callers outside Lamaste that run curl.
+ */
+export async function runWithPanelCurlTls<T>(
+  url: string,
+  source: PanelPinSource | null | undefined,
+  dir: string,
+  run: (tlsArgs: string[], curl: VerifiedCurl) => Promise<T>,
+  deps: RunWithPanelCurlTlsDeps = {},
+): Promise<T> {
+  return runWithPanelTrust(
+    url,
+    source,
+    async (trust) => {
+      const tls = await curlTlsFor(trust, await verifiedAgentCurl(dir, deps.locate), dir);
+      try {
+        return await run(tls.args, tls.curl);
+      } finally {
+        await tls.cleanup();
+      }
+    },
+    deps,
+  );
 }
 
 /** Injected in tests. */

@@ -209,7 +209,8 @@ jobs:
       - name: Build the core library and the client, the binary in its platform package
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          npm run build -w packages/core/lib
+          # The client first: core imports @lamalibre/lamaste-tls (its transport).
+          npm run build -w packages/tls/client -w packages/core/lib
           node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
           npm run build -w packages/tls/client
 

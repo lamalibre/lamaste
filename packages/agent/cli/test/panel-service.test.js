@@ -35,6 +35,8 @@ let unitPath;
 let unitName;
 let agentd;
 let unitState;
+/** The helper's directory under this test's home. */
+let helperDir;
 
 async function systemctlCalls() {
   try {
@@ -85,7 +87,23 @@ before(async () => {
   agent = await import('@lamalibre/lamaste/agent');
   unitPath = agent.panelSystemdUnitPath(LABEL);
   unitName = agent.panelSystemdUnitName(LABEL);
-  service = await import('../src/lib/panel-service.js');
+  // Every writer keeps the helper's directory under this test's home: by
+  // default it is the account's own (core `tlsHelperCacheDir`, from the
+  // password database, never $HOME), which a test must not touch.
+  const real = await import('../src/lib/panel-service.js');
+  const tlsHelperHome = process.env.HOME;
+  helperDir = path.join(tlsHelperHome, '.lamalibre', 'lamaste', 'tls-helper');
+  service = {
+    ...real,
+    generatePanelServiceConfig: (label, port, options = {}) =>
+      real.generatePanelServiceConfig(label, port, { tlsHelperHome, ...options }),
+    writePanelServiceConfig: (content, label, options = {}) =>
+      real.writePanelServiceConfig(content, label, { tlsHelperHome, ...options }),
+    refreshPanelServiceUnit: (label, deps = {}) =>
+      real.refreshPanelServiceUnit(label, { tlsHelperHome, ...deps }),
+    panelUnitSandbox: (label, shape = {}) =>
+      real.panelUnitSandbox(label, { tlsHelperHome, ...shape }),
+  };
 });
 
 after(async () => {
@@ -94,6 +112,20 @@ after(async () => {
 
 /** The unit 4.16 wrote, byte for byte (its generatePanelSystemdUnit). */
 function unitOf416(port = 9393, agentdPath = agentd, wantedBy = 'default.target') {
+  return unitOf(port, agentdPath, wantedBy, [
+    `ReadWritePaths=${agent.agentLogsDir(LABEL)} ${agent.agentDataDir(LABEL)}`,
+  ]);
+}
+
+/** The unit 5.0 wrote, byte for byte: a private /tmp, no helper directory. */
+function unitOf50(port = 9393, agentdPath = agentd) {
+  return unitOf(port, agentdPath, 'default.target', [
+    'PrivateTmp=yes',
+    `ReadWritePaths=${agent.agentLogsDir(LABEL)} ${agent.agentDataDir(LABEL)}`,
+  ]);
+}
+
+function unitOf(port, agentdPath, wantedBy, sandboxTail) {
   return `[Unit]
 Description=Lamaste Agent Panel Server (${LABEL})
 After=network-online.target
@@ -109,7 +141,7 @@ StandardError=append:${agent.panelErrorLogFile(LABEL)}
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=${agent.agentLogsDir(LABEL)} ${agent.agentDataDir(LABEL)}
+${sandboxTail.join('\n')}
 
 [Install]
 WantedBy=${wantedBy}
@@ -155,7 +187,7 @@ test('a new panel unit is enabled into default.target', async () => {
   assert.doesNotMatch(unit, /multi-user\.target/);
 });
 
-test('the panel unit’s sandbox: a private /tmp, writable only its logs and the agent’s data directory', async () => {
+test('the panel unit’s sandbox: a private /tmp, writable only its logs, the agent’s data directory and the helper’s copy', async () => {
   const unit = await service.generatePanelServiceConfig(LABEL, 9393);
   const sandbox = unit
     .split('\n')
@@ -166,8 +198,9 @@ test('the panel unit’s sandbox: a private /tmp, writable only its logs and the
     'NoNewPrivileges=true',
     'ProtectSystem=strict',
     'PrivateTmp=yes',
-    `ReadWritePaths=${agent.agentLogsDir(LABEL)} ${agent.agentDataDir(LABEL)}`,
+    `ReadWritePaths=${agent.agentLogsDir(LABEL)} ${agent.agentDataDir(LABEL)} -${helperDir}`,
   ]);
+  assert.equal(agent.tlsHelperCacheDir(process.env.HOME), helperDir);
   // agentd keeps its curl verdicts, and makes the curl probe's working
   // directory, in the agent's data directory (its panel-api `baseDir`).
   assert.deepEqual(service.panelUnitSandbox(LABEL), sandbox);
@@ -245,6 +278,34 @@ test('a running, enabled 4.16 unit is rewritten, re-enabled and restarted, keepi
   assert.deepEqual(await service.refreshPanelServiceUnit(LABEL, { restart }), nothing);
   assert.deepEqual(await systemctlCalls(), []);
   assert.equal(existsSync(`${unitPath}.bak`), false, 'a unit 4.16 wrote is not kept');
+});
+
+test('a 5.0 unit gains the helper’s directory, is restarted and kept no .bak; the directory is made first', async () => {
+  await rm(helperDir, { recursive: true, force: true });
+  // What an older Lamaste left under umask 002: the helper's locator would
+  // repair these, but cannot inside the unit (its parents are read-only).
+  const lamalibre = path.dirname(path.dirname(helperDir));
+  await chmod(lamalibre, 0o775);
+  await chmod(path.dirname(helperDir), 0o775);
+  await rm(`${unitPath}.bak`, { force: true });
+  await install(unitOf50());
+  await setUnit();
+  const { restarted, restart } = restartRecorder();
+  const result = await service.refreshPanelServiceUnit(LABEL, { restart });
+  assert.equal(result.rewritten, true);
+  assert.equal(result.restarted, true);
+  assert.equal(result.backup, null);
+  assert.deepEqual(restarted, [LABEL]);
+  assert.equal(existsSync(`${unitPath}.bak`), false, 'a unit 5.0 wrote is not kept');
+  assert.match(
+    await readFile(unitPath, 'utf8'),
+    new RegExp(`^ReadWritePaths=.* -${helperDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'),
+  );
+  assert.equal((await stat(helperDir)).mode & 0o777, 0o700);
+  assert.equal((await stat(path.dirname(helperDir))).mode & 0o777, 0o755, 'repaired');
+  assert.equal((await stat(lamalibre)).mode & 0o777, 0o755, 'repaired');
+  await rm(calls, { force: true });
+  await service.refreshPanelServiceUnit(LABEL, { restart });
 });
 
 test('a stopped, disabled pre-4.3 unit is rewritten into default.target and left stopped and disabled', async () => {

@@ -279,7 +279,8 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Build the core library and the SDKs
-        run: npm run build -w packages/core/lib -w packages/tls/client -w packages/sdks/tickets -w packages/sdks/identity
+        # The client first: core imports @lamalibre/lamaste-tls (its transport).
+        run: npm run build -w packages/tls/client -w packages/core/lib -w packages/sdks/tickets -w packages/sdks/identity
 
       - name: Core (the curl probe, the certificate-presenting calls, fetching a panel certificate through its pin, the Node canary)
         run: node --test test/curl-probe.test.js test/curl-invocations.test.js test/panel-tls.test.js test/node-client-cert-canary.test.js
@@ -492,9 +493,11 @@ jobs:
           node-version-file: '.nvmrc'
           cache: 'npm'
 
-      # Without install scripts, as release CI's test job installs.
-      - name: Build the core library (the curl probe's listener)
-        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build -w packages/core/lib
+      # Without install scripts, as release CI's test job installs. The client
+      # first: core imports @lamalibre/lamaste-tls (its transport); it is built
+      # again below with the binary in its platform package.
+      - name: Build the core library (the curl probe's listener, the transport)
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build -w packages/tls/client -w packages/core/lib
         working-directory: .
 
       - name: Behaviour of the built binary
@@ -521,6 +524,17 @@ jobs:
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
 
+      # The agent panel unit's sandbox under systemd, with this binary to
+      # locate: the helper's parents repaired before the unit is written
+      # (the test job runs the other cases there, without a binary).
+      - name: The helper's locator inside the agent panel unit (Linux)
+        if: runner.os == 'Linux'
+        run: node --test --test-timeout=300000 test/panel-unit-sandbox.test.js
+        working-directory: packages/agent/cli
+        env:
+          LAMASTE_REQUIRE_UNIT_SANDBOX_TEST: '1'
+          LAMASTE_REQUIRE_UNIT_SANDBOX_HELPER: '1'
+
       # The root rule, a copy owned by another account and a noexec home.
       - name: Selection and integrity as root (Linux)
         if: runner.os == 'Linux'
@@ -535,16 +549,17 @@ jobs:
       # And that Node's client refuses explicit-parameter EC chains, as the
       # helper does.
       # And on each Node the SDKs' dispatchers give its client's err.code on the
-      # helper (node-errors) and choose their client as documented (sdks);
-      # Node 22 ran both in test:helper above.
+      # helper (node-errors) and choose their client as documented (sdks), and
+      # core's transport carries the agent's panel calls over it (core-transport);
+      # Node 22 ran them in test:helper above.
       - name: P12 verdicts, Node 20
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '20'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      - name: The SDKs' error codes and dispatchers, Node 20
-        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+      - name: The SDKs' error codes and dispatchers, core's transport, Node 20
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js test/core-transport.test.js
         working-directory: packages/tls/client
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
@@ -560,8 +575,8 @@ jobs:
           node-version: '24'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      - name: The SDKs' error codes and dispatchers, Node 24
-        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+      - name: The SDKs' error codes and dispatchers, core's transport, Node 24
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js test/core-transport.test.js
         working-directory: packages/tls/client
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
@@ -571,8 +586,8 @@ jobs:
           node-version: '26'
       - run: node tests/fixtures/p12/node-verdicts.cjs check
       - run: node tests/fixtures/explicit-curve.cjs check
-      - name: The SDKs' error codes and dispatchers, Node 26
-        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js
+      - name: The SDKs' error codes and dispatchers, core's transport, Node 26
+        run: node --test --test-timeout=120000 test/node-errors.test.js test/sdks.test.js test/core-transport.test.js
         working-directory: packages/tls/client
         env:
           LAMASTE_TLS_HELPER: ${{ github.workspace }}/packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
