@@ -61,6 +61,22 @@ sudo npm config set --location=global @lamalibre:registry https://feria.codelama
 
 With a registry credential the panel and agents keep installing plugins through the credential's registry, as before. The installer (`create-lamaste`) deploys the panel server it carries in its own package — a redeploy to `<version>` installs exactly `<version>`, no longer whatever a registry calls `latest`.
 
+### Upgrading to 5.1
+
+5.1 adds Lamaste's TLS helper (`lamaste-tls`), which verifies the panel inside the TLS handshake before any client certificate goes out. npm installs it with the packages as an optional dependency, and a relay's update places the one `create-lamaste` carries, so the update itself needs no extra step. After updating, check each machine:
+
+```bash
+sudo lamaste-server tls-check
+```
+
+```bash
+lamaste-agent tls-check
+```
+
+`verified` means the helper is in use. `absent:<reason>` means the machine keeps 5.0's behaviour (curl behind its probe, with one warning); `refused:<reason>` means the install is damaged and Lamaste will not present a certificate until it is reinstalled. [The TLS Client and `tls-check`](tls-client.md) lists each reason with its remedy. An agent installed with `--omit=optional` gets no helper: reinstall it without that flag. On an agent whose web panel is enabled (`lamaste-agent panel --enable`), run `lamaste-agent update` after installing 5.1: it rewrites the panel's service so `lamaste-agentd` may write its copy of the helper (`~/.lamalibre/lamaste/tls-helper`); until then the panel's daemon reports `absent:cache` and keeps curl.
+
+`lamaste-server curl-check` keeps 5.0's report for the 5.0 cloud provisioner; use `tls-check` for the new one.
+
 ### Upgrading to 4.14
 
 4.14 changes where Lamaste's packages come from (see [above](#where-lamastes-packages-come-from)); nothing else needs migrating. npmjs was frozen on 2026-11-10: its last Lamaste release is **4.12.0**. 4.13.0 and every later release are on the hosted Feria only.
