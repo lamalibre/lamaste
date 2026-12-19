@@ -71,6 +71,86 @@ jobs:
           # here, not skip.
           LAMASTE_REQUIRE_UNIT_SANDBOX_TEST: '1'
 
+  # What release.yml does with the helper's binaries, before any tag: the
+  # release workflows pass actionlint, and pack-release.mjs packs this
+  # checkout with stand-in binaries placed as the release job places the
+  # verified ones — digests.json written from them, every packed binary and
+  # digests.json checked against the verified digests, publish order — and
+  # refuses a binary that is not the verified one.
+  release-path:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: actionlint (pinned release, checksum verified) on the release workflows
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -sSfL -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -version
+          "$RUNNER_TEMP/actionlint" .github/workflows/release.yml .github/workflows/feria.yml
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Place stand-in binaries, as the release job places the verified ones
+        run: |
+          digests='{}'
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            file="$RUNNER_TEMP/lamaste-tls-$platform"
+            head -c 65536 /dev/urandom > "$file"
+            digest="$(sha256sum "$file" | cut -d' ' -f1)"
+            digests="$(jq -c --arg k "$platform" --arg v "$digest" '. + {($k): $v}' <<<"$digests")"
+            install -D -m 0755 "$file" "packages/tls/platforms/$platform/bin/lamaste-tls"
+          done
+          printf '%s\n' "$digests" > "$RUNNER_TEMP/tls-verified.json"
+
+      - name: Build all packages
+        run: npm run build
+
+      - name: Write digests.json
+        run: node packages/tls/client/scripts/digests.mjs write --require-all
+
+      - name: Pack the release, and check what was packed
+        run: |
+          version="$(jq -r .version packages/tls/client/package.json)"
+          node .github/scripts/pack-release.mjs "$version" \
+            --out "$RUNNER_TEMP/packages" --tls-verified "$RUNNER_TEMP/tls-verified.json"
+          jq -r '.packages[].name' "$RUNNER_TEMP/packages/release-manifest.json" | head -5 > "$RUNNER_TEMP/first"
+          printf '%s\n' @lamalibre/lamaste-tls-darwin-arm64 @lamalibre/lamaste-tls-darwin-x64 \
+            @lamalibre/lamaste-tls-linux-arm64 @lamalibre/lamaste-tls-linux-x64 @lamalibre/lamaste-tls \
+            | diff - "$RUNNER_TEMP/first"
+
+      - name: A binary that is not the verified one is refused
+        run: |
+          version="$(jq -r .version packages/tls/client/package.json)"
+          head -c 65536 /dev/urandom > packages/tls/platforms/linux-x64/bin/lamaste-tls
+          node packages/tls/client/scripts/digests.mjs write --require-all
+          if node .github/scripts/pack-release.mjs "$version" \
+            --out "$RUNNER_TEMP/packages-swapped" --tls-verified "$RUNNER_TEMP/tls-verified.json" \
+            > "$RUNNER_TEMP/swapped.log"; then
+            echo "::error::pack-release packed a binary that is not the verified one"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/swapped.log"
+          grep -q 'digests.json linux-x64 is .*, not the verified' "$RUNNER_TEMP/swapped.log"
+          grep -q 'lamaste-tls-linux-x64 bin/lamaste-tls is .*, not the verified' "$RUNNER_TEMP/swapped.log"
+
   # Lamaste's clients verify the panel inside the TLS handshake, before they
   # present a client certificate. Which curl and OpenSSL a runner has decides
   # whether curl may be given the certificate at all (core `curl-probe.ts`
@@ -291,8 +371,9 @@ jobs:
           node-version-file: '.nvmrc'
           cache: 'npm'
 
+      # Without install scripts, as release CI's test job installs.
       - name: Build the core library (the curl probe's listener)
-        run: npm ci --no-audit --no-fund && npm run build -w packages/core/lib
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build -w packages/core/lib
         working-directory: .
 
       - name: Behaviour of the built binary

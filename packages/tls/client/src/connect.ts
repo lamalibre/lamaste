@@ -15,7 +15,12 @@ import {
   unbracket,
   type FrameOptions,
 } from './frame.js';
-import { locateTlsHelper, type HelperVerdict, type VerifiedHelper } from './locate.js';
+import {
+  locateTlsHelper,
+  type HelperUnavailable,
+  type HelperVerdict,
+  type VerifiedHelper,
+} from './locate.js';
 import { MAX_STATUS, parseStatus, type Status } from './status.js';
 
 /** Beyond the frame's own deadlines, the time a status frame may still take. */
@@ -196,6 +201,37 @@ function helperFailure(status: Extract<Status, { ok: false }>): TlsHelperError {
 class CopyMissing extends Error {}
 
 /**
+ * A spawn that failed, as the verdict step 6 would have given: `ENOENT` is the copy pruned in
+ * between (written again by the caller), `ENOEXEC` a binary the kernel does not run
+ * (`refused:protocol`), anything else an environment that will not run it (`absent:exec`).
+ */
+function spawnFailure(file: string, error: unknown): Error {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === 'ENOENT') return new CopyMissing(`${file} does not exist`);
+  const verdict: HelperUnavailable =
+    code === 'ENOEXEC'
+      ? {
+          status: 'refused',
+          reason: 'protocol',
+          detail: `${file} is not a program this system runs`,
+        }
+      : {
+          status: 'absent',
+          reason: 'exec',
+          detail: `${file} cannot be run here (${code ?? 'error'})`,
+        };
+  return new TlsHelperError(
+    verdict.status,
+    `lamaste-tls is ${verdict.status}:${verdict.reason}: ${verdict.detail}`,
+    {
+      reason: verdict.reason,
+      errno: code,
+      helper: verdict,
+    },
+  );
+}
+
+/**
  * Runs `file connect` with `frame` and answers the stream once the helper reports `ok`. `frame`
  * is zero-filled once written. Exported for the process-boundary tests, which pass stand-ins.
  */
@@ -210,7 +246,7 @@ export function openHelperStream(
       child = spawn(file, ['connect'], { env: {}, cwd: '/', stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
       frame.fill(0);
-      reject(error);
+      reject(spawnFailure(file, error));
       return;
     }
     const diagnostics: string[] = [];
@@ -229,7 +265,7 @@ export function openHelperStream(
         return;
       }
       if (kill && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      // A refused connection's helper exits by itself; nothing more is read from it.
+      child.stdin.destroy();
       child.stdout.resume();
       reject(outcome);
     };
@@ -269,7 +305,8 @@ export function openHelperStream(
         return;
       }
       if (!status.ok) {
-        settle(helperFailure(status), false);
+        // Its verdict is given: nothing more is read from it or written to it.
+        settle(helperFailure(status), true);
         return;
       }
       child.stdout.pause();
@@ -289,19 +326,7 @@ export function openHelperStream(
 
     child.once('error', (error: NodeJS.ErrnoException) => {
       frame.fill(0);
-      settle(
-        error.code === 'ENOENT'
-          ? new CopyMissing(error.message)
-          : new TlsHelperError(
-              'absent',
-              `lamaste-tls cannot be run here (${error.code ?? 'error'})`,
-              {
-                reason: 'exec',
-                errno: error.code,
-              },
-            ),
-        true,
-      );
+      settle(spawnFailure(file, error), true);
     });
     child.once('spawn', () => {
       child.stdin.write(frame, () => frame.fill(0));
@@ -367,7 +392,16 @@ export async function connectWith(
   } catch (error) {
     if (!(error instanceof CopyMissing)) throw error;
     if (options.helper !== undefined) {
-      throw new TlsHelperError('absent', `${helper.path} no longer exists`, { reason: 'exec' });
+      const verdict: HelperUnavailable = {
+        status: 'absent',
+        reason: 'exec',
+        detail: `${helper.path} no longer exists`,
+        installPath: helper.installPath,
+      };
+      throw new TlsHelperError('absent', `lamaste-tls is absent:exec: ${verdict.detail}`, {
+        reason: 'exec',
+        helper: verdict,
+      });
     }
   }
   // The copy was pruned by another version's process between verification and spawn.

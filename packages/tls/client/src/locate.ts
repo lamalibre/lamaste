@@ -110,16 +110,27 @@ function readJson(file: string): unknown {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 
-/** This package's version and the digest `digests.json` lists for `key`, if any. */
+/**
+ * This package's version and the digest `digests.json` lists for `key`, if any. Either file
+ * unreadable or not what this package ships is `refused:digest`: without them nothing can be
+ * checked, and they are this package's own bytes.
+ */
 function ownRelease(root: string, key: PlatformKey): { version: string; digest: string | null } {
-  const own = readJson(path.join(root, 'package.json')) as { version?: unknown };
-  if (typeof own.version !== 'string') throw new Error(`${root}/package.json has no version`);
+  let own: { version?: unknown };
+  try {
+    own = readJson(path.join(root, 'package.json')) as typeof own;
+  } catch (error) {
+    refused('digest', `${root}/package.json cannot be read (${errnoOf(error) ?? 'not JSON'})`);
+  }
+  if (typeof own !== 'object' || own === null || typeof own.version !== 'string') {
+    refused('digest', `${root}/package.json names no version`);
+  }
   let digests: unknown;
   try {
     digests = readJson(path.join(root, 'digests.json'));
   } catch (error) {
     if (errnoOf(error) === 'ENOENT') return { version: own.version, digest: null };
-    throw error;
+    refused('digest', `${root}/digests.json cannot be read (${errnoOf(error) ?? 'not JSON'})`);
   }
   const listed =
     typeof digests === 'object' && digests !== null
@@ -127,6 +138,29 @@ function ownRelease(root: string, key: PlatformKey): { version: string; digest: 
       : undefined;
   const digest = typeof listed === 'string' && /^[0-9a-f]{64}$/.test(listed) ? listed : null;
   return { version: own.version, digest };
+}
+
+/**
+ * Errors that say the environment keeps a file from being read (permissions, descriptors, the
+ * disk), not that the file is something else: `absent`, never `refused`.
+ */
+const ENVIRONMENTAL_READ_ERRORS: ReadonlySet<string> = new Set([
+  'ENOENT',
+  'ENOTDIR',
+  'EACCES',
+  'EPERM',
+  'EMFILE',
+  'ENFILE',
+  'EIO',
+]);
+
+/**
+ * Whether a failed read of the install's binary is `absent:package` (the environment) or
+ * `refused:digest` (a symlink — `ELOOP` under `O_NOFOLLOW` —, not a regular file, over 32 MiB,
+ * changed while read, or an error this client does not know: it fails closed).
+ */
+export function installReadVerdict(code: string | undefined): 'absent' | 'refused' {
+  return code !== undefined && ENVIRONMENTAL_READ_ERRORS.has(code) ? 'absent' : 'refused';
 }
 
 /** The bytes of a regular file read through one descriptor opened without following links. */
@@ -173,11 +207,17 @@ function verifiedInstall(options: LocateOptions): {
     absent('platform', `no lamaste-tls build for ${process.platform}-${process.arch}`);
   }
   const name = platformPackageName(key);
+  // This package's own files first: resolution reads its package.json too.
+  const root = options.packageRoot ?? OWN_ROOT;
+  const own = ownRelease(root, key);
   const resolve = options.resolve ?? ((request: string) => ownRequire.resolve(request));
   let manifestPath: string;
   try {
     manifestPath = resolve(`${name}/package.json`);
-  } catch {
+  } catch (error) {
+    if (errnoOf(error) === 'ERR_INVALID_PACKAGE_CONFIG') {
+      refused('version', `${name}'s package.json is not one`);
+    }
     absent('package', `${name} is not installed beside @lamalibre/lamaste-tls`);
   }
   const packageDir = path.dirname(manifestPath);
@@ -187,13 +227,22 @@ function verifiedInstall(options: LocateOptions): {
     absent('package', `${name} resolves inside an archive (${packageDir})`, installPath);
   }
 
-  const root = options.packageRoot ?? OWN_ROOT;
-  const own = ownRelease(root, key);
   let manifest: { name?: unknown; version?: unknown };
   try {
     manifest = readJson(manifestPath) as typeof manifest;
   } catch (error) {
-    absent('package', `${manifestPath} cannot be read (${errnoOf(error) ?? 'invalid'})`);
+    const code = errnoOf(error);
+    if (code !== undefined && ENVIRONMENTAL_READ_ERRORS.has(code)) {
+      absent('package', `${manifestPath} cannot be read (${code})`, installPath);
+    }
+    refused(
+      'version',
+      `${manifestPath} is not a package.json (${code ?? 'not JSON'})`,
+      installPath,
+    );
+  }
+  if (typeof manifest !== 'object' || manifest === null) {
+    refused('version', `${manifestPath} is not a package.json`, installPath);
   }
   if (manifest.name !== name || manifest.version !== own.version) {
     refused(
@@ -220,8 +269,8 @@ function verifiedInstall(options: LocateOptions): {
     read = readNoFollow(installPath);
   } catch (error) {
     const code = errnoOf(error);
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      absent('package', `${name} carries no bin/lamaste-tls`, installPath);
+    if (installReadVerdict(code) === 'absent') {
+      absent('package', `${installPath} cannot be read here (${code ?? 'error'})`, installPath);
     }
     refused(
       'digest',
@@ -269,10 +318,13 @@ function cacheDirectory(home: string, uid: number): string {
     }
     let stats: Stats;
     try {
-      stats = statSync(dir);
+      stats = lstatSync(dir);
     } catch (error) {
       absent('cache', `${dir} is not usable (${errnoOf(error) ?? 'error'})`);
     }
+    // A link (the directory moved elsewhere) is followed, never repaired through: the checks on
+    // the real path below decide.
+    if (stats.isSymbolicLink()) continue;
     if (!stats.isDirectory()) absent('cache', `${dir} is not a directory`);
     // What an older Lamaste left under umask 002: nothing needs group access to it.
     if (stats.uid === uid && (stats.mode & 0o022) !== 0) {
@@ -288,6 +340,24 @@ function cacheDirectory(home: string, uid: number): string {
     real = realpathSync.native(dir);
   } catch (error) {
     absent('cache', `${dir} cannot be resolved (${errnoOf(error) ?? 'error'})`);
+  }
+  // The directory the copy goes in is the caller's own (root's under root) and nobody else's to
+  // write to, sticky or not: in a shared sticky directory another account could hold the name.
+  let own: Stats;
+  try {
+    own = lstatSync(real);
+  } catch (error) {
+    absent('cache', `${real} is not usable (${errnoOf(error) ?? 'error'})`);
+  }
+  if (!own.isDirectory()) absent('cache', `${real} is not a directory`);
+  if (own.uid !== uid) {
+    absent('cache', `${real} is owned by uid ${own.uid}, not ${uid === 0 ? 'root' : `uid ${uid}`}`);
+  }
+  if ((own.mode & 0o022) !== 0) {
+    absent(
+      'cache',
+      `${real} can be written by other accounts (mode ${(own.mode & 0o7777).toString(8)})`,
+    );
   }
   for (let current = real; ; current = path.dirname(current)) {
     let stats: Stats;

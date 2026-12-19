@@ -3,13 +3,15 @@
 // against the real helper.
 
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { once } from 'node:events';
 import test from 'node:test';
 
 import { connectWith, openHelperStream } from '../dist/connect.js';
 import { TlsHelperError } from '../dist/errors.js';
-import { alive, layout, standIn } from './support.js';
+import { alive, layout, scratch, standIn } from './support.js';
 import { locateTlsHelper } from '../dist/locate.js';
 
 const FRAME = () => {
@@ -219,4 +221,61 @@ test('a copy pruned between verification and spawn is written again, once', asyn
   assert.deepEqual(calls, [{}, { force: true }]);
   assert.ok(error instanceof TlsHelperError, String(error));
   assert.notEqual(error.lamasteTlsCode, 'absent');
+});
+
+test('after a failure status the helper is killed, not left running', async () => {
+  const helper = standIn(`
+    await frame();
+    await writeStatus({ v: 1, ok: false, code: 'pin' });
+    process.stdout.write(String(process.pid) + '\\n');
+    setInterval(() => {}, 1000);
+  `);
+  const error = await refusal(openHelperStream(helper, FRAME(), 5000));
+  assert.equal(error.lamasteTlsCode, 'pin');
+  // The stand-in is the only child left of this test: find it by its script path.
+  const { execFileSync } = await import('node:child_process');
+  let running = true;
+  for (let i = 0; i < 100 && running; i++) {
+    try {
+      execFileSync('pgrep', ['-f', helper]);
+      await new Promise((r) => setTimeout(r, 20));
+    } catch {
+      running = false;
+    }
+  }
+  assert.equal(running, false, 'the helper outlived its failure status');
+});
+
+test('a copy the system will not run: absent:exec, or refused:protocol for ENOEXEC', async () => {
+  const notExecutable = standIn('');
+  chmodSync(notExecutable, 0o644);
+  const denied = await refusal(openHelperStream(notExecutable, FRAME(), 5000));
+  assert.deepEqual(
+    [denied.lamasteTlsCode, denied.reason, denied.errno],
+    ['absent', 'exec', 'EACCES'],
+  );
+  assert.deepEqual([denied.helper.status, denied.helper.reason], ['absent', 'exec']);
+
+  const garbage = path.join(scratch(), 'garbage');
+  writeFileSync(garbage, randomBytes(4096), { mode: 0o755 });
+  const unknown = await refusal(openHelperStream(garbage, FRAME(), 5000));
+  assert.deepEqual([unknown.lamasteTlsCode, unknown.reason], ['refused', 'protocol']);
+  assert.deepEqual([unknown.helper.status, unknown.helper.reason], ['refused', 'protocol']);
+});
+
+test('a given helper whose copy is gone: absent:exec, with the verdict', async () => {
+  const { options } = layout();
+  const verified = await locateTlsHelper(options);
+  assert.equal(verified.status, 'verified');
+  rmSync(verified.path);
+  const error = await refusal(
+    connectWith(locateTlsHelper, {
+      host: '127.0.0.1',
+      port: 9,
+      trust: { system: { files: ['/nonexistent'], dirs: [] } },
+      helper: verified,
+    }),
+  );
+  assert.deepEqual([error.lamasteTlsCode, error.reason], ['absent', 'exec']);
+  assert.equal(error.helper.installPath, verified.installPath);
 });

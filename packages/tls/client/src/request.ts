@@ -7,6 +7,22 @@ import type { HelperConnectorOptions } from './connector.js';
 import { helperConnector } from './connector.js';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+
+/**
+ * undici ^7.8.0 needs Node 20.18.1 or later. The rest of this package runs from 20.4.0 (its
+ * `engines`, as core's); only `runRequest` loads undici, so only it checks.
+ */
+export const UNDICI_NODE_FLOOR = [20, 18, 1] as const;
+
+function nodeAtLeast(floor: readonly [number, number, number]): boolean {
+  const have = process.versions.node.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const a = have[i] ?? 0;
+    const b = floor[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return true;
+}
 export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 export interface RunRequestOptions extends HelperConnectorOptions {
@@ -30,6 +46,11 @@ export async function runRequest(options: RunRequestOptions): Promise<RunRequest
   const url = new URL(options.url);
   if (url.protocol !== 'https:')
     throw new TypeError(`runRequest needs an https URL, not ${url.protocol}`);
+  if (!nodeAtLeast(UNDICI_NODE_FLOOR)) {
+    throw new Error(
+      `runRequest needs Node ${UNDICI_NODE_FLOOR.join('.')} or later (undici 7's own floor), not ${process.versions.node}`,
+    );
+  }
   let undici: typeof import('undici');
   try {
     undici = await import('undici');

@@ -77,15 +77,21 @@ test('pack-release refuses a release whose floors are below it, before packing a
       version: '5.0.0',
       dependencies: { '@lamalibre/lamaste': '^4.16.0' },
     });
+    const verifiedFile = path.join(repo, 'verified.json');
+    writeFileSync(verifiedFile, '{}');
     execFileSync('git', ['init', '-q'], { cwd: repo });
     execFileSync('git', ['add', '.'], { cwd: repo });
     let failed;
     try {
-      execFileSync(process.execPath, [packRelease, '5.0.0', '--out', out], {
-        cwd: repo,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      execFileSync(
+        process.execPath,
+        [packRelease, '5.0.0', '--out', out, '--tls-verified', verifiedFile],
+        {
+          cwd: repo,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
     } catch (err) {
       failed = err;
     }
@@ -225,7 +231,7 @@ function helperRelease() {
       ]),
     );
   }
-  return { binaries, digestsBytes, tarballs };
+  return { binaries, digests, digestsBytes, tarballs };
 }
 
 test('the tarball reader: paths, modes and bytes', () => {
@@ -244,25 +250,34 @@ test('the tarball reader: paths, modes and bytes', () => {
   assert.deepEqual(tarballManifest(archive), { name: 'x', version: '1.0.0' });
 });
 
-test('the helper’s packed bytes: the written digests.json, one binary each, its digest', () => {
+test('the helper’s packed bytes: the verified digests, the written digests.json, one binary each', () => {
   const good = helperRelease();
-  assert.deepEqual(tlsReleaseErrors(good.tarballs, good.digestsBytes), []);
+  assert.deepEqual(tlsReleaseErrors(good.tarballs, good.digestsBytes, good.digests), []);
 
   const other = helperRelease();
   const rewritten = Buffer.from(other.digestsBytes.toString().replace(/\n$/, ''));
-  assert.deepEqual(tlsReleaseErrors(other.tarballs, rewritten), [
+  assert.deepEqual(tlsReleaseErrors(other.tarballs, rewritten, other.digests), [
     '@lamalibre/lamaste-tls carries another digests.json than the one written',
   ]);
 
+  // A binary swapped after verification, with a digests.json written from it.
   const swapped = helperRelease();
+  const bad = Buffer.from('swapped after verification');
+  const badDigest = createHash('sha256').update(bad).digest('hex');
+  const forged = { ...swapped.digests, 'linux-x64': badDigest };
+  const forgedBytes = Buffer.from(JSON.stringify(forged));
+  swapped.tarballs.set(
+    '@lamalibre/lamaste-tls',
+    tgz([{ path: 'package/digests.json', bytes: forgedBytes }]),
+  );
   swapped.tarballs.set(
     '@lamalibre/lamaste-tls-linux-x64',
-    tgz([{ path: 'package/bin/lamaste-tls', bytes: swapped.binaries['linux-arm64'], mode: 0o755 }]),
+    tgz([{ path: 'package/bin/lamaste-tls', bytes: bad, mode: 0o755 }]),
   );
-  assert.match(
-    tlsReleaseErrors(swapped.tarballs, swapped.digestsBytes).join(),
-    /linux-x64 bin\/lamaste-tls is [0-9a-f]{64}, digests.json lists/,
-  );
+  assert.deepEqual(tlsReleaseErrors(swapped.tarballs, forgedBytes, swapped.digests), [
+    `digests.json linux-x64 is ${badDigest}, not the verified ${swapped.digests['linux-x64']}`,
+    `@lamalibre/lamaste-tls-linux-x64 bin/lamaste-tls is ${badDigest}, not the verified ${swapped.digests['linux-x64']}`,
+  ]);
 
   const extra = helperRelease();
   extra.tarballs.set(
@@ -273,7 +288,7 @@ test('the helper’s packed bytes: the written digests.json, one binary each, it
     ]),
   );
   assert.match(
-    tlsReleaseErrors(extra.tarballs, extra.digestsBytes).join(),
+    tlsReleaseErrors(extra.tarballs, extra.digestsBytes, extra.digests).join(),
     /darwin-x64 must carry bin\/lamaste-tls alone/,
   );
 
@@ -283,18 +298,31 @@ test('the helper’s packed bytes: the written digests.json, one binary each, it
     tgz([{ path: 'package/bin/lamaste-tls', bytes: notExecutable.binaries['darwin-arm64'] }]),
   );
   assert.match(
-    tlsReleaseErrors(notExecutable.tarballs, notExecutable.digestsBytes).join(),
+    tlsReleaseErrors(
+      notExecutable.tarballs,
+      notExecutable.digestsBytes,
+      notExecutable.digests,
+    ).join(),
     /darwin-arm64 bin\/lamaste-tls is mode 644, not executable/,
   );
 
   const missing = helperRelease();
   missing.tarballs.delete('@lamalibre/lamaste-tls-linux-arm64');
-  const partial = JSON.parse(missing.digestsBytes);
+  const partial = { ...missing.digests };
   delete partial['linux-arm64'];
   assert.deepEqual(
-    tlsReleaseErrors(missing.tarballs, Buffer.from(JSON.stringify(partial))).slice(0, 1),
+    tlsReleaseErrors(missing.tarballs, Buffer.from(JSON.stringify(partial)), missing.digests).slice(
+      0,
+      2,
+    ),
     [
       'digests.json lists darwin-arm64, darwin-x64, linux-x64, not darwin-arm64, darwin-x64, linux-arm64, linux-x64',
+      '@lamalibre/lamaste-tls carries another digests.json than the one written',
     ],
   );
+
+  // Without verified digests for all four, nothing passes.
+  assert.deepEqual(tlsReleaseErrors(good.tarballs, good.digestsBytes, partial), [
+    'the verified digests must name darwin-arm64, darwin-x64, linux-arm64, linux-x64, each a SHA-256',
+  ]);
 });

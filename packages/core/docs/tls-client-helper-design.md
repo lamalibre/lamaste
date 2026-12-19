@@ -75,7 +75,9 @@ packages/tls/
   set on each, so npm installs only the matching one. No install scripts: `--ignore-scripts` holds
   everywhere. `runRequest` alone needs undici: it is an **optional peer dependency** (`^7.8.0`,
   the SDKs' range), loaded on the first `runRequest` call, so the connector and
-  `connectThroughHelper` pull nothing in. Its consumers already depend on undici.
+  `connectThroughHelper` pull nothing in. Its consumers already depend on undici. The package's
+  `engines` stay core's (`>=20.4.0`); undici 7 needs Node 20.18.1, so `runRequest` checks that
+  floor itself and says so before loading it.
 - **In this repository** the client is a workspace (`packages/*/*`); the platform packages are
   not, since npm refuses to install a workspace whose `os` / `cpu` do not match. The root
   package.json (private) lists them as `file:` `optionalDependencies` instead: the lockfile
@@ -123,7 +125,10 @@ that would run the helper calls it.
    `absent:package`: the binary is only looked for at a path `lstat` finds as a regular file under
    a real directory. `tls-check` names the cause.
 3. The platform package's `name` and `version` must equal the expected name and
-   `@lamalibre/lamaste-tls`'s own version. Otherwise: `refused:version`.
+   `@lamalibre/lamaste-tls`'s own version. Otherwise, or when its `package.json` is not JSON:
+   `refused:version`. `@lamalibre/lamaste-tls`'s own `package.json` or `digests.json` that cannot
+   be read or parsed is `refused:digest`: they are the package's own bytes, and nothing can be
+   checked without them.
 
 ### Verifying
 
@@ -132,8 +137,12 @@ that would run the helper calls it.
    build and the pack (_Release workflow_). The file at the resolved path is opened once with
    `O_RDONLY | O_NOFOLLOW`, must be a regular file of at most 32 MiB, and is read whole through
    that descriptor. The SHA-256 of those bytes must equal the one listed for this platform.
-   Otherwise: `refused:digest`. A workspace build writes `digests.json` from the binaries it just
-   built, so a development checkout follows the same rule. There is no "skip the check" switch.
+   Otherwise: `refused:digest`. A read that fails because of the file's nature — a link (`ELOOP`
+   under `O_NOFOLLOW`), not a regular file, over 32 MiB, changed while read, or an error the client
+   does not know — is `refused:digest` too. A read the environment prevents — `EACCES`, `EPERM`,
+   `EMFILE`, `ENFILE`, `EIO`, or the file missing — is `absent:package`. A workspace build writes
+   `digests.json` from the binaries it just built, so a development checkout follows the same
+   rule. There is no "skip the check" switch.
 5. **The bytes that run are a private copy.** The verified bytes, still in memory, are written to
    a per-user cache and the helper is executed from there, never from the npm install:
    - the cache is `<home>/.lamalibre/lamaste/tls-helper/`, where `<home>` comes from the password
@@ -149,9 +158,13 @@ that would run the helper calls it.
      subpath and the agent CLI an explicit mode;
    - **the rule for the chain**: `tls-helper` and every ancestor up to `/` must be writable by
      nobody but the caller's uid or root (owner is the uid or 0, no group or other write bit; a
-     sticky directory such as `/tmp` does not count as writable). When the caller runs as root
-     (`lamaste-server`, `create-lamaste-*` under sudo), all of them must be **owned by root**, the
-     same rule `lamaste-priv` follows. Above `<home>/.lamalibre` nothing is repaired: a home that
+     sticky directory such as `/tmp` does not count as writable). `tls-helper` itself, as its real
+     path resolves, is held to more: it must be **owned by the caller's uid** (root's when the
+     caller is root) and carry no group or other write bit at all, sticky or not — a link from
+     `tls-helper` to a shared sticky directory would otherwise let another account hold the copy's
+     name. A link there is followed, never repaired through. When the caller runs as root
+     (`lamaste-server`, `create-lamaste-*` under sudo), every directory of the chain must be
+     **owned by root**, the same rule `lamaste-priv` follows. Above `<home>/.lamalibre` nothing is repaired: a home that
      another account can write to is reported, not changed;
    - the copy is named by its digest (`<sha256 hex>`). It is written to a temporary name
      (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0600), fsynced, `fchmod`ed to 0500 and renamed into place.
@@ -763,21 +776,31 @@ no hosted runner was available, it is re-run, not skipped.
 
 ## Release workflow
 
-`release.yml` gains a `tls-helper` matrix job (the four targets above), which runs before the
-current pack job:
+`release.yml` gains three jobs before the current pack job, so that no job holding an OIDC token
+runs a package or the repository's tests, and the bytes attested are the bytes built:
 
-1. Build `--locked --release` with a stripped binary and `--remap-path-prefix` (the workspace,
-   `~/.cargo`, `~/.rustup`), at the tag's version. The job checks `--version`, that no path of the
-   runner is left in the binary, and on Linux that it is static.
-2. Run the tests against the built binary: the helper's behaviour (test 2) and the client's
-   suite (tests 3 and 4), and on Linux the root cases under `sudo`.
-3. Attest provenance (`actions/attest-build-provenance`).
-4. Upload the binary as an artifact.
+1. **`tls-helper-build`** (matrix, the four targets above; `contents: read`, cargo only, no npm):
+   build `--locked --release` with a stripped binary and `--remap-path-prefix` (the workspace,
+   `~/.cargo`, `~/.rustup`), at the tag's version. It checks `--version`, that no path of the
+   runner is left in the binary, and on Linux that it is static; uploads the binary as an
+   artifact, and reports its SHA-256 as a job output (one output per platform).
+2. **`tls-helper-test`** (matrix; `contents: read`, no OIDC token): downloads the binary, checks
+   it against the build's SHA-256, installs with `npm ci --ignore-scripts`, and runs the helper's
+   behaviour (test 2), the client's suite (tests 3 and 4), and on Linux the root cases under
+   `sudo`.
+3. **`tls-helper-attest`** (after both; `id-token: write` and `attestations: write` only, no
+   checkout, no npm): downloads the four binaries, checks each against the build's SHA-256, and
+   attests provenance (`actions/attest-build-provenance`).
+
+Every action in `release.yml` and `feria.yml` is pinned by commit SHA, and the tag's version
+reaches shell steps only through `env:`.
 
 The pack job then:
 
-1. Downloads the four binaries and runs `gh attestation verify` on each, against this repository
-   and this workflow. A binary that fails is not packed, and the release stops.
+1. Downloads the four binaries before anything is installed, checks each against the build's
+   SHA-256, and runs `gh attestation verify` on each, against this repository, this workflow and
+   this tag, with `--deny-self-hosted-runners`. A binary that fails is not packed, and the release
+   stops. The verified digests become a step output, which nothing later in the job can change.
 2. Places them in `packages/tls/platforms/*/bin/` (mode 0755).
 3. Writes `packages/tls/client/digests.json` from those exact files. In a checkout,
    `digests.json` and the platform `bin/` directories are git-ignored; the pack job checks that the
@@ -785,8 +808,16 @@ The pack job then:
    platform package.
 4. Checks every platform package carries exactly its one binary.
 5. Packs as today, the platform packages as folders (they are not workspaces), and checks the
-   packed bytes again: the client's `digests.json` is the one written, and each platform tarball's
-   `bin/` holds `lamaste-tls` alone, executable, with the listed digest.
+   packed bytes again against the digests verified in step 1 (`pack-release.mjs --tls-verified`):
+   the written `digests.json` lists exactly those, the client's packed `digests.json` is the one
+   written, and each platform tarball's `bin/` holds `lamaste-tls` alone, executable, with the
+   verified digest. A binary or `digests.json` swapped after verification — by a dependency's
+   install script, say — fails here.
+
+Pull-request CI exercises this path before any tag (`ci.yml` `release-path`): actionlint (a
+pinned release, checksum verified) on `release.yml` and `feria.yml`, then stand-in binaries placed
+as the pack job places the verified ones, `digests.mjs write --require-all`, `pack-release.mjs`
+with their digests, the publish order checked, and a swapped binary refused.
 
 `release-manifest.json` lists the five new packages like any other. `feria.yml` publishes them
 unchanged. Publishing is ordered so that no client package is ever available before its helper

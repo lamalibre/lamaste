@@ -142,17 +142,26 @@ export function isWorkspaceDir(dir, workspaces) {
 
 /**
  * What a release's helper packages must hold, checked on the packed bytes:
- * - the client's `package/digests.json` is byte for byte `digestsBytes`, the
- *   file the release job wrote from the binaries it verified, and lists the
- *   four platforms, each a SHA-256;
+ * - `digestsBytes` (the digests.json the release job wrote) lists exactly
+ *   the `verified` digests — those of the binaries whose attestation was
+ *   verified, before anything was installed or built;
+ * - the client's `package/digests.json` is byte for byte `digestsBytes`;
  * - each platform package carries exactly one file under `bin/`,
- *   `bin/lamaste-tls`, executable, whose SHA-256 is the one listed.
+ *   `bin/lamaste-tls`, executable, whose SHA-256 is the verified one.
  * @param {Map<string, Buffer>} tarballs by package name
  * @param {Buffer} digestsBytes
+ * @param {Record<string, string>} verified platform key → SHA-256 hex
  * @returns {string[]} one message per failure; empty when all hold
  */
-export function tlsReleaseErrors(tarballs, digestsBytes) {
+export function tlsReleaseErrors(tarballs, digestsBytes, verified) {
   const errors = [];
+  const verifiedKeys = Object.keys(verified ?? {}).sort();
+  if (
+    verifiedKeys.join() !== [...TLS_PLATFORMS].sort().join() ||
+    verifiedKeys.some((key) => !/^[0-9a-f]{64}$/.test(String(verified[key])))
+  ) {
+    return [`the verified digests must name ${TLS_PLATFORMS.join(', ')}, each a SHA-256`];
+  }
   let digests;
   try {
     digests = JSON.parse(digestsBytes.toString('utf8'));
@@ -160,14 +169,15 @@ export function tlsReleaseErrors(tarballs, digestsBytes) {
     return ['digests.json is not JSON'];
   }
   const keys = Object.keys(digests ?? {}).sort();
-  if (keys.join() !== [...TLS_PLATFORMS].sort().join()) {
+  if (keys.join() !== verifiedKeys.join()) {
     errors.push(
       `digests.json lists ${keys.join(', ') || 'nothing'}, not ${TLS_PLATFORMS.join(', ')}`,
     );
   }
   for (const key of keys) {
-    if (!/^[0-9a-f]{64}$/.test(String(digests[key])))
-      errors.push(`digests.json ${key} is not a SHA-256`);
+    if (digests[key] !== verified[key]) {
+      errors.push(`digests.json ${key} is ${digests[key]}, not the verified ${verified[key]}`);
+    }
   }
   const client = tarballs.get(TLS_CLIENT);
   if (client === undefined) {
@@ -197,8 +207,8 @@ export function tlsReleaseErrors(tarballs, digestsBytes) {
       errors.push(`${name} bin/lamaste-tls is mode ${bin[0].mode.toString(8)}, not executable`);
     }
     const digest = createHash('sha256').update(bin[0].bytes).digest('hex');
-    if (digest !== digests?.[key]) {
-      errors.push(`${name} bin/lamaste-tls is ${digest}, digests.json lists ${digests?.[key]}`);
+    if (digest !== verified[key]) {
+      errors.push(`${name} bin/lamaste-tls is ${digest}, not the verified ${verified[key]}`);
     }
   }
   return errors;

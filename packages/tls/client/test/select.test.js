@@ -10,15 +10,17 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { locateTlsHelper } from '../dist/locate.js';
-import { PLATFORM, VERSION, cacheDir, layout, sha256, shellScript } from './support.js';
+import { installReadVerdict, locateTlsHelper } from '../dist/locate.js';
+import { PLATFORM, VERSION, cacheDir, layout, scratch, sha256, shellScript } from './support.js';
 
 const mode = (file) => statSync(file).mode & 0o7777;
 
@@ -236,4 +238,67 @@ test('an npm install made under umask 002 (group-writable, as on Ubuntu) is acce
   const verdict = await locateTlsHelper(made.options);
   assert.equal(verdict.status, 'verified', verdict.detail);
   assert.equal(mode(verdict.path), 0o500);
+});
+
+test('refused:digest — this package’s own digests.json or package.json corrupt', async () => {
+  const corruptDigests = layout();
+  writeFileSync(path.join(corruptDigests.options.packageRoot, 'digests.json'), '{not json');
+  const digests = await locateTlsHelper(corruptDigests.options);
+  assert.deepEqual([digests.status, digests.reason], ['refused', 'digest']);
+
+  const corruptOwn = layout();
+  writeFileSync(path.join(corruptOwn.options.packageRoot, 'package.json'), '{not json');
+  const own = await locateTlsHelper(corruptOwn.options);
+  assert.deepEqual([own.status, own.reason], ['refused', 'digest']);
+
+  const noVersion = layout();
+  writeFileSync(path.join(noVersion.options.packageRoot, 'package.json'), '[]');
+  const versionless = await locateTlsHelper(noVersion.options);
+  assert.deepEqual([versionless.status, versionless.reason], ['refused', 'digest']);
+});
+
+test('refused:version — a platform package.json that is not one', async () => {
+  const { installPath, options } = layout();
+  writeFileSync(path.join(path.dirname(path.dirname(installPath)), 'package.json'), '{not json');
+  const verdict = await locateTlsHelper(options);
+  assert.deepEqual([verdict.status, verdict.reason], ['refused', 'version']);
+});
+
+test(
+  'absent:package — a binary this account cannot read',
+  { skip: process.getuid() === 0 },
+  async () => {
+    const { installPath, options } = layout();
+    chmodSync(installPath, 0o000);
+    try {
+      const verdict = await locateTlsHelper(options);
+      assert.deepEqual([verdict.status, verdict.reason], ['absent', 'package'], verdict.detail);
+      assert.match(verdict.detail, /EACCES/);
+    } finally {
+      chmodSync(installPath, 0o755);
+    }
+  },
+);
+
+test('read errors on the binary: the environment is absent, the file’s nature refused', () => {
+  for (const code of ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EMFILE', 'ENFILE', 'EIO']) {
+    assert.equal(installReadVerdict(code), 'absent', code);
+  }
+  for (const code of ['ELOOP', 'ENOTREG', 'EFBIG', 'ECHANGED', 'EOTHER', undefined]) {
+    assert.equal(installReadVerdict(code), 'refused', String(code));
+  }
+});
+
+test('absent:cache — a cache directory that is a link to one others can write, sticky or not', async () => {
+  const { home, options } = layout();
+  const shared = path.join(realpathSync(scratch()), 'shared');
+  mkdirSync(shared);
+  chmodSync(shared, 0o1777);
+  mkdirSync(path.join(home, '.lamalibre', 'lamaste'), { recursive: true, mode: 0o700 });
+  symlinkSync(shared, cacheDir(home));
+  const verdict = await locateTlsHelper(options);
+  assert.deepEqual([verdict.status, verdict.reason], ['absent', 'cache']);
+  assert.match(verdict.detail, /can be written by other accounts/);
+  // Nothing is repaired through the link.
+  assert.equal(mode(shared), 0o1777);
 });

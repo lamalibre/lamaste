@@ -39,13 +39,16 @@ const agent = new Agent({
 });
 const response = await request('https://panel.example.com/api/health', { dispatcher: agent });
 
-// Or one request (needs undici ^7.8.0 installed):
+// Or one request (needs undici ^7.8.0 installed, and so Node 20.18.1 or later):
 const { status, body } = await runRequest({
   url: 'https://panel.example.com/api/health',
   trust: { anchors: caPem, pinSha256: pin },
   identity: { kind: 'p12', data: p12Bytes, password },
 });
 ```
+
+The package runs on Node 20.4.0 or later; `runRequest` alone loads undici, an optional peer
+dependency, which needs Node 20.18.1 or later.
 
 Failures are `TlsHelperError`s (`err.code === 'ERR_LAMASTE_TLS'`), with the helper's verdict in
 `err.lamasteTlsCode` (`untrusted`, `pin`, `name`, `expired`, `connect`, `timeout`, `identity`,

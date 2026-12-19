@@ -1,5 +1,5 @@
 # Runs on a version tag: builds the TLS helper on each of its platforms,
-# tests and attests each binary (tls-helper), then validates, builds and
+# tests and attests each binary (tls-helper-*), then validates, builds and
 # packs the release with exactly those binaries, creates
 # the GitHub Release with the packed tarballs attached (the durable copy the
 # registry can be rebuilt from), then publishes exactly those tarballs to
@@ -16,12 +16,18 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # The lamaste-tls binary of each platform package, built from
-  # packages/tls/helper at the tag, tested where it runs (the helper's own
-  # behaviour tests, and the client's selection, integrity and integration
-  # tests against it) and attested before it is uploaded. Actions are pinned
-  # by commit SHA, as in the CI job that checks the helper.
-  tls-helper:
+  # The lamaste-tls binary of each platform package is built, tested and
+  # attested in three jobs, so that no job holding the OIDC token runs
+  # anything but the attestation, and the bytes attested are the bytes built:
+  #   tls-helper-build   cargo only (no npm), uploads the binary and reports
+  #                      its SHA-256 as a job output;
+  #   tls-helper-test    the helper's and the client's tests against it
+  #                      (npm with --ignore-scripts), no OIDC token;
+  #   tls-helper-attest  id-token and attestations only: no checkout, no npm;
+  #                      checks each binary against the build's SHA-256 and
+  #                      attests it.
+  # Actions are pinned by commit SHA in every job of this workflow.
+  tls-helper-build:
     timeout-minutes: 45
     strategy:
       fail-fast: true
@@ -42,12 +48,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-      id-token: write # the attestation's signing certificate
-      attestations: write
+    # One output per platform: each leg sets only its own, so none overwrites
+    # another's.
+    outputs:
+      sha256-darwin-arm64: ${{ steps.digest.outputs.sha256-darwin-arm64 }}
+      sha256-darwin-x64: ${{ steps.digest.outputs.sha256-darwin-x64 }}
+      sha256-linux-arm64: ${{ steps.digest.outputs.sha256-linux-arm64 }}
+      sha256-linux-x64: ${{ steps.digest.outputs.sha256-linux-x64 }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: The tag is the client's version
         id: version
@@ -72,10 +85,12 @@ jobs:
         working-directory: packages/tls/helper
         env:
           LAMASTE_TLS_VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/lamaste --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup"
-          cargo build --release --locked --target ${{ matrix.target }}
-          bin=target/${{ matrix.target }}/release/lamaste-tls
+          cargo build --release --locked --target "$TARGET"
+          bin="target/$TARGET/release/lamaste-tls"
           test "$("$bin" --version)" = "lamaste-tls 1 $LAMASTE_TLS_VERSION"
           if strings "$bin" | grep -F -e "$GITHUB_WORKSPACE" -e "$HOME/"; then
             echo "::error::the binary names a path of the build machine"
@@ -83,13 +98,74 @@ jobs:
           fi
           if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -Eq 'statically linked|static-pie linked'; fi
           mkdir -p "$RUNNER_TEMP/tls-helper"
-          cp "$bin" "$RUNNER_TEMP/tls-helper/lamaste-tls-${{ matrix.platform }}"
+          cp "$bin" "$RUNNER_TEMP/tls-helper/lamaste-tls-$PLATFORM"
+
+      - name: The binary's SHA-256
+        id: digest
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          digest="$(shasum -a 256 "$RUNNER_TEMP/tls-helper/lamaste-tls-$PLATFORM" | cut -d' ' -f1)"
+          echo "$PLATFORM $digest"
+          echo "sha256-$PLATFORM=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lamaste-tls-${{ matrix.platform }}
+          path: ${{ runner.temp }}/tls-helper/lamaste-tls-${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # Tests 2, 3 and 4 of the design against the exact binary built, where it
+  # runs. Holds no OIDC token: what runs here cannot sign anything.
+  tls-helper-test:
+    needs: tls-helper-build
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-latest
+            platform: darwin-arm64
+          - os: macos-15-intel
+            platform: darwin-x64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Download the binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lamaste-tls-${{ matrix.platform }}
+          path: ${{ runner.temp }}/tls-helper
+
+      - name: It is the binary built
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILT: ${{ needs.tls-helper-build.outputs[format('sha256-{0}', matrix.platform)] }}
+        run: |
+          file="$RUNNER_TEMP/tls-helper/lamaste-tls-$PLATFORM"
+          test -n "$BUILT"
+          test "$(shasum -a 256 "$file" | cut -d' ' -f1)" = "$BUILT"
+          chmod 0755 "$file"
+          echo "LAMASTE_TLS_HELPER=$file" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'npm'
+          package-manager-cache: false
 
       # The tests make their certificates with OpenSSL 3 or later; on macOS the
       # PATH has LibreSSL or OpenSSL 1.1.1, so name Homebrew's openssl@3 there.
@@ -98,11 +174,10 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then bin="$(brew --prefix openssl@3)/bin/openssl"; else bin="$(command -v openssl)"; fi
           echo "the tests use: $bin: $("$bin" version)"
           echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV"
-          echo "LAMASTE_TLS_HELPER=$RUNNER_TEMP/tls-helper/lamaste-tls-${{ matrix.platform }}" >> "$GITHUB_ENV"
 
       - name: Build the core library and the client, the binary in its platform package
         run: |
-          npm ci --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run build -w packages/core/lib
           node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
           npm run build -w packages/tls/client
@@ -122,21 +197,44 @@ jobs:
             "LAMASTE_TLS_TEST_OPENSSL=$LAMASTE_TLS_TEST_OPENSSL" \
             "$(command -v node)" --test --test-timeout=120000 packages/tls/client/test/root/root.test.js
 
-      - name: Attest the binary's provenance
+  # The only job that holds an OIDC token before the release: it runs no code
+  # of this repository and no package, only the attestation, on the bytes the
+  # build reported.
+  tls-helper-attest:
+    needs: [tls-helper-build, tls-helper-test]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # the attestation's signing certificate
+      attestations: write
+
+    steps:
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lamaste-tls-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/tls-helper
+
+      - name: They are the binaries built
+        env:
+          BUILT: ${{ toJSON(needs.tls-helper-build.outputs) }}
+        run: |
+          cd "$RUNNER_TEMP/tls-helper"
+          files=(*)
+          test "${files[*]}" = "lamaste-tls-darwin-arm64 lamaste-tls-darwin-x64 lamaste-tls-linux-arm64 lamaste-tls-linux-x64"
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            want="$(jq -r --arg k "sha256-$platform" '.[$k] // ""' <<<"$BUILT")"
+            test -n "$want"
+            test "$(sha256sum "lamaste-tls-$platform" | cut -d' ' -f1)" = "$want"
+          done
+
+      - name: Attest the binaries' provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ runner.temp }}/tls-helper/lamaste-tls-${{ matrix.platform }}
-
-      - name: Upload the binary
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: lamaste-tls-${{ matrix.platform }}
-          path: ${{ runner.temp }}/tls-helper/lamaste-tls-${{ matrix.platform }}
-          if-no-files-found: error
-          retention-days: 7
+          subject-path: ${{ runner.temp }}/tls-helper/lamaste-tls-*
 
   release:
-    needs: tls-helper
+    needs: [tls-helper-build, tls-helper-attest]
     runs-on: ubuntu-latest
     permissions:
       contents: write # the GitHub Release and its assets
@@ -144,22 +242,15 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version-file: '.nvmrc'
           cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Check formatting
-        run: npm run format:check
-
-      - name: Lint
-        run: npm run lint
 
       - name: Extract version from tag
         id: version
@@ -172,36 +263,67 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/tls-helper
 
-      # Each binary must carry this repository's attestation, signed by this
-      # workflow at this tag; one that does not is not packed.
-      - name: Verify each binary's attestation, and place it in its platform package
+      # Before any package is installed: each binary must be the one built and
+      # carry this repository's attestation, signed by this workflow at this
+      # tag on a GitHub-hosted runner. The verified digests become this step's
+      # output, which nothing later in the job can change, and pack-release
+      # checks digests.json and every packed binary against them.
+      - name: Verify each binary's attestation
+        id: verified
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILT: ${{ toJSON(needs.tls-helper-build.outputs) }}
         run: |
+          digests='{}'
           for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
             file="$RUNNER_TEMP/tls-helper/lamaste-tls-$platform"
+            want="$(jq -r --arg k "sha256-$platform" '.[$k] // ""' <<<"$BUILT")"
+            test -n "$want"
+            test "$(sha256sum "$file" | cut -d' ' -f1)" = "$want"
             gh attestation verify "$file" \
               --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-ref "$GITHUB_REF"
-            install -D -m 0755 "$file" "packages/tls/platforms/$platform/bin/lamaste-tls"
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+            digests="$(jq -c --arg k "$platform" --arg v "$want" '. + {($k): $v}' <<<"$digests")"
+          done
+          echo "digests=$digests" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Place the binaries in their platform packages
+        run: |
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            install -D -m 0755 "$RUNNER_TEMP/tls-helper/lamaste-tls-$platform" \
+              "packages/tls/platforms/$platform/bin/lamaste-tls"
           done
 
       - name: Build all packages
         run: npm run build
 
-      # From the files just placed, after the build: what is packed is checked
-      # against this file (pack-release.mjs).
       - name: Write digests.json
         run: node packages/tls/client/scripts/digests.mjs write --require-all
 
+      # digests.json and each platform tarball's binary must equal what was
+      # verified above (pack-release.mjs, --tls-verified).
       - name: Pack the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERIFIED: ${{ steps.verified.outputs.digests }}
         run: |
-          node .github/scripts/pack-release.mjs "${{ steps.version.outputs.version }}" \
-            --out "${RUNNER_TEMP}/packages"
+          printf '%s\n' "$VERIFIED" > "$RUNNER_TEMP/tls-verified.json"
+          node .github/scripts/pack-release.mjs "$VERSION" \
+            --out "$RUNNER_TEMP/packages" --tls-verified "$RUNNER_TEMP/tls-verified.json"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: Lamaste v${{ steps.version.outputs.version }}
           generate_release_notes: true
