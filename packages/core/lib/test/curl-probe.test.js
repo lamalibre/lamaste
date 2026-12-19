@@ -121,6 +121,53 @@ const presentsNone = [
   '      certificate_list, length=0',
 ];
 
+/**
+ * `lines` as OpenSSL up to 3.1 prints them: `Received Record` where 3.2 on print `Received TLS
+ * Record` (ssl/t1_trce.c); nothing else this parser reads differs between the two.
+ */
+const openssl30 = (lines) =>
+  lines.map((line) => line.replace(/^(Sent|Received) TLS Record$/, '$1 Record'));
+
+test('readProbeTrace: the same verdicts from the record header of OpenSSL up to 3.1', () => {
+  const cases = [
+    [...flight(1), ...presentsNone, mark('ENDED 1')],
+    [...flight(1), ...presents, mark('ENDED 1')],
+    [...flight(1, { alpn: false }), ...presentsNone, mark('ENDED 1')],
+    flight(1),
+    [...flight(1).slice(0, 8), mark('ENDED 1')],
+    [...flight(1), mark('ENDED 1'), ...flight(2).slice(1)],
+  ];
+  for (const lines of cases) {
+    assert.notDeepEqual(openssl30(lines), lines);
+    assert.deepEqual(read(openssl30(lines)), read(lines));
+  }
+  assert.equal(
+    read(openssl30([...flight(1), ...presents, mark('ENDED 1')])).certificatePresented,
+    true,
+  );
+  // A header OpenSSL never prints is no record.
+  assert.equal(read(['Received DTLS Record', '    ClientHello, Length=224']).handshakeSeen, false);
+  assert.equal(read(['Received  Record', '    ClientHello, Length=224']).handshakeSeen, false);
+});
+
+// The listener's traces as OpenSSL 3.0 (Node 20.20.2) and 3.6 printed them, a TLS 1.3 client
+// presenting its certificate and one presenting none (nonce NONCE).
+for (const openssl of ['3.0', '3.6']) {
+  test(`readProbeTrace: a trace OpenSSL ${openssl} printed`, () => {
+    const trace = (name) =>
+      readProbeTrace(
+        readFileSync(
+          new URL(`./fixtures/probe-traces/openssl-${openssl}-${name}.txt`, import.meta.url),
+          'utf8',
+        ),
+        NONCE,
+      );
+    const whole = { handshakeSeen: true, complete: true, forged: false };
+    assert.deepEqual(trace('no-certificate'), { ...whole, certificatePresented: false });
+    assert.deepEqual(trace('certificate'), { ...whole, certificatePresented: true });
+  });
+}
+
 test('readProbeTrace: a ClientHello and a non-empty certificate_list, received only', () => {
   assert.deepEqual(read([...flight(1), ...presentsNone, mark('ENDED 1')]), {
     handshakeSeen: true,

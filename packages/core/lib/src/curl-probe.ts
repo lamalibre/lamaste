@@ -418,8 +418,13 @@ function selfSigned(cn: string): ProbeIdentity {
 /** The prefix of the listener's own lines in its trace: `LAMASTE-PROBE <nonce> `. */
 const MARK = 'LAMASTE-PROBE';
 
-/** A record header, a handshake message and a certificate list as OpenSSL prints them. */
-const RECORD_HEADER = /^(Sent|Received) TLS Record$/;
+/**
+ * A record header, a handshake message and a certificate list as OpenSSL prints them. The record
+ * header is `Received Record` up to OpenSSL 3.1 (Node 20, Node 22 before 22.20, Node 24 before
+ * 24.5, and a Node built against such a system OpenSSL) and `Received TLS Record` from 3.2 on; the
+ * other lines read here are the same in both (test/fixtures/probe-traces).
+ */
+const RECORD_HEADER = /^(Sent|Received) (?:TLS )?Record$/;
 const HANDSHAKE_MESSAGE = /^ {4}([A-Za-z]+), Length=\d+$/;
 const CERTIFICATE_LIST = /^ {6}certificate_list, length=(\d+)$/;
 const ALPN_EXTENSION =
