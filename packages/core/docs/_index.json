@@ -324,6 +324,11 @@
           "file": "05-operations/upgrades.md"
         },
         {
+          "title": "TLS Client & tls-check",
+          "slug": "tls-client",
+          "file": "05-operations/tls-client.md"
+        },
+        {
           "title": "Backup & Restore",
           "slug": "backup-and-restore",
           "file": "05-operations/backup-and-restore.md"

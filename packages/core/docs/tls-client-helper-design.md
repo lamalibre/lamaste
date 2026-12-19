@@ -1108,6 +1108,14 @@ Each item is one reviewable pull request into `develop`, in order:
    `absent` and `refused` reason with its remedy, npm/cli#4828), and the residual stated as what
    stays on curl or Node TLS (above).
 
+   _Implemented._ `05-operations/tls-client.md` (in the docs index): `tls-check` on both sides,
+   the transport per verdict, each `absent` reason with its remedy (npm/cli#4828 under
+   `absent:package`), the three `refused` reasons and the repair, and what stays on curl or
+   Node's client. `01-concepts/security-model.md`: the helper as the transport of every
+   certificate-presenting call, `lamaste-server` through it (the connect address grants no
+   trust), curl and Node's client as the `absent` paths, the residual. `05-operations/upgrades.md`
+   _Upgrading to 5.1_. The CHANGELOG's _Security_ entry, with `refused:*` and `tls-check`.
+
 ## Open points for review
 
 1. **Developer ID signing for macOS**, which unlocks keychain identities in the helper. It is not
