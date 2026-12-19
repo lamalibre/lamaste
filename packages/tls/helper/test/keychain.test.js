@@ -11,7 +11,7 @@ import net from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import tls from 'node:tls';
-import { Pki, frame, listen, runHelper, scratch } from './support.js';
+import { OPENSSL, Pki, frame, listen, runHelper, scratch } from './support.js';
 
 const enabled = process.platform === 'darwin' && process.env.LAMASTE_TLS_KEYCHAIN_TEST === '1';
 
@@ -33,7 +33,7 @@ test(
     const security = (...args) =>
       execFileSync('security', args, { stdio: ['ignore', 'pipe', 'pipe'] }).toString();
 
-    execFileSync('openssl', [
+    execFileSync(OPENSSL, [
       'pkcs12',
       '-export',
       '-keypbe',
@@ -142,7 +142,7 @@ test(
     const exported = path.join(dir, 'out.p12');
     const security = (...args) =>
       execFileSync('security', args, { stdio: ['ignore', 'pipe', 'pipe'] }).toString();
-    execFileSync('openssl', [
+    execFileSync(OPENSSL, [
       'pkcs12',
       '-export',
       '-keypbe',

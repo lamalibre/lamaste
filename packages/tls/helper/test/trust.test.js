@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import tls from 'node:tls';
-import { Pki, frame, listen, runHelper, scratch } from './support.js';
+import { OPENSSL, Pki, frame, listen, runHelper, scratch } from './support.js';
 
 const pki = new Pki();
 const root = pki.ca('root');
@@ -37,7 +37,7 @@ const otherOnly = path.join(dir, 'other.pem');
 writeFileSync(otherOnly, other.cert);
 const hashed = path.join(dir, 'certs');
 mkdirSync(hashed);
-const hash = execFileSync('openssl', ['x509', '-hash', '-noout'], { input: root.cert })
+const hash = execFileSync(OPENSSL, ['x509', '-hash', '-noout'], { input: root.cert })
   .toString()
   .trim();
 

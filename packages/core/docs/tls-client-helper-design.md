@@ -668,7 +668,9 @@ and runs:
    close exiting 0), `test/trust.test.js` the
    `system` source (bundles, hashed directories, `trust_file`, `trust_empty`, and that
    `SSL_CERT_FILE` in the helper's environment changes nothing), `test/p12.test.js` the union
-   over every fixture, and `test/p12-structure.test.js` the hand-built P12s. Each test closes what
+   over every fixture, and `test/p12-structure.test.js` the hand-built P12s. The tests make their
+   certificates with OpenSSL 3 or later (`LAMASTE_TLS_TEST_OPENSSL`, Homebrew's on the macOS
+   runners) and refuse to run with LibreSSL. Each test closes what
    it opened (servers, connections, the listener) whatever its outcome, and the step has a
    per-test timeout, so a failure fails the job rather than holding it.
 
@@ -786,6 +788,11 @@ what changes for a caller who opts into nothing, which is all of the following:
   - **Narrowings decided in the fourth review:** a P12 iteration count above 10,000,000
     (`identity` / `p12_iterations`), the old SGC usages in place of `serverAuth`, and a critical
     extension OpenSSL handles but webpki does not (`untrusted` / `critical_extension`).
+  - **An EC key with explicit curve parameters** (as LibreSSL 3.3, macOS's `/usr/bin/openssl`,
+    writes it from `-newkey ec`) is `identity` / `bad_key`: ring signs only with named curves.
+    Node loads such a key; RFC 5480 forbids the form in certificates, and no Lamaste producer
+    writes it. A server certificate or anchor with explicit parameters is no narrowing: Node's
+    client refuses that chain too.
 - **What its errors look like is unchanged** for the SDKs (the same `err.code`, plus
   `lamasteTlsCode`), and for the CLIs (the same exit paths and messages).
 - **TLS 1.3 only with a client certificate.** The SDKs already refuse TLS 1.2, so for them nothing

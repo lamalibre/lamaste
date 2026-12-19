@@ -73,11 +73,24 @@ export function scratch() {
   return dir;
 }
 
+/**
+ * The OpenSSL the tests make their certificates with: `LAMASTE_TLS_TEST_OPENSSL`, else the one on
+ * PATH. It must be OpenSSL 3 or later. LibreSSL (macOS's `/usr/bin/openssl`) writes EC keys and
+ * certificates with explicit curve parameters, which RFC 5480 forbids and the helper rightly
+ * refuses, so with it every case would test that instead of what it names.
+ */
+export const OPENSSL = process.env.LAMASTE_TLS_TEST_OPENSSL || 'openssl';
+const opensslVersion = execFileSync(OPENSSL, ['version'], { encoding: 'utf8' }).trim();
+assert.ok(
+  Number(/^OpenSSL (\d+)\./.exec(opensslVersion)?.[1] ?? 0) >= 3,
+  `${OPENSSL} is ${opensslVersion}: the tests need OpenSSL 3 or later (set LAMASTE_TLS_TEST_OPENSSL)`,
+);
+
 function openssl(args, cwd) {
-  return execFileSync('openssl', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+  return execFileSync(OPENSSL, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
 }
 
-/** Certificates for the tests, made with the OpenSSL on PATH. */
+/** Certificates for the tests, made with `OPENSSL`. */
 export class Pki {
   constructor() {
     this.dir = scratch();
