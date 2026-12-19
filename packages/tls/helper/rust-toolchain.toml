@@ -1,0 +1,6 @@
+# The helper builds with this exact stable, locally and in CI; moved by hand, with Cargo.lock.
+# (fuzz/ has its own: cargo-fuzz needs nightly.)
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy"]

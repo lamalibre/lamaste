@@ -13,6 +13,9 @@ panel-dist/
 !packages/core/lib/test/fixtures/mail/*.pem
 !packages/server/daemon/test/fixtures/mail/*.pem
 !packages/server/daemon/test/fixtures/mail/*.key
+# lamaste-tls's PKCS#12 fixtures and their test-only keys (tests/fixtures/p12/README.md)
+!packages/tls/helper/tests/fixtures/p12/*.p12
+!packages/tls/helper/tests/fixtures/p12/*.pem
 .DS_Store
 *.log
 *.tgz

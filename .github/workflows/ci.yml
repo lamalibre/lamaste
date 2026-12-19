@@ -191,3 +191,174 @@ jobs:
       - name: The curl probe and the panel TLS arguments
         run: cargo test --locked -- --nocapture curl_tls panel_tls
         working-directory: packages/clients/desktop/src-tauri
+
+  # lamaste-tls, the built-in connection client (packages/tls/helper; design:
+  # packages/core/docs/tls-client-helper-design.md). Built static on Linux
+  # (musl) and natively on macOS, on each architecture it ships for; the
+  # behavioural test runs the built binary against the curl probe's listener,
+  # which must record no client certificate whenever the helper does not trust
+  # it, and must record one in the control runs.
+  tls-helper:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: packages/tls/helper
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install the pinned stable (rust-toolchain.toml) and the target
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+          rustc --version
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: packages/tls/helper
+          key: ${{ matrix.os }}-${{ matrix.target }}
+
+      - name: musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # The tests make their certificates with OpenSSL 3 or later; on macOS the
+      # PATH has LibreSSL or OpenSSL 1.1.1, so name Homebrew's openssl@3 there.
+      - name: Name the OpenSSL the tests use
+        run: |
+          echo "openssl on PATH: $(command -v openssl): $(openssl version)"
+          if [ "$RUNNER_OS" = macOS ]; then bin="$(brew --prefix openssl@3)/bin/openssl"; else bin="$(command -v openssl)"; fi
+          echo "the tests use: $bin: $("$bin" version)"
+          echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV"
+
+      - name: Unit tests, the verifier's table, the P12 fixtures
+        run: cargo test --locked
+
+      # Again in the release profile the binary is built with: ring's
+      # signature code differs by CPU and optimisation.
+      - name: Unit tests, release profile
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # `sandbox` must report what this kernel's Landlock ABI implies: `full`
+      # from ABI 9 (Linux 7.1), `partial` from ABI 1, `none` without Landlock.
+      # The ABI is the kernel's own answer to landlock_create_ruleset (syscall
+      # 444 on x86_64 and aarch64) with LANDLOCK_CREATE_RULESET_VERSION.
+      - name: The binary is static, and its sandbox is what the kernel allows (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bin=target/${{ matrix.target }}/release/lamaste-tls
+          file "$bin"
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          "$bin" --version
+          uname -r
+          abi=$(python3 -c 'import ctypes; print(ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1))')
+          echo "Landlock ABI $abi"
+          if [ "$abi" -ge 9 ]; then want=full; elif [ "$abi" -ge 1 ]; then want=partial; else want=none; fi
+          got=$("$bin" sandbox)
+          echo "$got"
+          test "$got" = "sandbox $want"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Build the core library (the curl probe's listener)
+        run: npm ci --no-audit --no-fund && npm run build -w packages/core/lib
+        working-directory: .
+
+      - name: Behaviour of the built binary
+        run: node --test --test-timeout=120000 packages/tls/helper/test/*.test.js
+        working-directory: .
+        env:
+          LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
+          LAMASTE_TLS_KEYCHAIN_TEST: ${{ runner.os == 'macOS' && '1' || '' }}
+
+      # The P12 rule is the union of what every supported Node accepts: each
+      # Node must still give the verdicts recorded in the manifest.
+      # And that Node's client refuses explicit-parameter EC chains, as the
+      # helper does.
+      - name: P12 verdicts, Node 20
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '20'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
+      - name: P12 verdicts, Node 22
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
+      - name: P12 verdicts, Node 24
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
+      - name: P12 verdicts, Node 26
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '26'
+      - run: node tests/fixtures/p12/node-verdicts.cjs check
+      - run: node tests/fixtures/explicit-curve.cjs check
+
+  # The helper's dependencies (licences, advisories, sources, no C TLS
+  # library) and a short fuzz run of every parser it feeds untrusted bytes.
+  tls-helper-supply-chain:
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: packages/tls/helper
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: cargo deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: packages/tls/helper/Cargo.toml
+
+      - name: Install the pinned nightly (fuzz/rust-toolchain.toml) and the pinned cargo-fuzz
+        run: |
+          rustup toolchain install
+          cargo install cargo-fuzz --version 0.13.2 --locked
+        working-directory: packages/tls/helper/fuzz
+
+      # cargo-fuzz has no --locked: the lockfile is checked complete and
+      # current before the run (cargo refuses with --locked otherwise), and
+      # unchanged after it.
+      - name: Fuzz each parser for a minute
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          for target in frame p12 certificate pem; do
+            cargo fuzz run "$target" -- -max_total_time=60
+          done
+          git diff --exit-code -- Cargo.lock
+        working-directory: packages/tls/helper/fuzz

@@ -50,6 +50,7 @@ export default [
       'packages/sdks/gatekeeper/test/**/*.js',
       'packages/core/docs/scripts/**/*.js',
       'packages/core/lib/test/**/*.js',
+      'packages/tls/helper/test/**/*.js',
       'packages/*/*/vite.config.js',
       'scripts/**/*.js',
       'packages/tools/lamaste-rodeo/**/*.js',
