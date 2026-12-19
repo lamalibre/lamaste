@@ -367,8 +367,13 @@ log_section "After lamaste-agent update, the agent's calls take the TLS helper"
 version_before() {
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
 }
+# The candidate under test is the registry's latest lamaste-agent, as spec
+# 01 of the upgrade suite takes create-lamaste's; the agent must be at it.
+CANDIDATE=$(agent_exec "npm view @lamalibre/lamaste-agent dist-tags.latest 2>/dev/null" 2>/dev/null | tr -d '[:space:]' || echo "")
 AGENT_VERSION=$(agent_exec "node -p \"require(require('path').join(require('child_process').execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@lamalibre/lamaste-agent/package.json')).version\"" 2>/dev/null | tr -d '[:space:]' || echo "")
-if [ -n "${AGENT_VERSION}" ] && ! version_before "${AGENT_VERSION}" "5.1.0"; then
+assert_not_eq "${CANDIDATE}" "" "The registry names a candidate lamaste-agent" || true
+assert_eq "${AGENT_VERSION}" "${CANDIDATE}" "The agent runs the candidate (${CANDIDATE:-none})" || true
+if [ -z "${CANDIDATE}" ] || ! version_before "${CANDIDATE}" "5.1.0"; then
   UPDATE_RC=0
   timed_exec 300 multipass exec lamaste-agent -- sudo bash -c "lamaste-agent update --label ${AGENT_LOCAL_LABEL} >/tmp/e2e-30-update.log 2>&1; echo \$? >/tmp/e2e-30-update.rc"
   UPDATE_RC=$(agent_exec "cat /tmp/e2e-30-update.rc 2>/dev/null || echo missing" 2>/dev/null || echo "missing")
@@ -383,7 +388,7 @@ if [ -n "${AGENT_VERSION}" ] && ! version_before "${AGENT_VERSION}" "5.1.0"; the
   AGENT_TLS=$(agent_exec "lamaste-agent --json tls-check 2>/dev/null | tail -n 1" 2>/dev/null || echo "")
   assert_eq "$(jq -r '.ok' <<<"${AGENT_TLS}" 2>/dev/null || true)" "true" "lamaste-agent tls-check: ok" || true
   assert_eq "$(jq -r '.helper.status // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "verified" "…the helper's verdict: verified" || true
-  assert_eq "$(jq -r '.helper.version // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "${AGENT_VERSION}" "…at the installed agent's version (${AGENT_VERSION})" || true
+  assert_eq "$(jq -r '.helper.version // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "${CANDIDATE}" "…at the candidate's version (${CANDIDATE})" || true
   assert_eq "$(jq -r '.helper.platform // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "${AGENT_HELPER_PLATFORM}" "…for this machine (${AGENT_HELPER_PLATFORM})" || true
   assert_contains "$(jq -r '.helper.installPath // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "/node_modules/@lamalibre/lamaste-tls-${AGENT_HELPER_PLATFORM}/bin/lamaste-tls" "…from its platform package in the global install" || true
   AGENT_COPY=$(jq -r '.helper.path // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)
@@ -397,7 +402,7 @@ if [ -n "${AGENT_VERSION}" ] && ! version_before "${AGENT_VERSION}" "5.1.0"; the
     log_fail "Tunnel did not serve within 60 seconds of the update"
   fi
 else
-  log_skip "The installed agent (${AGENT_VERSION:-unknown}) predates the TLS helper (5.1.0)"
+  log_skip "The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)"
 fi
 
 end_test

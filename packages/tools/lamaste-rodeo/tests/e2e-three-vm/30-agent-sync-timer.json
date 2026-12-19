@@ -1743,6 +1743,23 @@
           "target": "agent",
           "op": {
             "type": "exec",
+            "command": "npm view @lamalibre/lamaste-agent dist-tags.latest 2>/dev/null"
+          },
+          "capture": [
+            {
+              "variable": "CANDIDATE",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-124",
+          "label": "Exec on agent",
+          "target": "agent",
+          "op": {
+            "type": "exec",
             "command": "node -p \\"
           },
           "capture": [
@@ -1755,7 +1772,49 @@
           ]
         },
         {
+          "id": "step-125",
+          "label": "The registry names a candidate lamaste-agent",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_eq",
+              "actual": {
+                "kind": "var",
+                "name": "CANDIDATE"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": ""
+              },
+              "message": "The registry names a candidate lamaste-agent"
+            }
+          }
+        },
+        {
           "id": "step-126",
+          "label": "The agent runs the candidate (${CANDIDATE:-none})",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "var",
+                "name": "AGENT_VERSION"
+              },
+              "expected": {
+                "kind": "var",
+                "name": "CANDIDATE"
+              },
+              "message": "The agent runs the candidate (${CANDIDATE:-none})"
+            }
+          }
+        },
+        {
+          "id": "step-129",
           "label": "Exec on agent",
           "target": "agent",
           "op": {
@@ -1772,7 +1831,7 @@
           ]
         },
         {
-          "id": "step-127",
+          "id": "step-130",
           "label": "lamaste-agent update --label ${AGENT_LOCAL_LABEL} succeeded",
           "target": "local",
           "continueOnError": true,
@@ -1793,7 +1852,7 @@
           }
         },
         {
-          "id": "step-128",
+          "id": "step-131",
           "label": "…without a warning about the TLS helper",
           "target": "local",
           "continueOnError": true,
@@ -1814,7 +1873,7 @@
           }
         },
         {
-          "id": "step-134",
+          "id": "step-137",
           "label": "Exec on agent",
           "target": "agent",
           "op": {
@@ -1831,7 +1890,7 @@
           ]
         },
         {
-          "id": "step-135",
+          "id": "step-138",
           "label": "lamaste-agent tls-check: ok",
           "target": "local",
           "continueOnError": true,
@@ -1852,7 +1911,7 @@
           }
         },
         {
-          "id": "step-136",
+          "id": "step-139",
           "label": "…the helper's verdict: verified",
           "target": "local",
           "continueOnError": true,
@@ -1873,8 +1932,8 @@
           }
         },
         {
-          "id": "step-137",
-          "label": "…at the installed agent's version (${AGENT_VERSION})",
+          "id": "step-140",
+          "label": "…at the candidate's version (${CANDIDATE})",
           "target": "local",
           "continueOnError": true,
           "op": {
@@ -1887,14 +1946,14 @@
               },
               "expected": {
                 "kind": "var",
-                "name": "AGENT_VERSION"
+                "name": "CANDIDATE"
               },
-              "message": "…at the installed agent's version (${AGENT_VERSION})"
+              "message": "…at the candidate's version (${CANDIDATE})"
             }
           }
         },
         {
-          "id": "step-138",
+          "id": "step-141",
           "label": "…for this machine (${AGENT_HELPER_PLATFORM})",
           "target": "local",
           "continueOnError": true,
@@ -1915,7 +1974,7 @@
           }
         },
         {
-          "id": "step-139",
+          "id": "step-142",
           "label": "…from its platform package in the global install",
           "target": "local",
           "continueOnError": true,
@@ -1936,7 +1995,7 @@
           }
         },
         {
-          "id": "step-140",
+          "id": "step-143",
           "label": "Set AGENT_COPY",
           "target": "local",
           "op": {
@@ -1953,7 +2012,7 @@
           ]
         },
         {
-          "id": "step-141",
+          "id": "step-144",
           "label": "…run from the private copy in the agent's state",
           "target": "local",
           "continueOnError": true,
@@ -1974,7 +2033,7 @@
           }
         },
         {
-          "id": "step-142",
+          "id": "step-145",
           "label": "…whose bytes have the verified SHA-256",
           "target": "local",
           "continueOnError": true,
@@ -1995,7 +2054,7 @@
           }
         },
         {
-          "id": "step-143",
+          "id": "step-146",
           "label": "…and the agent certificate's calls take it",
           "target": "local",
           "continueOnError": true,
@@ -2016,7 +2075,7 @@
           }
         },
         {
-          "id": "step-144",
+          "id": "step-147",
           "label": "Tunnel still serves after the update",
           "target": "local",
           "op": {
@@ -2026,7 +2085,7 @@
           }
         },
         {
-          "id": "step-145",
+          "id": "step-148",
           "label": "Tunnel did not serve within 60 seconds of the update",
           "target": "local",
           "op": {
@@ -2036,17 +2095,17 @@
           }
         },
         {
-          "id": "step-146",
-          "label": "The installed agent (${AGENT_VERSION:-unknown}) predates the TLS helper (5.1.0)",
+          "id": "step-149",
+          "label": "The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)",
           "target": "local",
           "op": {
             "type": "log",
             "level": "skip",
-            "message": "The installed agent (${AGENT_VERSION:-unknown}) predates the TLS helper (5.1.0)"
+            "message": "The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)"
           }
         }
       ],
-      "bash": "# ---------------------------------------------------------------------------\nlog_section \"After lamaste-agent update, the agent's calls take the TLS helper\"\n# ---------------------------------------------------------------------------\n\n# version_before <a> <b> — whether release <a> is older than <b> (x.y.z)\nversion_before() {\n  [ \"$1\" != \"$2\" ] && [ \"$(printf '%s\\n%s\\n' \"$1\" \"$2\" | sort -V | head -n 1)\" = \"$1\" ]\n}\nAGENT_VERSION=$(agent_exec \"node -p \\\"require(require('path').join(require('child_process').execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@lamalibre/lamaste-agent/package.json')).version\\\"\" 2>/dev/null | tr -d '[:space:]' || echo \"\")\nif [ -n \"${AGENT_VERSION}\" ] && ! version_before \"${AGENT_VERSION}\" \"5.1.0\"; then\n  UPDATE_RC=0\n  timed_exec 300 multipass exec lamaste-agent -- sudo bash -c \"lamaste-agent update --label ${AGENT_LOCAL_LABEL} >/tmp/e2e-30-update.log 2>&1; echo \\$? >/tmp/e2e-30-update.rc\"\n  UPDATE_RC=$(agent_exec \"cat /tmp/e2e-30-update.rc 2>/dev/null || echo missing\" 2>/dev/null || echo \"missing\")\n  assert_eq \"${UPDATE_RC}\" \"0\" \"lamaste-agent update --label ${AGENT_LOCAL_LABEL} succeeded\" || true\n  assert_not_contains \"$(agent_exec \"cat /tmp/e2e-30-update.log 2>/dev/null\" 2>/dev/null || echo \"\")\" \"lamaste-tls\" \"…without a warning about the TLS helper\" || true\n\n  case \"$(agent_exec \"uname -m\" 2>/dev/null | tr -d '[:space:]')\" in\n    aarch64) AGENT_HELPER_PLATFORM=linux-arm64 ;;\n    x86_64) AGENT_HELPER_PLATFORM=linux-x64 ;;\n    *) AGENT_HELPER_PLATFORM=unknown ;;\n  esac\n  AGENT_TLS=$(agent_exec \"lamaste-agent --json tls-check 2>/dev/null | tail -n 1\" 2>/dev/null || echo \"\")\n  assert_eq \"$(jq -r '.ok' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"true\" \"lamaste-agent tls-check: ok\" || true\n  assert_eq \"$(jq -r '.helper.status // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"verified\" \"…the helper's verdict: verified\" || true\n  assert_eq \"$(jq -r '.helper.version // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"${AGENT_VERSION}\" \"…at the installed agent's version (${AGENT_VERSION})\" || true\n  assert_eq \"$(jq -r '.helper.platform // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"${AGENT_HELPER_PLATFORM}\" \"…for this machine (${AGENT_HELPER_PLATFORM})\" || true\n  assert_contains \"$(jq -r '.helper.installPath // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"/node_modules/@lamalibre/lamaste-tls-${AGENT_HELPER_PLATFORM}/bin/lamaste-tls\" \"…from its platform package in the global install\" || true\n  AGENT_COPY=$(jq -r '.helper.path // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\n  assert_contains \"${AGENT_COPY}\" \"/.lamalibre/lamaste/tls-helper/\" \"…run from the private copy in the agent's state\" || true\n  assert_eq \"$(agent_exec \"sha256sum '${AGENT_COPY:-/nonexistent}' 2>/dev/null | cut -d' ' -f1\" 2>/dev/null || true)\" \"$(jq -r '.helper.digest // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"…whose bytes have the verified SHA-256\" || true\n  assert_eq \"$(jq -r '.p12.transport // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"helper\" \"…and the agent certificate's calls take it\" || true\n\n  if port_opens_within 60; then\n    log_pass \"Tunnel still serves after the update\"\n  else\n    log_fail \"Tunnel did not serve within 60 seconds of the update\"\n  fi\nelse\n  log_skip \"The installed agent (${AGENT_VERSION:-unknown}) predates the TLS helper (5.1.0)\"\nfi"
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"After lamaste-agent update, the agent's calls take the TLS helper\"\n# ---------------------------------------------------------------------------\n\n# version_before <a> <b> — whether release <a> is older than <b> (x.y.z)\nversion_before() {\n  [ \"$1\" != \"$2\" ] && [ \"$(printf '%s\\n%s\\n' \"$1\" \"$2\" | sort -V | head -n 1)\" = \"$1\" ]\n}\n# The candidate under test is the registry's latest lamaste-agent, as spec\n# 01 of the upgrade suite takes create-lamaste's; the agent must be at it.\nCANDIDATE=$(agent_exec \"npm view @lamalibre/lamaste-agent dist-tags.latest 2>/dev/null\" 2>/dev/null | tr -d '[:space:]' || echo \"\")\nAGENT_VERSION=$(agent_exec \"node -p \\\"require(require('path').join(require('child_process').execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@lamalibre/lamaste-agent/package.json')).version\\\"\" 2>/dev/null | tr -d '[:space:]' || echo \"\")\nassert_not_eq \"${CANDIDATE}\" \"\" \"The registry names a candidate lamaste-agent\" || true\nassert_eq \"${AGENT_VERSION}\" \"${CANDIDATE}\" \"The agent runs the candidate (${CANDIDATE:-none})\" || true\nif [ -z \"${CANDIDATE}\" ] || ! version_before \"${CANDIDATE}\" \"5.1.0\"; then\n  UPDATE_RC=0\n  timed_exec 300 multipass exec lamaste-agent -- sudo bash -c \"lamaste-agent update --label ${AGENT_LOCAL_LABEL} >/tmp/e2e-30-update.log 2>&1; echo \\$? >/tmp/e2e-30-update.rc\"\n  UPDATE_RC=$(agent_exec \"cat /tmp/e2e-30-update.rc 2>/dev/null || echo missing\" 2>/dev/null || echo \"missing\")\n  assert_eq \"${UPDATE_RC}\" \"0\" \"lamaste-agent update --label ${AGENT_LOCAL_LABEL} succeeded\" || true\n  assert_not_contains \"$(agent_exec \"cat /tmp/e2e-30-update.log 2>/dev/null\" 2>/dev/null || echo \"\")\" \"lamaste-tls\" \"…without a warning about the TLS helper\" || true\n\n  case \"$(agent_exec \"uname -m\" 2>/dev/null | tr -d '[:space:]')\" in\n    aarch64) AGENT_HELPER_PLATFORM=linux-arm64 ;;\n    x86_64) AGENT_HELPER_PLATFORM=linux-x64 ;;\n    *) AGENT_HELPER_PLATFORM=unknown ;;\n  esac\n  AGENT_TLS=$(agent_exec \"lamaste-agent --json tls-check 2>/dev/null | tail -n 1\" 2>/dev/null || echo \"\")\n  assert_eq \"$(jq -r '.ok' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"true\" \"lamaste-agent tls-check: ok\" || true\n  assert_eq \"$(jq -r '.helper.status // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"verified\" \"…the helper's verdict: verified\" || true\n  assert_eq \"$(jq -r '.helper.version // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"${CANDIDATE}\" \"…at the candidate's version (${CANDIDATE})\" || true\n  assert_eq \"$(jq -r '.helper.platform // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"${AGENT_HELPER_PLATFORM}\" \"…for this machine (${AGENT_HELPER_PLATFORM})\" || true\n  assert_contains \"$(jq -r '.helper.installPath // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"/node_modules/@lamalibre/lamaste-tls-${AGENT_HELPER_PLATFORM}/bin/lamaste-tls\" \"…from its platform package in the global install\" || true\n  AGENT_COPY=$(jq -r '.helper.path // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\n  assert_contains \"${AGENT_COPY}\" \"/.lamalibre/lamaste/tls-helper/\" \"…run from the private copy in the agent's state\" || true\n  assert_eq \"$(agent_exec \"sha256sum '${AGENT_COPY:-/nonexistent}' 2>/dev/null | cut -d' ' -f1\" 2>/dev/null || true)\" \"$(jq -r '.helper.digest // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"…whose bytes have the verified SHA-256\" || true\n  assert_eq \"$(jq -r '.p12.transport // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"helper\" \"…and the agent certificate's calls take it\" || true\n\n  if port_opens_within 60; then\n    log_pass \"Tunnel still serves after the update\"\n  else\n    log_fail \"Tunnel did not serve within 60 seconds of the update\"\n  fi\nelse\n  log_skip \"The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)\"\nfi"
     }
   ],
   "apiHelpers": ["host_api_get", "host_api_post", "host_api_delete"],
