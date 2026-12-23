@@ -1,34 +1,34 @@
 # Lamaste E2E: 18 — Agent Plugin Hosting
 
-> Started at `2026-12-18 22:09:40 UTC`
+> Started at `2026-12-19 08:45:37 UTC`
 
 
 ## Pre-flight: check onboarding is complete
 
-✅ `22:09:40` Onboarding is complete  
+✅ `08:45:37` Onboarding is complete  
 
 ## Create agent cert for plugin reporting
 
-✅ `22:09:41` Agent cert created for plugin reporting  
-✅ `22:09:41` Agent PEM cert extracted  
+✅ `08:45:39` Agent cert created for plugin reporting  
+✅ `08:45:39` Agent PEM cert extracted  
 
 ## Agent reports plugin capabilities
 
-✅ `22:09:41` Plugin report accepted  
-✅ `22:09:41` Two capabilities merged  
+✅ `08:45:39` Plugin report accepted  
+✅ `08:45:39` Two capabilities merged  
 
 ## Capability prefix scoping
 
-✅ `22:09:42` Only plugin:myplugin:action merged (plugin:other:action rejected)  
+✅ `08:45:39` Only plugin:myplugin:action merged (plugin:other:action rejected)  
 
 ## Invalid capability format rejected
 
-✅ `22:09:42` Capability without colon rejected with 400  
-✅ `22:09:42` Capability claiming a core namespace rejected with 400  
+✅ `08:45:39` Capability without colon rejected with 400  
+✅ `08:45:39` Capability claiming a core namespace rejected with 400  
 
 ## Admin can also report
 
-✅ `22:09:42` Admin can report plugin capabilities  
+✅ `08:45:40` Admin can report plugin capabilities  
 
 ---
 
