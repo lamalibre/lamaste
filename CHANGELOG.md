@@ -5,9 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [5.1.0] - Unreleased
+## [5.1.0] - 2026-12-23
 
-Not yet run on rodeo: unit and integration tests only.
+Run on rodeo 2026-12-19 and 2026-12-23 on fresh VMs, the candidate on a development Feria only: upgrade `01` from the released 5.0.0 tarballs 132 of 132; three-VM 71 of 71 with reruns (4014 assertions, spec 20's old skip; spec 30 gains 13 for the TLS helper after an agent update), spec 62 failing first because the development Feria was 0.4.0 and passing 60 of 60 on Feria 0.5.1, spec 59 cut short by a curl timeout when the agent's sync restarted its chisel client under an in-flight call (lamalibre/lamaste#59) and passing 44 of 44 on its rerun; single-VM 45 of 45 with a rerun (2182 assertions, the 5 old one-VM skips), spec 37 missing its 90 s reconcile window once because one identity tick took about 105 s (lamalibre/lamaste#60) and passing 97 of 97 on its rerun.
 
 ### Security
 
