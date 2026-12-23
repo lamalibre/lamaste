@@ -58,6 +58,11 @@
 #    defines lamaste_noquery and rewrites the vhosts the previous release
 #    wrote, so every enabled Lamaste server block logs the path without its
 #    query; the panel reports the guarantee in place.
+# 9. The TLS helper (5.1, tls-client.md): the Panel Update — create-lamaste
+#    in its transient unit — installed lamaste-tls for this machine beside
+#    lamaste-server, so `lamaste-server tls-check` finds it verified at the
+#    candidate's version and the admin's calls take it; `curl-check` keeps
+#    5.0's line.
 # ============================================================================
 
 set -euo pipefail
@@ -628,6 +633,35 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 assert_eq "${PRIVACY_STATUS}" "in-place" "The panel reports the guarantee in place" || true
+
+# ===========================================================================
+# 9. The TLS helper (5.1)
+# ===========================================================================
+
+if ! version_before "${CANDIDATE}" "5.1.0"; then
+  log_section "The Panel Update installed the TLS helper, verified"
+
+  case "$(uname -m)" in
+    aarch64) HELPER_PLATFORM=linux-arm64 ;;
+    x86_64) HELPER_PLATFORM=linux-x64 ;;
+    *) HELPER_PLATFORM="unknown-$(uname -m)" ;;
+  esac
+  HELPER_INSTALL="/opt/lamalibre/lamaste/server/node_modules/@lamalibre/lamaste-tls-${HELPER_PLATFORM}/bin/lamaste-tls"
+  assert_eq "$(sudo test -x "${HELPER_INSTALL}" && echo yes || echo no)" "yes" "The update placed lamaste-tls-${HELPER_PLATFORM} beside lamaste-server" || true
+  TLS_RC=0
+  TLS_CHECK=$(sudo lamaste-server tls-check --json 2>/dev/null | tail -n 1) || TLS_RC=$?
+  assert_eq "${TLS_RC}" "0" "sudo lamaste-server tls-check --json exits 0" || true
+  assert_eq "$(jq -r '.helper.status // empty' <<<"${TLS_CHECK}" 2>/dev/null || true)" "verified" "…the helper's verdict: verified" || true
+  assert_eq "$(jq -r '.helper.version // empty' <<<"${TLS_CHECK}" 2>/dev/null || true)" "${CANDIDATE}" "…at the candidate's version" || true
+  assert_eq "$(jq -r '.helper.platform // empty' <<<"${TLS_CHECK}" 2>/dev/null || true)" "${HELPER_PLATFORM}" "…for this machine (${HELPER_PLATFORM})" || true
+  assert_eq "$(sudo realpath "$(jq -r '.helper.installPath // "none"' <<<"${TLS_CHECK}" 2>/dev/null)" 2>/dev/null || echo none)" "$(sudo realpath "${HELPER_INSTALL}")" "…found where the update placed it" || true
+  assert_eq "$(jq -r '.p12.transport // empty' <<<"${TLS_CHECK}" 2>/dev/null || true)" "helper" "…and the admin P12's calls take it" || true
+  HELPER_COPY=$(jq -r '.helper.path // empty' <<<"${TLS_CHECK}" 2>/dev/null || true)
+  assert_eq "$(sudo sha256sum "${HELPER_COPY:-/nonexistent}" 2>/dev/null | cut -d' ' -f1)" "$(jq -r '.helper.digest // empty' <<<"${TLS_CHECK}" 2>/dev/null || true)" "…its private copy has the verified SHA-256" || true
+  LEGACY=$(sudo lamaste-server curl-check --json 2>/dev/null | tail -n 1 || true)
+  assert_eq "$(jq -r '.ok' <<<"${LEGACY}" 2>/dev/null || true)" "true" "curl-check --json keeps 5.0's line: ok" || true
+  assert_eq "$(jq -r '.curl | type' <<<"${LEGACY}" 2>/dev/null || true)" "string" "…with curl the probed path" || true
+fi
 
 log_section "The panel logged no error since the update"
 

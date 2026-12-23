@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/lamaste-tls",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Lamaste's built-in connection client: verifies the server inside the TLS handshake, before a client certificate is sent, through the lamaste-tls helper.",
   "license": "SEE LICENSE IN LICENSE.md",
   "repository": {
@@ -25,10 +25,10 @@
     "helper": "node scripts/digests.mjs install-host"
   },
   "optionalDependencies": {
-    "@lamalibre/lamaste-tls-darwin-arm64": "5.0.0",
-    "@lamalibre/lamaste-tls-darwin-x64": "5.0.0",
-    "@lamalibre/lamaste-tls-linux-arm64": "5.0.0",
-    "@lamalibre/lamaste-tls-linux-x64": "5.0.0"
+    "@lamalibre/lamaste-tls-darwin-arm64": "5.1.0",
+    "@lamalibre/lamaste-tls-darwin-x64": "5.1.0",
+    "@lamalibre/lamaste-tls-linux-arm64": "5.1.0",
+    "@lamalibre/lamaste-tls-linux-x64": "5.1.0"
   },
   "peerDependencies": {
     "undici": "^7.8.0"

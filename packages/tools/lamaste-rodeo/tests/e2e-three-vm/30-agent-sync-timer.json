@@ -1732,10 +1732,384 @@
         }
       ],
       "bash": "# ---------------------------------------------------------------------------\nlog_section \"An upgraded agent rotates its chisel credential once\"\n# ---------------------------------------------------------------------------\n\n# Make the agent look set up by an older version: no chiselCredentialSealedAt.\n# The panel only lets an agent rotate a credential older than 10 minutes, so\n# the current one is backdated in the panel's store (in place, keeping owner\n# and mode; the temp copy is private).\nENV_BEFORE=$(chisel_env_digest)\nISSUED_BEFORE=$(host_api_get \"tunnels/agent-config?agent=${TUNNEL_AGENT}\" 2>/dev/null | jq -r '.chiselCredentialIssuedAt // empty' 2>/dev/null || echo \"\")\nhost_exec \"umask 077; f=/etc/lamalibre/lamaste/chisel-credentials.json; t=\\$(date -u -d '11 minutes ago' +%Y-%m-%dT%H:%M:%S.000Z); jq --arg l '${TUNNEL_AGENT}' --arg t \\\"\\$t\\\" '.[\\$l].createdAt = \\$t' \\\"\\$f\\\" > /tmp/e2e-30-creds.json && cat /tmp/e2e-30-creds.json > \\\"\\$f\\\"; rm -f /tmp/e2e-30-creds.json\"\nagent_exec \"node -e \\\"const fs=require('fs');const f='${AGENT_CONFIG}';const c=JSON.parse(fs.readFileSync(f,'utf8'));delete c.chiselCredentialSealedAt;fs.writeFileSync(f,JSON.stringify(c,null,2)+'\\\\\\\\n',{mode:0o600});\\\"\"\nUNSEALED=$(agent_config_field \"chiselCredentialSealedAt\")\nassert_eq \"$UNSEALED\" \"\" \"Agent config no longer marks the credential sealed (simulated upgrade)\" || true\n\nRESEALED=\"\"\nfor _ in $(seq 1 30); do\n  RESEALED=$(agent_config_field \"chiselCredentialSealedAt\")\n  if [ -n \"$RESEALED\" ]; then\n    break\n  fi\n  sleep 2\ndone\nassert_not_eq \"$RESEALED\" \"\" \"The next sync rotated the credential and sealed it (within 60 seconds)\" || true\n\n# The sync seals the credential in the agent config before it restarts the\n# service and writes its log line, so the line can land a moment after the\n# sealed state was seen: wait for it (up to 20 seconds) before counting.\nROTATED_LOG=\"${ROTATED_BEFORE:-0}\"\nfor _ in $(seq 1 20); do\n  ROTATED_LOG=$(agent_exec \"grep -c 'chisel credential rotated' '${SYNC_LOG}' 2>/dev/null || true\" 2>/dev/null || echo \"0\")\n  [ \"$(( ${ROTATED_LOG:-0} - ${ROTATED_BEFORE:-0} ))\" -ge 1 ] && break\n  sleep 1\ndone\nassert_eq \"$(( ${ROTATED_LOG:-0} - ${ROTATED_BEFORE:-0} ))\" \"1\" \"sync.log records exactly one credential rotation\" || true\nISSUED_AFTER=$(host_api_get \"tunnels/agent-config?agent=${TUNNEL_AGENT}\" 2>/dev/null | jq -r '.chiselCredentialIssuedAt // empty' 2>/dev/null || echo \"\")\nassert_not_eq \"$ISSUED_AFTER\" \"$ISSUED_BEFORE\" \"The panel issued a new credential (chiselCredentialIssuedAt changed)\" || true\nENV_AFTER=$(chisel_env_digest)\nassert_not_eq \"$ENV_AFTER\" \"$ENV_BEFORE\" \"chisel.env now holds the rotated credential\" || true\nENV_MODE=$(agent_exec \"stat -c '%a' '${CHISEL_ENV}' 2>/dev/null\" || echo \"missing\")\nassert_eq \"$ENV_MODE\" \"600\" \"chisel.env is still mode 600\" || true\n\nif port_opens_within 60; then\n  log_pass \"Tunnel serves with the rotated credential\"\nelse\n  log_fail \"Tunnel did not serve within 60 seconds of the credential rotation\"\nfi\n\n# Sealed again: the next timer run rotates nothing more. Wait for sync-state's\n# lastRunAt to move past the run that rotated (bounded poll).\nLAST_RUN=$(agent_exec \"cat '${SYNC_STATE}' 2>/dev/null\" 2>/dev/null | jq -r '.lastRunAt // empty' 2>/dev/null || echo \"\")\nNEXT_RUN_SEEN=false\nfor _ in $(seq 1 30); do\n  RUN_NOW=$(agent_exec \"cat '${SYNC_STATE}' 2>/dev/null\" 2>/dev/null | jq -r '.lastRunAt // empty' 2>/dev/null || echo \"\")\n  if [ -n \"$RUN_NOW\" ] && [ \"$RUN_NOW\" != \"$LAST_RUN\" ]; then\n    NEXT_RUN_SEEN=true\n    break\n  fi\n  sleep 2\ndone\nif [ \"$NEXT_RUN_SEEN\" = \"true\" ]; then\n  log_pass \"The sync timer ran again after the rotation (lastRunAt advanced)\"\nelse\n  log_fail \"The sync timer did not run again within 60 seconds of the rotation\"\nfi\nROTATED_LATER=$(agent_exec \"grep -c 'chisel credential rotated' '${SYNC_LOG}' 2>/dev/null || true\" 2>/dev/null || echo \"0\")\n# Relative to the count before this spec's rotation: the log keeps the\n# rotations of earlier runs on the same agent.\nassert_eq \"$(( ${ROTATED_LATER:-0} - ${ROTATED_BEFORE:-0} ))\" \"1\" \"No further rotation after the credential was sealed\" || true"
+    },
+    {
+      "id": "after-lamaste-agent-update-the-agent-s-calls-take-the-tls-helper",
+      "label": "After lamaste-agent update, the agent's calls take the TLS helper",
+      "steps": [
+        {
+          "id": "step-123",
+          "label": "Exec on agent",
+          "target": "agent",
+          "op": {
+            "type": "exec",
+            "command": "npm view @lamalibre/lamaste-agent dist-tags.latest 2>/dev/null"
+          },
+          "capture": [
+            {
+              "variable": "CANDIDATE",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-124",
+          "label": "Exec on agent",
+          "target": "agent",
+          "op": {
+            "type": "exec",
+            "command": "node -p \\"
+          },
+          "capture": [
+            {
+              "variable": "AGENT_VERSION",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-125",
+          "label": "The registry names a candidate lamaste-agent",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_eq",
+              "actual": {
+                "kind": "var",
+                "name": "CANDIDATE"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": ""
+              },
+              "message": "The registry names a candidate lamaste-agent"
+            }
+          }
+        },
+        {
+          "id": "step-126",
+          "label": "The agent runs the candidate (${CANDIDATE:-none})",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "var",
+                "name": "AGENT_VERSION"
+              },
+              "expected": {
+                "kind": "var",
+                "name": "CANDIDATE"
+              },
+              "message": "The agent runs the candidate (${CANDIDATE:-none})"
+            }
+          }
+        },
+        {
+          "id": "step-129",
+          "label": "Exec on agent",
+          "target": "agent",
+          "op": {
+            "type": "exec",
+            "command": "cat /tmp/e2e-30-update.rc 2>/dev/null || echo missing"
+          },
+          "capture": [
+            {
+              "variable": "UPDATE_RC",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-130",
+          "label": "lamaste-agent update --label ${AGENT_LOCAL_LABEL} succeeded",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "var",
+                "name": "UPDATE_RC"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "0"
+              },
+              "message": "lamaste-agent update --label ${AGENT_LOCAL_LABEL} succeeded"
+            }
+          }
+        },
+        {
+          "id": "step-131",
+          "label": "…without a warning about the TLS helper",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "not_contains",
+              "actual": {
+                "kind": "expr",
+                "template": "$(agent_exec \"cat /tmp/e2e-30-update.log 2>/dev/null\" 2>/dev/null || echo \"\")"
+              },
+              "substring": {
+                "kind": "literal",
+                "value": "lamaste-tls"
+              },
+              "message": "…without a warning about the TLS helper"
+            }
+          }
+        },
+        {
+          "id": "step-137",
+          "label": "Exec on agent",
+          "target": "agent",
+          "op": {
+            "type": "exec",
+            "command": "lamaste-agent --json tls-check 2>/dev/null | tail -n 1"
+          },
+          "capture": [
+            {
+              "variable": "AGENT_TLS",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-138",
+          "label": "lamaste-agent tls-check: ok",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(jq -r '.ok' <<<\"${AGENT_TLS}\" 2>/dev/null || true)"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "true"
+              },
+              "message": "lamaste-agent tls-check: ok"
+            }
+          }
+        },
+        {
+          "id": "step-139",
+          "label": "…the helper's verdict: verified",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(jq -r '.helper.status // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "verified"
+              },
+              "message": "…the helper's verdict: verified"
+            }
+          }
+        },
+        {
+          "id": "step-140",
+          "label": "…at the candidate's version (${CANDIDATE})",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(jq -r '.helper.version // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)"
+              },
+              "expected": {
+                "kind": "var",
+                "name": "CANDIDATE"
+              },
+              "message": "…at the candidate's version (${CANDIDATE})"
+            }
+          }
+        },
+        {
+          "id": "step-141",
+          "label": "…for this machine (${AGENT_HELPER_PLATFORM})",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(jq -r '.helper.platform // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)"
+              },
+              "expected": {
+                "kind": "var",
+                "name": "AGENT_HELPER_PLATFORM"
+              },
+              "message": "…for this machine (${AGENT_HELPER_PLATFORM})"
+            }
+          }
+        },
+        {
+          "id": "step-142",
+          "label": "…from its platform package in the global install",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "contains",
+              "actual": {
+                "kind": "expr",
+                "template": "$(jq -r '.helper.installPath // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)"
+              },
+              "substring": {
+                "kind": "expr",
+                "template": "/node_modules/@lamalibre/lamaste-tls-${AGENT_HELPER_PLATFORM}/bin/lamaste-tls"
+              },
+              "message": "…from its platform package in the global install"
+            }
+          }
+        },
+        {
+          "id": "step-143",
+          "label": "Set AGENT_COPY",
+          "target": "local",
+          "op": {
+            "type": "exec",
+            "command": "jq -r '.helper.path // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true"
+          },
+          "capture": [
+            {
+              "variable": "AGENT_COPY",
+              "from": {
+                "kind": "body"
+              }
+            }
+          ]
+        },
+        {
+          "id": "step-144",
+          "label": "…run from the private copy in the agent's state",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "contains",
+              "actual": {
+                "kind": "var",
+                "name": "AGENT_COPY"
+              },
+              "substring": {
+                "kind": "literal",
+                "value": "/.lamalibre/lamaste/tls-helper/"
+              },
+              "message": "…run from the private copy in the agent's state"
+            }
+          }
+        },
+        {
+          "id": "step-145",
+          "label": "…whose bytes have the verified SHA-256",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(agent_exec \"sha256sum '${AGENT_COPY:-/nonexistent}' 2>/dev/null | cut -d' ' -f1\" 2>/dev/null || true)"
+              },
+              "expected": {
+                "kind": "expr",
+                "template": "$(jq -r '.helper.digest // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)"
+              },
+              "message": "…whose bytes have the verified SHA-256"
+            }
+          }
+        },
+        {
+          "id": "step-146",
+          "label": "…and the agent certificate's calls take it",
+          "target": "local",
+          "continueOnError": true,
+          "op": {
+            "type": "assert",
+            "check": {
+              "kind": "eq",
+              "actual": {
+                "kind": "expr",
+                "template": "$(jq -r '.p12.transport // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)"
+              },
+              "expected": {
+                "kind": "literal",
+                "value": "helper"
+              },
+              "message": "…and the agent certificate's calls take it"
+            }
+          }
+        },
+        {
+          "id": "step-147",
+          "label": "Tunnel still serves after the update",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "pass",
+            "message": "Tunnel still serves after the update"
+          }
+        },
+        {
+          "id": "step-148",
+          "label": "Tunnel did not serve within 60 seconds of the update",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "fail",
+            "message": "Tunnel did not serve within 60 seconds of the update"
+          }
+        },
+        {
+          "id": "step-149",
+          "label": "The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)",
+          "target": "local",
+          "op": {
+            "type": "log",
+            "level": "skip",
+            "message": "The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)"
+          }
+        }
+      ],
+      "bash": "# ---------------------------------------------------------------------------\nlog_section \"After lamaste-agent update, the agent's calls take the TLS helper\"\n# ---------------------------------------------------------------------------\n\n# version_before <a> <b> — whether release <a> is older than <b> (x.y.z)\nversion_before() {\n  [ \"$1\" != \"$2\" ] && [ \"$(printf '%s\\n%s\\n' \"$1\" \"$2\" | sort -V | head -n 1)\" = \"$1\" ]\n}\n# The candidate under test is the registry's latest lamaste-agent, as spec\n# 01 of the upgrade suite takes create-lamaste's; the agent must be at it.\nCANDIDATE=$(agent_exec \"npm view @lamalibre/lamaste-agent dist-tags.latest 2>/dev/null\" 2>/dev/null | tr -d '[:space:]' || echo \"\")\nAGENT_VERSION=$(agent_exec \"node -p \\\"require(require('path').join(require('child_process').execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@lamalibre/lamaste-agent/package.json')).version\\\"\" 2>/dev/null | tr -d '[:space:]' || echo \"\")\nassert_not_eq \"${CANDIDATE}\" \"\" \"The registry names a candidate lamaste-agent\" || true\nassert_eq \"${AGENT_VERSION}\" \"${CANDIDATE}\" \"The agent runs the candidate (${CANDIDATE:-none})\" || true\nif [ -z \"${CANDIDATE}\" ] || ! version_before \"${CANDIDATE}\" \"5.1.0\"; then\n  UPDATE_RC=0\n  timed_exec 300 multipass exec lamaste-agent -- sudo bash -c \"lamaste-agent update --label ${AGENT_LOCAL_LABEL} >/tmp/e2e-30-update.log 2>&1; echo \\$? >/tmp/e2e-30-update.rc\"\n  UPDATE_RC=$(agent_exec \"cat /tmp/e2e-30-update.rc 2>/dev/null || echo missing\" 2>/dev/null || echo \"missing\")\n  assert_eq \"${UPDATE_RC}\" \"0\" \"lamaste-agent update --label ${AGENT_LOCAL_LABEL} succeeded\" || true\n  assert_not_contains \"$(agent_exec \"cat /tmp/e2e-30-update.log 2>/dev/null\" 2>/dev/null || echo \"\")\" \"lamaste-tls\" \"…without a warning about the TLS helper\" || true\n\n  case \"$(agent_exec \"uname -m\" 2>/dev/null | tr -d '[:space:]')\" in\n    aarch64) AGENT_HELPER_PLATFORM=linux-arm64 ;;\n    x86_64) AGENT_HELPER_PLATFORM=linux-x64 ;;\n    *) AGENT_HELPER_PLATFORM=unknown ;;\n  esac\n  AGENT_TLS=$(agent_exec \"lamaste-agent --json tls-check 2>/dev/null | tail -n 1\" 2>/dev/null || echo \"\")\n  assert_eq \"$(jq -r '.ok' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"true\" \"lamaste-agent tls-check: ok\" || true\n  assert_eq \"$(jq -r '.helper.status // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"verified\" \"…the helper's verdict: verified\" || true\n  assert_eq \"$(jq -r '.helper.version // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"${CANDIDATE}\" \"…at the candidate's version (${CANDIDATE})\" || true\n  assert_eq \"$(jq -r '.helper.platform // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"${AGENT_HELPER_PLATFORM}\" \"…for this machine (${AGENT_HELPER_PLATFORM})\" || true\n  assert_contains \"$(jq -r '.helper.installPath // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"/node_modules/@lamalibre/lamaste-tls-${AGENT_HELPER_PLATFORM}/bin/lamaste-tls\" \"…from its platform package in the global install\" || true\n  AGENT_COPY=$(jq -r '.helper.path // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\n  assert_contains \"${AGENT_COPY}\" \"/.lamalibre/lamaste/tls-helper/\" \"…run from the private copy in the agent's state\" || true\n  assert_eq \"$(agent_exec \"sha256sum '${AGENT_COPY:-/nonexistent}' 2>/dev/null | cut -d' ' -f1\" 2>/dev/null || true)\" \"$(jq -r '.helper.digest // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"…whose bytes have the verified SHA-256\" || true\n  assert_eq \"$(jq -r '.p12.transport // empty' <<<\"${AGENT_TLS}\" 2>/dev/null || true)\" \"helper\" \"…and the agent certificate's calls take it\" || true\n\n  if port_opens_within 60; then\n    log_pass \"Tunnel still serves after the update\"\n  else\n    log_fail \"Tunnel did not serve within 60 seconds of the update\"\n  fi\nelse\n  log_skip \"The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)\"\nfi"
     }
   ],
   "apiHelpers": ["host_api_get", "host_api_post", "host_api_delete"],
-  "headerRaw": "# ============================================================================\n# 30 — Agent Sync Timer (Three-VM)\n# ============================================================================\n# The agent VM's sync timer (lamalibre-lamaste-sync-e2e-agent.timer) runs\n# `lamaste-agent sync` every 30 seconds and converges the chisel client with\n# the panel. This test covers what the timer must and must not do:\n#\n# 1. A tunnel assigned on the panel is carried within 60 seconds; the run is\n#    recorded in sync-state.json and sync.log, and `lamaste-agent status`\n#    reports it. A manual `lamaste-agent sync` with nothing to change leaves\n#    the running client alone.\n# 2. The agent daemon's POST /api/stop is remembered (tunnelsStopped): for\n#    more than 40 seconds — over a full sync cycle — the timer keeps the\n#    client stopped and the tunnel dark. POST /api/start resumes it.\n# 3. An agent set up by an older version (no chiselCredentialSealedAt — its\n#    credential once sat in process arguments and a 0644 unit) rotates its\n#    chisel credential once on its own, then keeps serving. A fresh setup is\n#    sealed and never rotates.\n# ============================================================================",
+  "headerRaw": "# ============================================================================\n# 30 — Agent Sync Timer (Three-VM)\n# ============================================================================\n# The agent VM's sync timer (lamalibre-lamaste-sync-e2e-agent.timer) runs\n# `lamaste-agent sync` every 30 seconds and converges the chisel client with\n# the panel. This test covers what the timer must and must not do:\n#\n# 1. A tunnel assigned on the panel is carried within 60 seconds; the run is\n#    recorded in sync-state.json and sync.log, and `lamaste-agent status`\n#    reports it. A manual `lamaste-agent sync` with nothing to change leaves\n#    the running client alone.\n# 2. The agent daemon's POST /api/stop is remembered (tunnelsStopped): for\n#    more than 40 seconds — over a full sync cycle — the timer keeps the\n#    client stopped and the tunnel dark. POST /api/start resumes it.\n# 3. An agent set up by an older version (no chiselCredentialSealedAt — its\n#    credential once sat in process arguments and a 0644 unit) rotates its\n#    chisel credential once on its own, then keeps serving. A fresh setup is\n#    sealed and never rotates.\n# 4. The TLS helper (5.1, tls-client.md): after `lamaste-agent update`, the\n#    agent's own `tls-check` finds lamaste-tls verified at the installed\n#    agent's version, beside it in its global install, with a private copy\n#    of the verified bytes in the agent's state; its certificate-presenting\n#    calls take it, and update still serves the tunnel.\n# ============================================================================",
   "preambleRaw": "\nset -euo pipefail\n\nSCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nsource \"${SCRIPT_DIR}/../e2e/helpers.sh\"\n\nrequire_commands multipass curl jq\n\n# ---------------------------------------------------------------------------\n# VM exec helpers\n# ---------------------------------------------------------------------------\n\nhost_exec() { multipass exec lamaste-host -- sudo bash -c \"$1\"; }\nagent_exec() { multipass exec lamaste-agent -- sudo bash -c \"$1\"; }\n\nhost_api_get() {\n  host_exec \"curl -skf --max-time 30 --cert /etc/lamalibre/lamaste/pki/client.crt --key /etc/lamalibre/lamaste/pki/client.key --cacert /etc/lamalibre/lamaste/pki/ca.crt -H 'Accept: application/json' https://127.0.0.1:9292/api/$1\"\n}\n\nhost_api_post() {\n  host_exec \"curl -skf --max-time 30 --cert /etc/lamalibre/lamaste/pki/client.crt --key /etc/lamalibre/lamaste/pki/client.key --cacert /etc/lamalibre/lamaste/pki/ca.crt -X POST -H 'Content-Type: application/json' -H 'Accept: application/json' -d '$2' https://127.0.0.1:9292/api/$1\"\n}\n\nhost_api_delete() {\n  host_exec \"curl -skf --max-time 30 --cert /etc/lamalibre/lamaste/pki/client.crt --key /etc/lamalibre/lamaste/pki/client.key --cacert /etc/lamalibre/lamaste/pki/ca.crt -X DELETE -H 'Accept: application/json' https://127.0.0.1:9292/api/$1\"\n}\n\n# user_systemctl <args> — systemctl --user for root on the agent VM\nuser_systemctl() {\n  agent_exec \"XDG_RUNTIME_DIR=/run/user/0 systemctl --user $1\"\n}\n\n# agentd_post <path> — POST to the local agent daemon with the owner's Bearer\n# token (the `token` field of ~/.lamalibre/lamaste/agentd.token, 0600);\n# prints the HTTP status\nagentd_post() {\n  agent_exec \"curl -s -o /tmp/e2e-30-agentd.json -w '%{http_code}' --max-time 60 -X POST -H \\\"Authorization: Bearer \\$(jq -r .token /root/.lamalibre/lamaste/agentd.token)\\\" http://127.0.0.1:${AGENTD_PORT}/api/$1\" 2>/dev/null || echo \"000\"\n}\n\n# direct_status — HTTP status of the marker page through the host's chisel\n# listener for the tunnel port (bypassing nginx)\ndirect_status() {\n  host_exec \"curl -sf -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:${TUNNEL_PORT}/${PAGE} 2>/dev/null\" || echo \"000\"\n}\n\n# port_opens_within <seconds> — succeed once the tunnel serves (every 2 s)\nport_opens_within() {\n  local deadline=$((SECONDS + $1))\n  while [ \"$SECONDS\" -lt \"$deadline\" ]; do\n    if [ \"$(direct_status)\" = \"200\" ]; then\n      return 0\n    fi\n    sleep 2\n  done\n  return 1\n}\n\n# agent_config_field <field> — a top-level field of the agent's config.json\n# (node: the agent VM has no jq)\nagent_config_field() {\n  agent_exec \"node -p \\\"require('${AGENT_CONFIG}')['$1'] ?? ''\\\"\" 2>/dev/null || echo \"\"\n}\n\n# chisel_env_digest — SHA-256 of the agent's chisel.env, so a credential\n# change is visible without printing the credential\nchisel_env_digest() {\n  agent_exec \"sha256sum '${CHISEL_ENV}' 2>/dev/null | cut -d' ' -f1\" 2>/dev/null || echo \"\"\n}\n\n# ---------------------------------------------------------------------------\n# Constants\n# ---------------------------------------------------------------------------\n\nTUNNEL_AGENT=\"test-agent\"\nAGENT_LOCAL_LABEL=\"e2e-agent\"\nAGENT_DIR=\"/root/.lamalibre/lamaste/agents/${AGENT_LOCAL_LABEL}\"\nAGENT_CONFIG=\"${AGENT_DIR}/config.json\"\nCHISEL_ENV=\"${AGENT_DIR}/chisel.env\"\nSYNC_STATE=\"${AGENT_DIR}/sync-state.json\"\nSYNC_LOG=\"${AGENT_DIR}/logs/sync.log\"\n# sync.log spans every earlier test on this agent (a panel restart elsewhere\n# legitimately logs \"sync failed\"); judge only what this test adds to it\nSYNC_LOG_START=$(agent_exec \"wc -l < '${SYNC_LOG}' 2>/dev/null || echo 0\" 2>/dev/null || echo \"0\")\nSYNC_LOG_START=${SYNC_LOG_START//[^0-9]/}\nCHISEL_SERVICE=\"lamalibre-lamaste-chisel-${AGENT_LOCAL_LABEL}.service\"\nSYNC_TIMER=\"lamalibre-lamaste-sync-${AGENT_LOCAL_LABEL}.timer\"\nAGENTD_PORT=9393\nTUNNEL_SUBDOMAIN=\"e2esync30\"\nTUNNEL_PORT=18095\nTUNNEL_ID=\"\"\nPAGE=\"e2e-sync30-index.html\"\nMARKER=\"LAMASTE_SYNC30_OK_$(date +%s)\"\nPANEL_STARTED_HERE=false\n\nbegin_test \"30 — Agent Sync Timer (Three-VM)\"\n\n# ---------------------------------------------------------------------------\n# Cleanup function — always runs on exit\n# ---------------------------------------------------------------------------\n\ncleanup() {\n  log_info \"Cleaning up test resources...\"\n  # Never leave the agent's tunnels stopped for the next test\n  agentd_post \"start\" > /dev/null 2>&1 || true\n  agent_exec \"node -e \\\"const fs=require('fs');const f='${AGENT_CONFIG}';const c=JSON.parse(fs.readFileSync(f,'utf8'));if(c.tunnelsStopped){delete c.tunnelsStopped;fs.writeFileSync(f,JSON.stringify(c,null,2)+'\\\\\\\\n',{mode:0o600});}\\\" 2>/dev/null || true\" 2>/dev/null || true\n  if [ \"$PANEL_STARTED_HERE\" = \"true\" ]; then\n    agent_exec \"lamaste-agent panel --disable 2>/dev/null || true\" 2>/dev/null || true\n  fi\n  agent_exec \"pkill -f 'python3 -m http.server ${TUNNEL_PORT}' 2>/dev/null || true\" 2>/dev/null || true\n  agent_exec \"rm -f /tmp/${PAGE} /tmp/e2e-30-agentd.json 2>/dev/null || true\" 2>/dev/null || true\n  if [ -n \"$TUNNEL_ID\" ] && [ \"$TUNNEL_ID\" != \"null\" ]; then\n    host_api_delete \"tunnels/${TUNNEL_ID}\" 2>/dev/null || true\n  fi\n  agent_exec \"lamaste-agent sync --label ${AGENT_LOCAL_LABEL} 2>/dev/null || true\" 2>/dev/null || true\n}\ntrap cleanup EXIT\n",
   "cleanupRaw": "",
   "trailerRaw": "\nend_test\n"

@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/lamaste",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Core library for Lamaste — types, constants, schemas, plugin host, file helpers",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE.md",
@@ -84,7 +84,7 @@
     "library"
   ],
   "dependencies": {
-    "@lamalibre/lamaste-tls": "5.0.0",
+    "@lamalibre/lamaste-tls": "5.1.0",
     "js-yaml": "^4.1.1",
     "semver": "^7.8.5",
     "tldts": "7.4.18",

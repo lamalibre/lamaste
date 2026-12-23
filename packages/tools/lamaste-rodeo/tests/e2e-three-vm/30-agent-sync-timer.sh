@@ -17,6 +17,11 @@
 #    credential once sat in process arguments and a 0644 unit) rotates its
 #    chisel credential once on its own, then keeps serving. A fresh setup is
 #    sealed and never rotates.
+# 4. The TLS helper (5.1, tls-client.md): after `lamaste-agent update`, the
+#    agent's own `tls-check` finds lamaste-tls verified at the installed
+#    agent's version, beside it in its global install, with a private copy
+#    of the verified bytes in the agent's state; its certificate-presenting
+#    calls take it, and update still serves the tunnel.
 # ============================================================================
 
 set -euo pipefail
@@ -353,5 +358,51 @@ ROTATED_LATER=$(agent_exec "grep -c 'chisel credential rotated' '${SYNC_LOG}' 2>
 # Relative to the count before this spec's rotation: the log keeps the
 # rotations of earlier runs on the same agent.
 assert_eq "$(( ${ROTATED_LATER:-0} - ${ROTATED_BEFORE:-0} ))" "1" "No further rotation after the credential was sealed" || true
+
+# ---------------------------------------------------------------------------
+log_section "After lamaste-agent update, the agent's calls take the TLS helper"
+# ---------------------------------------------------------------------------
+
+# version_before <a> <b> — whether release <a> is older than <b> (x.y.z)
+version_before() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
+# The candidate under test is the registry's latest lamaste-agent, as spec
+# 01 of the upgrade suite takes create-lamaste's; the agent must be at it.
+CANDIDATE=$(agent_exec "npm view @lamalibre/lamaste-agent dist-tags.latest 2>/dev/null" 2>/dev/null | tr -d '[:space:]' || echo "")
+AGENT_VERSION=$(agent_exec "node -p \"require(require('path').join(require('child_process').execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@lamalibre/lamaste-agent/package.json')).version\"" 2>/dev/null | tr -d '[:space:]' || echo "")
+assert_not_eq "${CANDIDATE}" "" "The registry names a candidate lamaste-agent" || true
+assert_eq "${AGENT_VERSION}" "${CANDIDATE}" "The agent runs the candidate (${CANDIDATE:-none})" || true
+if [ -z "${CANDIDATE}" ] || ! version_before "${CANDIDATE}" "5.1.0"; then
+  UPDATE_RC=0
+  timed_exec 300 multipass exec lamaste-agent -- sudo bash -c "lamaste-agent update --label ${AGENT_LOCAL_LABEL} >/tmp/e2e-30-update.log 2>&1; echo \$? >/tmp/e2e-30-update.rc"
+  UPDATE_RC=$(agent_exec "cat /tmp/e2e-30-update.rc 2>/dev/null || echo missing" 2>/dev/null || echo "missing")
+  assert_eq "${UPDATE_RC}" "0" "lamaste-agent update --label ${AGENT_LOCAL_LABEL} succeeded" || true
+  assert_not_contains "$(agent_exec "cat /tmp/e2e-30-update.log 2>/dev/null" 2>/dev/null || echo "")" "lamaste-tls" "…without a warning about the TLS helper" || true
+
+  case "$(agent_exec "uname -m" 2>/dev/null | tr -d '[:space:]')" in
+    aarch64) AGENT_HELPER_PLATFORM=linux-arm64 ;;
+    x86_64) AGENT_HELPER_PLATFORM=linux-x64 ;;
+    *) AGENT_HELPER_PLATFORM=unknown ;;
+  esac
+  AGENT_TLS=$(agent_exec "lamaste-agent --json tls-check 2>/dev/null | tail -n 1" 2>/dev/null || echo "")
+  assert_eq "$(jq -r '.ok' <<<"${AGENT_TLS}" 2>/dev/null || true)" "true" "lamaste-agent tls-check: ok" || true
+  assert_eq "$(jq -r '.helper.status // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "verified" "…the helper's verdict: verified" || true
+  assert_eq "$(jq -r '.helper.version // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "${CANDIDATE}" "…at the candidate's version (${CANDIDATE})" || true
+  assert_eq "$(jq -r '.helper.platform // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "${AGENT_HELPER_PLATFORM}" "…for this machine (${AGENT_HELPER_PLATFORM})" || true
+  assert_contains "$(jq -r '.helper.installPath // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "/node_modules/@lamalibre/lamaste-tls-${AGENT_HELPER_PLATFORM}/bin/lamaste-tls" "…from its platform package in the global install" || true
+  AGENT_COPY=$(jq -r '.helper.path // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)
+  assert_contains "${AGENT_COPY}" "/.lamalibre/lamaste/tls-helper/" "…run from the private copy in the agent's state" || true
+  assert_eq "$(agent_exec "sha256sum '${AGENT_COPY:-/nonexistent}' 2>/dev/null | cut -d' ' -f1" 2>/dev/null || true)" "$(jq -r '.helper.digest // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "…whose bytes have the verified SHA-256" || true
+  assert_eq "$(jq -r '.p12.transport // empty' <<<"${AGENT_TLS}" 2>/dev/null || true)" "helper" "…and the agent certificate's calls take it" || true
+
+  if port_opens_within 60; then
+    log_pass "Tunnel still serves after the update"
+  else
+    log_fail "Tunnel did not serve within 60 seconds of the update"
+  fi
+else
+  log_skip "The candidate (${CANDIDATE}) predates the TLS helper (5.1.0)"
+fi
 
 end_test
