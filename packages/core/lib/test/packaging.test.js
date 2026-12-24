@@ -91,7 +91,13 @@ test('only @lamalibre/lamaste/peer-surface imports fastify at run time', () => {
 test('/agent no longer exports the Fastify peer surface; the subpath does', async () => {
   const agent = await import('../dist/agent/index.js');
   const surface = await import('../dist/agent/peer-surface-api.js');
-  for (const name of ['peerSurface', 'peerRoute', 'peerCallerOf', 'peerRouterMismatch']) {
+  for (const name of [
+    'peerSurface',
+    'peerRoute',
+    'peerCallerOf',
+    'peerRouterMismatch',
+    'agentHalfFrameworkErrors',
+  ]) {
     assert.equal(agent[name], undefined, `/agent exports ${name}`);
     assert.equal(typeof surface[name], 'function', `/peer-surface lacks ${name}`);
   }
@@ -181,4 +187,15 @@ test('the Fastify entries name fastify, and type-check once it is installed', ()
     missing.join('\n'),
   );
   assert.deepEqual(typeCheckConsumer(importing(fastifyOnes), ['fastify']), []);
+});
+
+test('agentHalfFrameworkErrors is a frameworkErrors of HTTP, HTTPS and HTTP/2 instances alike', () => {
+  const source = `import Fastify from 'fastify';
+import { agentHalfFrameworkErrors } from '@lamalibre/lamaste/peer-surface';
+export const http = Fastify({ frameworkErrors: agentHalfFrameworkErrors });
+export const https = Fastify({ https: { key: '', cert: '' }, frameworkErrors: agentHalfFrameworkErrors });
+export const h2c = Fastify({ http2: true, frameworkErrors: agentHalfFrameworkErrors });
+export const h2 = Fastify({ http2: true, https: { key: '', cert: '' }, frameworkErrors: agentHalfFrameworkErrors });
+`;
+  assert.deepEqual(typeCheckConsumer(source, ['fastify']), []);
 });

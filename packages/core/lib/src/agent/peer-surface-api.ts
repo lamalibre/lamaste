@@ -12,5 +12,7 @@ export type {
   PeerRouteOptions,
   PeerRouteSettings,
 } from './peer-surface.js';
+export { agentHalfFrameworkErrors, FRAMEWORK_ERROR_LOG_MESSAGE } from './framework-errors.js';
+export type { FrameworkErrorLogFields } from './framework-errors.js';
 export { peerContextOf } from './peer-context.js';
 export type { PeerRequestContext } from './peer-context.js';

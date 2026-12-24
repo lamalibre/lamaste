@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`agentHalfFrameworkErrors`: fixed answers to what Fastify's router refuses before any hook runs.** Fastify answers two kinds of request itself, on every surface of an instance and before any hook, error handler or not-found handler: a target that does not percent-decode (`400 FST_ERR_BAD_URL`), and since Fastify 5.12 a parameter longer than the router's `maxParamLength` on a route with no sibling to fall back to (`414 FST_ERR_MAX_PARAM_LENGTH`). Both answers repeat the path, and nothing logs them. An agent half can now pass Lamaste's handler instead: `Fastify({ frameworkErrors: agentHalfFrameworkErrors, disableRequestLogging: true })`, from `@lamalibre/lamaste/peer-surface`, over HTTP, HTTPS or HTTP/2. The relay never forwards such a target, so only a caller on the half's loopback port ever meets this answer.
+  - **The answers.** `400` with a fixed body for both kinds: the peer guard's own words when the raw target is `/peer`, `/peer/…` or `/peer?…`, `Bad request` otherwise. A failed asynchronous route constraint, or any other framework error, gets a fixed `500`. The body never contains the target. Every answer carries `X-Content-Type-Options: nosniff`, and `Connection: close` over HTTP/1.x.
+  - **The log line.** Lamaste's line, one at `warn`, holds the method, status, Fastify's error code and the target's length, never the target. Fastify's own `incoming request` line is another matter: Fastify writes it before calling the handler, and it holds the whole URL, query included. So turn Fastify's request logging off, which the docs and the example now do.
+  - **Accepted by the peer surface.** `peerRouterMismatch` accepts this function itself, by identity, and still refuses every other `frameworkErrors`, including a wrapper or a copy. Its refusal now points at a second copy of `@lamalibre/lamaste` as a cause.
+  - **Optional.** Fastify's default only refuses, so a half that doesn't pass the handler keeps working.
+  - **The docs.** [Peers](packages/core/docs/04-api-reference/peers.md) now covers code that runs before Fastify (`serverFactory`, a `request` listener). The peer surface cannot read it, it is the application's responsibility, and it must not answer or rewrite `/peer` targets.
+
+### Changed
+
+- **`@lamalibre/lamaste` requires Fastify `^5.12.10` (was `^5.8.4`)**, as an optional peer dependency and in development. The router's refusals differ across that range: 5.12 added the parameter-length answer and the `onMaxParamLength` router option. The floor is now the release the peer surface's checks are tested against, so what the range admits is what is tested. The workspace's lockfile moves to Fastify 5.12.10 (find-my-way 9.11.0). An agent half updates its own `fastify` to 5.12.10 or later.
+
+### Fixed
+
+- **`peerRouterMismatch` refuses a custom `onMaxParamLength`.** That router option, new in Fastify 5.12, answers before any hook runs, like `defaultRoute` and `onBadUrl`, so the peer surface's guard could not have refused a `/peer` target there. It is now compared with Fastify's own, as those two are.
+
 ## [5.1.1] - 2026-12-24
 
 5.1.0 was tagged (`v5.1.0`) but never released: its release workflow failed in the helper tests before anything was published, so it has no GitHub Release and no package on Feria. 5.1.1 is 5.1.0's changes, listed below under 5.1.0, plus the release workflow's fix. Its libraries, CLIs, daemons and binaries are 5.1.0's code at version 5.1.1, so 5.1.0's rodeo runs cover them.

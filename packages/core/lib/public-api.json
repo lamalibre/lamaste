@@ -2178,11 +2178,14 @@
     "userSurfacePlugin"
   ],
   "./peer-surface": [
+    "FRAMEWORK_ERROR_LOG_MESSAGE",
+    "FrameworkErrorLogFields",
     "PeerRequestContext",
     "PeerRouteHandler",
     "PeerRouteOptions",
     "PeerRouteSettings",
     "PeerSurfaceOptions",
+    "agentHalfFrameworkErrors",
     "peerCallerOf",
     "peerContextOf",
     "peerRoute",

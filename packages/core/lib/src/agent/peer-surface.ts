@@ -59,6 +59,7 @@ import {
 } from '../peers.js';
 import { AGENT_HALF_PEER_PREFIX, isUnderAgentHalfPeer } from '../user-surface.js';
 import { adminAnswer } from './admin-handlers.js';
+import { agentHalfFrameworkErrors } from './framework-errors.js';
 import type { AgentHookRequest, AgentHookResponse } from './admin-handlers.js';
 import type { CallerAssertionVerifier } from './app-plugins.js';
 import { setPeerContext } from './peer-context.js';
@@ -218,8 +219,9 @@ function routerInputOf(fastify: object): Record<string, unknown> | null {
 }
 
 /**
- * The source of Fastify's own `defaultRoute` and `onBadUrl`, and the
- * version of the Fastify they were read from, read once from an instance
+ * The source of Fastify's own `defaultRoute`, `onBadUrl` and
+ * `onMaxParamLength` (null where that Fastify has none), and the version of
+ * the Fastify they were read from, read once from an instance
  * made for it: a handler the application supplied instead runs outside
  * every hook, so the guard could not refuse a `/peer` target there.
  *
@@ -232,6 +234,7 @@ interface DefaultRouterHandlers {
   readonly version: string;
   readonly defaultRoute: string;
   readonly onBadUrl: string;
+  readonly onMaxParamLength: string | null;
 }
 let fastifyDefaultHandlers: DefaultRouterHandlers | null | undefined;
 function defaultRouterHandlers(): DefaultRouterHandlers | null {
@@ -248,6 +251,10 @@ function defaultRouterHandlers(): DefaultRouterHandlers | null {
             version: reference.version,
             defaultRoute: String(router['defaultRoute']),
             onBadUrl: String(router['onBadUrl']),
+            onMaxParamLength:
+              typeof router['onMaxParamLength'] === 'function'
+                ? String(router['onMaxParamLength'])
+                : null,
           }
         : null;
     void reference.close();
@@ -292,9 +299,10 @@ export function peerRouterMismatch(fastify: FastifyInstance): string | null {
     return 'peerSurface refuses an instance with rewriteUrl: the relay asserts the target it matched, and a rewrite would route another one';
   }
   const built = router as Record<string, unknown>;
-  // An unmatched or undecodable target is answered by the router's
-  // defaultRoute / onBadUrl (or frameworkErrors) before any hook runs: the
-  // application's own would answer `/peer` targets unguarded.
+  // An unmatched or undecodable target, or a parameter too long for the
+  // router, is answered by its defaultRoute / onBadUrl / onMaxParamLength
+  // (or frameworkErrors) before any hook runs: the application's own would
+  // answer `/peer` targets unguarded.
   const defaults = defaultRouterHandlers();
   if (defaults === null) {
     return "peerSurface cannot read Fastify's own defaultRoute and onBadUrl, so it cannot prove this instance answers unmatched targets after its hooks";
@@ -303,14 +311,24 @@ export function peerRouterMismatch(fastify: FastifyInstance): string | null {
   if (version !== defaults.version) {
     return `peerSurface needs the application and @lamalibre/lamaste to share one Fastify: the instance runs Fastify ${String(version)}, @lamalibre/lamaste's is ${defaults.version}, so its defaultRoute and onBadUrl cannot be told from custom ones. Dedupe fastify (one version in the application's tree, e.g. npm dedupe)`;
   }
+  const onMaxParamLength = built['onMaxParamLength'];
   if (
     String(built['defaultRoute']) !== defaults.defaultRoute ||
-    String(built['onBadUrl']) !== defaults.onBadUrl
+    String(built['onBadUrl']) !== defaults.onBadUrl ||
+    (onMaxParamLength === undefined || onMaxParamLength === null
+      ? null
+      : String(onMaxParamLength)) !== defaults.onMaxParamLength
   ) {
-    return "peerSurface refuses a custom defaultRoute or onBadUrl: they answer requests before any hook runs, so the peer surface's guard could not refuse a /peer target there";
+    return "peerSurface refuses a custom defaultRoute, onBadUrl or onMaxParamLength: they answer requests before any hook runs, so the peer surface's guard could not refuse a /peer target there";
   }
-  if (input['frameworkErrors'] !== undefined && input['frameworkErrors'] !== null) {
-    return "peerSurface refuses frameworkErrors: it answers undecodable targets before any hook runs, so the peer surface's guard could not refuse a /peer target there";
+  // Lamaste's own handler only refuses, with fixed answers: accepted by
+  // identity, never a wrapper or a copy of it.
+  if (
+    input['frameworkErrors'] !== undefined &&
+    input['frameworkErrors'] !== null &&
+    input['frameworkErrors'] !== agentHalfFrameworkErrors
+  ) {
+    return "peerSurface refuses frameworkErrors other than agentHalfFrameworkErrors: it answers undecodable targets before any hook runs, so the peer surface's guard could not refuse a /peer target there. Pass agentHalfFrameworkErrors itself, from the same copy of @lamalibre/lamaste as peerSurface (dedupe @lamalibre/lamaste if the application's tree has two)";
   }
   const config = (fastify.initialConfig ?? {}) as Record<string, unknown>;
   const configured = (config['routerOptions'] ?? {}) as Record<string, unknown>;

@@ -554,12 +554,13 @@ test('peerSurface refuses an instance that rewrites URLs, and a rewritten /peer 
   await outer.close();
 });
 
-test('peerSurface refuses handlers that answer before any hook: defaultRoute, onBadUrl, frameworkErrors', async () => {
+test('peerSurface refuses handlers that answer before any hook: defaultRoute, onBadUrl, onMaxParamLength, frameworkErrors', async () => {
   const { verifier } = countingVerifier();
   const custom = [
     { defaultRoute: (_req, res) => res.end('X') },
     { routerOptions: { defaultRoute: (_req, res) => res.end('X') } },
     { routerOptions: { onBadUrl: (_path, _req, res) => res.end('X') } },
+    { routerOptions: { onMaxParamLength: (_path, _req, res) => res.end('X') } },
     { frameworkErrors: (_err, _req, reply) => reply.send('X') },
   ];
   for (const options of custom) {
@@ -569,8 +570,9 @@ test('peerSurface refuses handlers that answer before any hook: defaultRoute, on
     bare.addHook('onRequest', async (_req, reply) => reply.code(403).send('guarded'));
     // A parameter to decode: what makes a target undecodable.
     bare.get('/peer/units/:id', async () => 'route');
-    const target =
-      options.frameworkErrors || options.routerOptions?.onBadUrl
+    const target = options.routerOptions?.onMaxParamLength
+      ? `/peer/units/${'a'.repeat(101)}`
+      : options.frameworkErrors || options.routerOptions?.onBadUrl
         ? '/peer/units/%zz'
         : '/peer/nothing';
     const answered = await bare.inject({ method: 'GET', url: target });
@@ -578,10 +580,13 @@ test('peerSurface refuses handlers that answer before any hook: defaultRoute, on
     await bare.close();
 
     const app = Fastify(options);
-    assert.match(peerRouterMismatch(app), /defaultRoute or onBadUrl|frameworkErrors/);
+    assert.match(
+      peerRouterMismatch(app),
+      /defaultRoute, onBadUrl or onMaxParamLength|frameworkErrors/,
+    );
     await assert.rejects(
       app.register(peerSurface({ verifier })).ready(),
-      /defaultRoute or onBadUrl|frameworkErrors/,
+      /defaultRoute, onBadUrl or onMaxParamLength|frameworkErrors/,
     );
     await app.close().catch(() => {});
   }
