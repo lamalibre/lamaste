@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [5.2.0] - 2026-12-24
+## [5.2.0] - 2026-12-25
 
 A minor release for agent halves: Lamaste's own answers to the requests Fastify's router refuses before any hook runs (`agentHalfFrameworkErrors`), and the peer surface's check of the router option that Fastify 5.12 added. `@lamalibre/lamaste` now requires Fastify `^5.12.10`. Every package is at 5.2.0.
 
