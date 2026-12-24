@@ -5,7 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.1.1] - 2026-12-24
+
+5.1.0 was tagged (`v5.1.0`) but never released: its release workflow failed in the helper tests before anything was published, so it has no GitHub Release and no package on Feria. 5.1.1 is 5.1.0's changes, listed below under 5.1.0, plus the release workflow's fix. Its libraries, CLIs, daemons and binaries are 5.1.0's code at version 5.1.1, so 5.1.0's rodeo runs cover them.
+
+### Fixed
+
+- **The release's helper tests build what CI's do.** The release workflow's `tls-helper-test` job built `@lamalibre/lamaste-tls` and core but not the tickets and identity SDKs, which CI's helper job builds. The SDK dispatcher tests (`packages/tls/client/test/sdks.test.js`, new in 5.1.0) then found no `dist` and failed, and the release stopped before attestation, packing, the GitHub Release and the Feria publish. Both jobs now run one build, `.github/scripts/build-tls-helper-tests.sh`: install without scripts, the client and core, the binary placed in its platform package, then the client and both SDKs. `.github/scripts/test/tls-helper-test-build.test.mjs` (run by `npm test`) fails when either job installs or builds outside that script, or when a workspace `sdks.test.js` loads is missing from the script. `js-yaml` is a root development dependency for that test.
+
 ## [5.1.0] - 2026-12-23
+
+Tagged, never released: see 5.1.1.
 
 Run on rodeo 2026-12-19 and 2026-12-23 on fresh VMs, the candidate on a development Feria only: upgrade `01` from the released 5.0.0 tarballs 132 of 132; three-VM 71 of 71 with reruns (4014 assertions, spec 20's old skip; spec 30 gains 13 for the TLS helper after an agent update), spec 62 failing first because the development Feria was 0.4.0 and passing 60 of 60 on Feria 0.5.1, spec 59 cut short by a curl timeout when the agent's sync restarted its chisel client under an in-flight call (lamalibre/lamaste#59) and passing 44 of 44 on its rerun; single-VM 45 of 45 with a rerun (2182 assertions, the 5 old one-VM skips), spec 37 missing its 90 s reconcile window once because one identity tick took about 105 s (lamalibre/lamaste#60) and passing 97 of 97 on its rerun.
 

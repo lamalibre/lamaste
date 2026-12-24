@@ -206,13 +206,10 @@ jobs:
           echo "the tests use: $bin: $("$bin" version)"
           echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV"
 
-      - name: Build the core library and the client, the binary in its platform package
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          # The client first: core imports @lamalibre/lamaste-tls (its transport).
-          npm run build -w packages/tls/client -w packages/core/lib
-          node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
-          npm run build -w packages/tls/client
+      # The same build as CI's helper job (one script, checked by
+      # .github/scripts/test/tls-helper-test-build.test.mjs).
+      - name: Build the core library, the client with the binary in its platform package, and the SDKs
+        run: bash .github/scripts/build-tls-helper-tests.sh "$LAMASTE_TLS_HELPER"
 
       - name: Behaviour of the binary (test 2)
         run: node --test --test-timeout=120000 packages/tls/helper/test/*.test.js
