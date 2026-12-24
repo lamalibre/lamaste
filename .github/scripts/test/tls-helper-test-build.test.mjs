@@ -25,38 +25,45 @@ const HELPER_TESTS = 'npm run test:helper -w packages/tls/client';
 // after `sudo`, `env` and leading variable assignments are taken off and each
 // command substitution has been checked on its own and replaced by `$SUB`.
 const ALLOWED = [
-  // Shell built-ins and read-only tools.
-  /^echo\b/,
-  /^test\b/,
-  /^\[\s/,
-  /^file\b/,
-  /^grep\b/,
-  /^cut\b/,
-  /^uname\b/,
-  /^jq\b/,
-  /^shasum -a 256\b/,
-  /^chmod 0755\b/,
-  /^python3 -c\b/,
-  /^command -v \w+$/,
+  // Each entry matches one whole command, as the jobs run it today. The few
+  // left open past their first words run no other program and write nothing
+  // but the job's environment file: echo, test and [ are shell built-ins;
+  // grep and jq only read (jq has no way to run a program).
+  /^echo (?:"[^"]*"|'[^']*'|[^'">|&;])*?(?: >> "\$GITHUB_ENV")?$/,
+  /^test (?:"[^"]*"|-n|=|\s)+$/,
+  /^\[ (?:"[^"]*"|-ge|=|\w+|\s)+ \]$/,
+  /^grep -Eq '[^']*'$/,
+  /^jq -r (?:--arg \w+ "\$\w+" )?(?:'[^']*'|[\w./]+)(?: [\w./]+)?(?: <<<"\$\w+")?$/,
+  /^file "\$bin"$/,
+  /^cut -d' ' -f1$/,
+  /^uname -r$/,
+  /^shasum -a 256 "\$file"$/,
+  /^chmod 0755 "\$file"$/,
+  // Landlock's ABI version, through the syscall (CI's helper job).
+  /^python3 -c 'import ctypes; print\(ctypes\.CDLL\(None, use_errno=True\)\.syscall\(444, None, 0, 1\)\)'$/,
+  /^command -v (?:node|openssl)$/,
   /^brew --prefix openssl@3$/,
   /^openssl version$/,
-  // The tests.
-  /^node --test\b/,
-  /^"\$SUB" --test\b/, // "$(command -v node)" --test, under sudo
+  // The tests: test files only, so no --import, --require or -e runs other code.
+  /^(?:node|"\$SUB") --test --test-timeout=\d+(?: [\w./*-]+\.test\.js)+$/, // "$SUB": "$(command -v node)", under sudo
   /^node tests\/fixtures\/[\w/.-]+\.cjs check$/,
   /^npm run test:helper -w packages\/tls\/client$/,
-  // The helper binary under test.
-  /^"\$bin"/,
+  // "$bin" is the helper under test or the openssl the tests use, asked only
+  // for its version and (the helper) its sandbox.
+  /^"\$bin" (?:--version|version|sandbox)$/,
 ];
 // CI builds and lints the helper it then tests. The release tests the binary
 // its build jobs made and the digests job recorded, so it builds none.
+// (EXPR: a `${{ … }}` expression, which GitHub fills in before the shell runs.)
 const ALLOWED_IN = {
   '.github/workflows/ci.yml': [
-    /^rustup\b/,
+    /^rustup (?:toolchain install|target add EXPR)$/,
     /^rustc --version$/,
     /^apt-get update$/,
     /^apt-get install -y musl-tools$/,
-    /^cargo (clippy|test|build)\b/,
+    /^cargo clippy --all-targets --locked -- -D warnings$/,
+    /^cargo test (?:--release )?--locked$/,
+    /^cargo build --release --locked --target EXPR$/,
   ],
   '.github/workflows/release.yml': [],
 };
@@ -79,6 +86,7 @@ function read(rel) {
  */
 function substitutions(line) {
   const bodies = [];
+  let backtick = false;
   let out = '';
   let quote = null;
   for (let i = 0; i < line.length; i++) {
@@ -86,6 +94,12 @@ function substitutions(line) {
     if (c === '\\' && quote !== "'") {
       out += c + (line[i + 1] ?? '');
       i++;
+      continue;
+    }
+    if (c === '`' && quote !== "'") {
+      // An old-style substitution: refused outright, no job uses one.
+      backtick = true;
+      out += c;
       continue;
     }
     if (quote === null && (c === "'" || c === '"')) quote = c;
@@ -105,7 +119,7 @@ function substitutions(line) {
     }
     out += c;
   }
-  return { bodies, line: out };
+  return { bodies, backtick, line: out };
 }
 
 /** `line` cut at the shell's command separators outside quotes: `&&`, `||`, `;`, `|`, `&`. */
@@ -164,7 +178,8 @@ export function commandsOf(run) {
   const visit = (text) => {
     for (const raw of text.replace(/\\\n/g, ' ').split('\n')) {
       if (/^\s*#/.test(raw)) continue;
-      const { bodies, line } = substitutions(raw);
+      const { bodies, backtick, line } = substitutions(raw);
+      if (backtick) commands.push(`backtick substitution: ${raw.trim()}`);
       bodies.forEach(visit);
       for (const part of splitCommands(line)) {
         const command = bare(part.replace(/\s+/g, ' '));
@@ -253,6 +268,14 @@ test('the allowlist refuses the ways a build can be spelled', () => {
     'if [ -n "$X" ]; then npm ci; fi',
     'npm ci \\\n  --ignore-scripts',
     `${HELPER_TESTS} && npm run build`,
+    'echo `npm ci`',
+    'echo "`npm run build`"',
+    `python3 -c "import os; os.system('npm ci')"`,
+    'node --test --import ./build.mjs a.test.js',
+    'node --test -e "1"',
+    '"$bin" install',
+    'echo x > package.json',
+    'jq -n "input" > package.json',
   ];
   for (const run of [...builds, 'cargo build --release --locked']) {
     assert.notDeepEqual(
@@ -275,8 +298,9 @@ test('the allowlist refuses the ways a build can be spelled', () => {
     `grep -Eq 'statically linked|static-pie linked'`,
     `echo '$(npm ci) is only text here'`,
     'bin=target/${{ matrix.target }}/release/lamaste-tls',
-    'echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV" 2>&1',
-    'sudo env "PATH=$PATH" LAMASTE_REQUIRE_HELPER_TRANSPORT=1 \\\n  "$(command -v node)" --test test/panel-api.test.js',
+    'echo "LAMASTE_TLS_TEST_OPENSSL=$bin" >> "$GITHUB_ENV"',
+    'echo "a | b; c && d" >> "$GITHUB_ENV"',
+    'sudo env "PATH=$PATH" LAMASTE_REQUIRE_HELPER_TRANSPORT=1 \\\n  "$(command -v node)" --test --test-timeout=120000 test/panel-api.test.js',
   ]) {
     assert.deepEqual(refusedCommands('.github/workflows/release.yml', run), [], run);
   }
