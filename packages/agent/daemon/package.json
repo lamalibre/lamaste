@@ -42,7 +42,7 @@
     "@fastify/static": "^9.1.1",
     "@lamalibre/lamaste": "^5.2.0",
     "execa": "^9.0.0",
-    "fastify": "^5.8.4",
+    "fastify": "^5.12.10",
     "ws": "^8.18.0"
   },
   "engines": {

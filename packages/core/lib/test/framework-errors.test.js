@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import http2 from 'node:http2';
 import net from 'node:net';
 import path from 'node:path';
-import Fastify from 'fastify';
+import Fastify, { LogController } from 'fastify';
 
 import { generateHostingSecret } from '../dist/index.js';
 import { createCallerAssertionVerifier } from '../dist/agent/index.js';
@@ -93,7 +93,7 @@ async function half({ surface = true, routerOptions } = {}) {
   const log = logSink();
   const app = Fastify({
     frameworkErrors: agentHalfFrameworkErrors,
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
     logger: { level: 'info', stream: log.stream },
     ...(routerOptions ? { routerOptions } : {}),
   });
@@ -342,7 +342,7 @@ test('a failed asynchronous constraint: a fixed 500, logged without the target',
   const log = logSink();
   const app = Fastify({
     frameworkErrors: agentHalfFrameworkErrors,
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
     logger: { level: 'info', stream: log.stream },
     constraints: {
       tenant: {
@@ -440,10 +440,71 @@ test("with Fastify's request logging left on, its own line holds the URL; Lamast
   }
 });
 
+test("the documented form: no line of Fastify's for a refused target, and no deprecation", async () => {
+  const warnings = [];
+  const onWarning = (warning) => warnings.push(warning);
+  process.on('warning', onWarning);
+  const { app, log } = await half();
+  try {
+    const res = await rawRequest(app.server.address().port, {
+      target: '/app/units/%zzSECRET?q=SECRET2',
+    });
+    assert.equal(res.status, 400);
+    assert.deepEqual(
+      log.lines.filter((line) => /incoming request|request completed/.test(line.parsed.msg)),
+      [],
+    );
+    assert.ok(log.lines.every((line) => !line.raw.includes('SECRET')));
+  } finally {
+    await app.close();
+    process.off('warning', onWarning);
+  }
+  assert.deepEqual(
+    warnings.filter((w) => w.name === 'FastifyDeprecation').map((w) => w.code),
+    [],
+  );
+});
+
+test('the deprecated top-level disableRequestLogging still turns the line off until Fastify 6', async () => {
+  // Fastify 5.12 deprecated it (FSTDEP023) for logController; a half that
+  // still passes it keeps the line out of its log and gets the warning.
+  const warnings = [];
+  const onWarning = (warning) => warnings.push(warning);
+  process.on('warning', onWarning);
+  const log = logSink();
+  const app = Fastify({
+    frameworkErrors: agentHalfFrameworkErrors,
+    disableRequestLogging: true,
+    logger: { level: 'info', stream: log.stream },
+  });
+  app.get('/app/units/:unitId', async () => ({ ok: true }));
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  try {
+    const res = await rawRequest(app.server.address().port, {
+      target: '/app/units/%zzSECRET?q=SECRET2',
+    });
+    assert.equal(res.status, 400);
+    assert.equal(frameworkLines(log).length, 1);
+    assert.ok(log.lines.every((line) => !line.raw.includes('SECRET')));
+    assert.deepEqual(
+      log.lines.filter((line) => line.parsed.msg === 'incoming request'),
+      [],
+    );
+  } finally {
+    await app.close();
+    process.off('warning', onWarning);
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(
+    warnings.some((w) => w.name === 'FastifyDeprecation' && w.code === 'FSTDEP023'),
+    'Fastify warns about the deprecated option',
+  );
+});
+
 test('an error code it does not know: a fixed 500, nothing of the error shown', async () => {
   const log = logSink();
   const app = Fastify({
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
     logger: { level: 'info', stream: log.stream },
   });
   // A real request and reply: how a future Fastify call site would hand one over.

@@ -88,17 +88,20 @@ It refuses, likewise, a custom `defaultRoute`, `onBadUrl` (top-level or in `rout
 **Targets the router cannot read.** Fastify's router answers some requests itself, before any hook, error handler or not-found handler, on any surface of the instance: a target that does not percent-decode (`/app/units/%zz`, routed or not) with `400 FST_ERR_BAD_URL`, and — since Fastify 5.12 — a parameter longer than the router's `maxParamLength` on a route with no sibling to fall back to (`/app/units/<101 characters>`) with `414 FST_ERR_MAX_PARAM_LENGTH`. Both bodies repeat the path, and nothing is logged. The relay never forwards such a target (`peerRequestPathProblem`, the user surface's and the forwarder's path checks refuse it first), so only something on the agent half's loopback port meets it. An agent half gives Fastify Lamaste's handler instead, with Fastify's request logging off:
 
 ```ts
-import Fastify from 'fastify';
+import Fastify, { LogController } from 'fastify';
 import { agentHalfFrameworkErrors, peerSurface } from '@lamalibre/lamaste/peer-surface';
 
-const fastify = Fastify({ frameworkErrors: agentHalfFrameworkErrors, disableRequestLogging: true });
+const fastify = Fastify({
+  frameworkErrors: agentHalfFrameworkErrors,
+  logController: new LogController({ disableRequestLogging: true }),
+});
 await fastify.register(peerSurface({ verifier, outbox, peers }));
 ```
 
 - **`400`, a fixed body**, for both: `{"error":"Not a path on the peer surface"}` when the raw target is `/peer`, `/peer/…` or `/peer?…` (the guard's own words), `{"error":"Bad request"}` for any other. A failed asynchronous route constraint (`FST_ERR_ASYNC_CONSTRAINT`) and any other framework error get `500` `{"error":"Internal server error"}`. The body never holds the target or Fastify's error.
 - **`Connection: close`** over HTTP/1.x (a refused request's body is never read to its end; HTTP/2 has no such header, and the stream ends with the answer) and **`X-Content-Type-Options: nosniff`**.
 - **One log line** at `warn` through the request's logger, message `FRAMEWORK_ERROR_LOG_MESSAGE`, fields `method`, `statusCode`, `code` (Fastify's) and `targetLength`. It never holds the target.
-- **Turn Fastify's request logging off** (`disableRequestLogging: true`, as above). It is on by default, and once `frameworkErrors` is set Fastify writes its `incoming request` line, which names the whole URL (query included), before it calls the handler. Without `frameworkErrors` it writes none for these requests, and the handler cannot remove that line.
+- **Turn Fastify's request logging off** (a `logController` with `disableRequestLogging: true`, as above; `LogController` from the application's own `fastify`, which checks it with `instanceof`). The top-level `disableRequestLogging: true` still works until Fastify 6, but Fastify 5.12 deprecated it (`FSTDEP023`, a warning on every start). Request logging is on by default, and once `frameworkErrors` is set Fastify writes its `incoming request` line, which names the whole URL (query included), before it calls the handler. Without `frameworkErrors` it writes none for these requests, and the handler cannot remove that line.
 
 The handler is optional: Fastify's default only refuses, so a half without it keeps working. A `/peer` target never meets the parameter-length answer: the surface's `/peer/*` catch-all is the sibling it falls back to, after the guard, which refuses a segment over 100 with its own `400`. `@lamalibre/lamaste` requires Fastify `^5.12.10` since this handler, the release it is tested against.
 

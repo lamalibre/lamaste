@@ -6,7 +6,8 @@
  * the client address, twice per request. A URL can carry a username (a
  * users route's parameter, a diagnostic query) and a client address is
  * personal data of whoever made the request, so the services turn that
- * logging off (`disableRequestLogging: true`) and log one metadata line per
+ * logging off (a `logController` with `disableRequestLogging: true` — the
+ * top-level option is deprecated since Fastify 5.12) and log one metadata line per
  * request instead ({@link logRequestMetadata}): the method, the **route
  * pattern** the request matched (`/api/users/:username`, never the path it
  * was asked with), the status, the duration, whatever metadata the service

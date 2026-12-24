@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { SITE_UPLOAD_MAX_FILE_BYTES } from '@lamalibre/lamaste';
 import { logRequestMetadata } from '@lamalibre/lamaste/fastify';
 import { loadConfig } from './lib/config.js';
-import { panelRequestLogOptions } from './lib/request-logging.js';
+import { panelLogController, panelRequestLogOptions } from './lib/request-logging.js';
 import mtlsMiddleware from './middleware/mtls.js';
 import twofaSession from './middleware/twofa-session.js';
 import roleGuard from './middleware/role-guard.js';
@@ -107,7 +107,7 @@ async function start() {
     logger: true,
     // Fastify's own request lines carry every URL with its query and the
     // client address; one metadata line per request replaces them (below).
-    disableRequestLogging: true,
+    logController: panelLogController(),
     // Behind the local nginx: trust exactly that one loopback hop, so
     // request.ip is the client address nginx appended to X-Forwarded-For —
     // not a value the client sent, and nothing from a non-local peer.

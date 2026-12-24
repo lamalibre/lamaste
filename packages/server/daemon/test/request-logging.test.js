@@ -13,13 +13,13 @@ import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 
 import { logRequestMetadata } from '@lamalibre/lamaste/fastify';
-import { panelRequestLogOptions } from '../src/lib/request-logging.js';
+import { panelLogController, panelRequestLogOptions } from '../src/lib/request-logging.js';
 
 async function panel() {
   const lines = [];
   const app = Fastify({
     logger: { level: 'trace', stream: { write: (line) => lines.push(JSON.parse(line)) } },
-    disableRequestLogging: true,
+    logController: panelLogController(),
   });
   logRequestMetadata(app, panelRequestLogOptions);
   app.decorateRequest('certRole', null);
@@ -103,4 +103,23 @@ test('a certificate holder’s address is logged; a person’s never', async () 
   } finally {
     await app.close();
   }
+});
+
+test('the panel turns Fastify’s request lines off without a deprecated option', async () => {
+  // Fastify 5.12 deprecated the top-level disableRequestLogging
+  // (FSTDEP023, emitted on every instance that passes it).
+  const warnings = [];
+  const onWarning = (warning) => warnings.push(warning);
+  process.on('warning', onWarning);
+  try {
+    const { app } = await panel();
+    await app.close();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.off('warning', onWarning);
+  }
+  assert.deepEqual(
+    warnings.filter((w) => w.name === 'FastifyDeprecation').map((w) => w.code),
+    [],
+  );
 });
