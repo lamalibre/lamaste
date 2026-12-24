@@ -493,12 +493,15 @@ jobs:
           node-version-file: '.nvmrc'
           cache: 'npm'
 
-      # Without install scripts, as release CI's test job installs. The client
-      # first: core imports @lamalibre/lamaste-tls (its transport); it is built
-      # again below with the binary in its platform package.
-      - name: Build the core library (the curl probe's listener, the transport)
-        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build -w packages/tls/client -w packages/core/lib
+      # The same build as release CI's test job (one script, checked by
+      # .github/scripts/test/tls-helper-test-build.test.mjs): without install
+      # scripts, core, the client with the binary in this platform's package
+      # (npm ci links only that package), and the SDKs on it.
+      - name: Build the core library, the client with the binary in its platform package, and the SDKs
+        run: bash .github/scripts/build-tls-helper-tests.sh "$LAMASTE_TLS_HELPER"
         working-directory: .
+        env:
+          LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
 
       - name: Behaviour of the built binary
         run: node --test --test-timeout=120000 packages/tls/helper/test/*.test.js
@@ -506,17 +509,6 @@ jobs:
         env:
           LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
           LAMASTE_TLS_KEYCHAIN_TEST: ${{ runner.os == 'macOS' && '1' || '' }}
-
-      # @lamalibre/lamaste-tls with the built binary in this platform's package
-      # (npm ci links only the package of this platform), and the SDKs on it.
-      - name: Build the client, the binary in its platform package
-        run: |
-          node packages/tls/client/scripts/digests.mjs install-host --binary "$LAMASTE_TLS_HELPER"
-          npm run build -w packages/tls/client -w packages/sdks/tickets -w packages/sdks/identity
-          test -L "node_modules/@lamalibre/lamaste-tls-$(node -p 'process.platform + "-" + process.arch')"
-        working-directory: .
-        env:
-          LAMASTE_TLS_HELPER: packages/tls/helper/target/${{ matrix.target }}/release/lamaste-tls
 
       - name: The client through the binary, selection and integrity, the SDKs' dispatchers
         run: npm run test:helper -w packages/tls/client
