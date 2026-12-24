@@ -1,7 +1,6 @@
 import { execa } from 'execa';
 import { writeFile, readFile, mkdir, cp, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { generateServiceUnit, generateSudoersContent } from '../lib/service-config.js';
@@ -35,6 +34,7 @@ import { lamalibreNpmEnv, lamalibreRegistry } from '../lib/registry.js';
 import { autheliaReady } from '@lamalibre/lamaste/server';
 import { checkUsersReload } from '../lib/users-reload-check.js';
 import { deployVendoredTlsHelper } from '../lib/tls-helper.js';
+import { assertPanelReady, panelHealth } from '../lib/panel-ready.js';
 
 const GATEKEEPER_UNIT = `/etc/systemd/system/${GATEKEEPER_SERVICE}.service`;
 
@@ -97,22 +97,6 @@ async function getVendorVersion(vendorDir) {
  * @param {object} task Parent Listr2 task reference.
  * @returns {import('listr2').ListrTask[]}
  */
-/**
- * The panel's health over loopback HTTP (no certificate: serverd's own
- * listener on 127.0.0.1:3100), parsed.
- *
- * @returns {Promise<Record<string, unknown>>}
- */
-async function panelHealth() {
-  const { stdout } = await execa('curl', [
-    '-s',
-    '--max-time',
-    '5',
-    'http://127.0.0.1:3100/api/health',
-  ]);
-  return JSON.parse(stdout);
-}
-
 export function redeployTasks(ctx, task) {
   const installDir = ctx.installDir;
   const configDir = ctx.configDir;
@@ -521,40 +505,12 @@ export function redeployTasks(ctx, task) {
         subtask.output = 'Starting lamalibre-lamaste-serverd...';
         await execa('systemctl', ['start', 'lamalibre-lamaste-serverd']);
 
-        subtask.output = 'Waiting for service to start...';
-        await sleep(3000);
-
-        const { stdout: status } = await execa('systemctl', [
-          'is-active',
-          'lamalibre-lamaste-serverd',
-        ]);
-        if (status.trim() !== 'active') {
-          const { stdout: logs } = await execa('journalctl', [
-            '-u',
-            'lamalibre-lamaste-serverd',
-            '--no-pager',
-            '-n',
-            '20',
-          ]);
-          throw new Error(
-            `Panel service failed to start. Status: ${status.trim()}\nRecent logs:\n${logs}`,
-          );
-        }
-
-        subtask.output = 'Running health check...';
-        try {
-          const health = await panelHealth();
-          subtask.output = `Panel running. Health: ${JSON.stringify(health)}`;
-        } catch (error) {
-          const { stdout: logs } = await execa('journalctl', [
-            '-u',
-            'lamalibre-lamaste-serverd',
-            '--no-pager',
-            '-n',
-            '20',
-          ]);
-          throw new Error(`Panel health check failed.\nRecent logs:\n${logs}\n${error.message}`);
-        }
+        // Polled, not one request after a fixed sleep: beside Authelia and
+        // Gatekeeper starting, the panel can take several seconds to listen
+        // (lib/panel-ready.js).
+        subtask.output = 'Waiting for the panel to answer its health check...';
+        const health = await assertPanelReady();
+        subtask.output = `Panel running. Health: ${JSON.stringify(health)}`;
       },
       rendererOptions: { persistentOutput: true },
     },

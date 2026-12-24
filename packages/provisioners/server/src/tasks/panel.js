@@ -1,7 +1,6 @@
 import { execa } from 'execa';
 import { writeFile, readFile, mkdir, mkdtemp, cp, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -13,6 +12,7 @@ import { provisionRelayServices } from '../lib/relay-services.js';
 import { installSudoersFile, installSudoersWrappers } from '../lib/wrappers.js';
 import { lamalibreNpmEnv } from '../lib/registry.js';
 import { deployVendoredTlsHelper } from '../lib/tls-helper.js';
+import { assertPanelReady } from '../lib/panel-ready.js';
 
 /**
  * Deploy the panel server from vendor/ (this installer's own release, its
@@ -386,49 +386,11 @@ export function panelTasks(ctx, task) {
         await execa('systemctl', ['enable', 'lamalibre-lamaste-serverd']);
         await execa('systemctl', ['start', 'lamalibre-lamaste-serverd']);
 
-        // Wait for the service to start
-        subtask.output = 'Waiting for service to start...';
-        await sleep(3000);
-
-        const { stdout: status } = await execa('systemctl', [
-          'is-active',
-          'lamalibre-lamaste-serverd',
-        ]);
-        if (status.trim() !== 'active') {
-          const { stdout: logs } = await execa('journalctl', [
-            '-u',
-            'lamalibre-lamaste-serverd',
-            '--no-pager',
-            '-n',
-            '20',
-          ]);
-          throw new Error(
-            `Panel service failed to start. Status: ${status.trim()}\nRecent logs:\n${logs}`,
-          );
-        }
-
-        // Health check
-        subtask.output = 'Running health check...';
-        try {
-          const { stdout: healthResponse } = await execa('curl', [
-            '-s',
-            '--max-time',
-            '5',
-            'http://127.0.0.1:3100/api/health',
-          ]);
-          subtask.output = `Panel service running. Health: ${healthResponse}`;
-        } catch (error) {
-          const { stdout: logs } = await execa('journalctl', [
-            '-u',
-            'lamalibre-lamaste-serverd',
-            '--no-pager',
-            '-n',
-            '20',
-          ]);
-          throw new Error(
-            `Panel health check failed. The service is running but not responding.\nRecent logs:\n${logs}\n${error.message}`,
-          );
-        }
+        // Polled until the panel answers, not one request after a fixed
+        // sleep (lib/panel-ready.js).
+        subtask.output = 'Waiting for the panel to answer its health check...';
+        const health = await assertPanelReady();
+        subtask.output = `Panel service running. Health: ${JSON.stringify(health)}`;
       },
       rendererOptions: { persistentOutput: true },
     },

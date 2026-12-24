@@ -1,61 +1,61 @@
 # Lamaste E2E: 10 — Agent Plugin Install through the Registry Broker
 
-> Started at `2026-12-19 08:41:39 UTC`
+> Started at `2026-12-24 19:32:39 UTC`
 
 
 ## Pre-flight: check onboarding is complete
 
-✅ `08:41:39` Onboarding is complete  
-ℹ️ `08:41:39` Agent VM local registry name: e2e-agent; label enrolled on the host: test-agent  
-✅ `08:41:39` Agent test-agent is enrolled on the host  
+✅ `19:32:39` Onboarding is complete  
+ℹ️ `19:32:39` Agent VM local registry name: e2e-agent; label enrolled on the host: test-agent  
+✅ `19:32:40` Agent test-agent is enrolled on the host  
 
 ## Stand-in registry on the host VM
 
-✅ `08:41:40` Fixture plugin shipped to the host VM  
-✅ `08:41:45` Stand-in registry is up on the host VM  
-✅ `08:41:45` Agent VM reaches the registry at http://10.13.37.1:4874  
+✅ `19:32:40` Fixture plugin shipped to the host VM  
+✅ `19:32:44` Stand-in registry is up on the host VM  
+✅ `19:32:44` Agent VM reaches the registry at http://10.13.37.1:4874  
 
 ## registry-credential set --oidc on the host
 
-✅ `08:41:46` Credential configured through the OIDC chain ({"configured":true,"provider":"feria","registryUrl":"http://10.13.37.1:4874","scope":"@lamalibre","auth":"oidc","clientId":"lamaste-server","owner":"ci:auth.test.lamaste.local/lamaste-server","configuredAt":"2026-12-19T08:41:46.791Z"})  
-✅ `08:41:46` Auth kind is oidc  
-✅ `08:41:46` The registry identified the panel as ci:auth.test.lamaste.local/lamaste-server  
+✅ `19:32:45` Credential configured through the OIDC chain ({"configured":true,"provider":"feria","registryUrl":"http://10.13.37.1:4874","scope":"@lamalibre","auth":"oidc","clientId":"lamaste-server","owner":"ci:auth.test.lamaste.local/lamaste-server","configuredAt":"2026-12-24T19:32:45.954Z"})  
+✅ `19:32:45` Auth kind is oidc  
+✅ `19:32:45` The registry identified the panel as ci:auth.test.lamaste.local/lamaste-server  
 
 ## Agent plugin install through the broker
 
-✅ `08:42:00` lamaste-agentd is installed on the agent VM  
-✅ `08:42:02` Agent panel is running on the agent VM  
-✅ `08:42:03` Agent installed @lamalibre/e2e-oidc-server from the registry  
-✅ `08:42:03` Agent plugin registry lists the plugin  
+✅ `19:32:54` lamaste-agentd is installed on the agent VM  
+✅ `19:32:57` Agent panel is running on the agent VM  
+✅ `19:32:57` Agent installed @lamalibre/e2e-oidc-server from the registry  
+✅ `19:32:58` Agent plugin registry lists the plugin  
 
 ## Registry saw the brokered token
 
-✅ `08:42:03` The registry holds one token for agent:test-agent  
-✅ `08:42:03` Token kind is agent  
-✅ `08:42:03` Token scope is read only  
-✅ `08:42:03` Brokered by the panel's OIDC identity  
-✅ `08:42:03` The packument was fetched  
-✅ `08:42:03` The tarball was fetched  
-✅ `08:42:04` Every package request carried a token owned by agent:test-agent  
-✅ `08:42:04` Every package request used a Bearer registry token  
+✅ `19:32:58` The registry holds one token for agent:test-agent  
+✅ `19:32:58` Token kind is agent  
+✅ `19:32:58` Token scope is read only  
+✅ `19:32:58` Brokered by the panel's OIDC identity  
+✅ `19:32:58` The packument was fetched  
+✅ `19:32:58` The tarball was fetched  
+✅ `19:32:58` Every package request carried a token owned by agent:test-agent  
+✅ `19:32:58` Every package request used a Bearer registry token  
 
 ## Agent left clean
 
-✅ `08:42:04` The agent user's ~/.npmrc is unchanged  
-✅ `08:42:04` No registry token landed in ~/.npmrc  
-✅ `08:42:04` No .npmrc-install-* file remains in the agent's data directory  
+✅ `19:32:58` The agent user's ~/.npmrc is unchanged  
+✅ `19:32:58` No registry token landed in ~/.npmrc  
+✅ `19:32:58` No .npmrc-install-* file remains in the agent's data directory  
 
 ## Panel audit log
 
-✅ `08:42:04` The panel logged the brokering for test-agent  
-✅ `08:42:04` The audit line carries the registry's tokenId 21cfca5f-5627-404b-9398-11ab9a961a5f  
+✅ `19:32:58` The panel logged the brokering for test-agent  
+✅ `19:32:58` The audit line carries the registry's tokenId 2f8ba558-c6b6-4c4b-aca0-726e2901bac4  
 
 ## Uninstall on the agent
 
-✅ `08:42:04` Plugin disable answered before the panel restarted  
-✅ `08:42:06` Agent panel is back after the plugin disable  
-✅ `08:42:06` Agent plugin uninstalled  
-✅ `08:42:06` Agent plugin registry no longer lists the plugin  
+✅ `19:32:58` Plugin disable answered before the panel restarted  
+✅ `19:33:00` Agent panel is back after the plugin disable  
+✅ `19:33:00` Agent plugin uninstalled  
+✅ `19:33:01` Agent plugin registry no longer lists the plugin  
 
 ---
 

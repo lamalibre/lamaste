@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/create-lamaste-desktop",
-  "version": "5.1.1",
+  "version": "5.2.0",
   "description": "Download and launch the Lamaste Desktop app",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE.md",

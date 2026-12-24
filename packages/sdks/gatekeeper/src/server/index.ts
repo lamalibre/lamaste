@@ -17,6 +17,7 @@ import {
   userSurfaceHosts,
 } from '@lamalibre/lamaste';
 import { logRequestMetadata } from '@lamalibre/lamaste/fastify';
+import { gatekeeperFastifyOptions } from './fastify-options.js';
 import type {
   DomainsIndex,
   NativeAppsProjectionClient,
@@ -206,21 +207,7 @@ function watchFile(
 // ---------------------------------------------------------------------------
 
 export async function createServer(): Promise<ReturnType<typeof Fastify>> {
-  const server = Fastify({
-    logger: true,
-    // Fastify's own request lines carry every URL (a tunnel's hostname, a
-    // diagnostic query naming a user) — one metadata line per request
-    // replaces them (below). Every caller is local (nginx, the panel): no
-    // client address is logged.
-    disableRequestLogging: true,
-    // Forwarding headers are honoured only from loopback: the gatekeeper
-    // listens on 127.0.0.1 and its callers (nginx, the panel proxy) are
-    // local. Trust by address, not hop count — a hop count cannot tell a
-    // proxy from a direct client spoofing X-Forwarded-*. nginx sets
-    // X-Forwarded-For to `$remote_addr` on every authorization subrequest,
-    // so there `request.ip` is the browser's address as nginx accepted it.
-    trustProxy: '127.0.0.1',
-  });
+  const server = Fastify(gatekeeperFastifyOptions());
 
   // Method, route pattern, status and duration: never a URL or an address.
   logRequestMetadata(server);

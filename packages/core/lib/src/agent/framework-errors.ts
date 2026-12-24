@@ -31,7 +31,11 @@
  * `peerRouterMismatch` accepts it — this function, by identity, and no
  * other `frameworkErrors`.
  *
- * **Turn Fastify's request logging off** (`disableRequestLogging: true`).
+ * **Turn Fastify's request logging off**: `logController: new
+ * LogController({ disableRequestLogging: true })`, with `LogController`
+ * from the application's own `fastify` (Fastify checks it with
+ * `instanceof`). The top-level `disableRequestLogging: true` still works
+ * but is deprecated since Fastify 5.12 (FSTDEP023) and goes in Fastify 6.
  * It is on by default, and when `frameworkErrors` is set Fastify writes its
  * `incoming request` line, which holds the whole URL (query included),
  * before it calls this handler. Without `frameworkErrors` it writes none for
