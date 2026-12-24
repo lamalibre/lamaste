@@ -67,9 +67,9 @@ const SITES = {
   // The installer's metadata lookup of the public IP and loopback health
   // checks: no certificate.
   'packages/provisioners/server/src/lib/env.js detectIP': 1,
+  // The panel's health over 127.0.0.1:3100, for the fresh install and the redeploy.
+  'packages/provisioners/server/src/lib/panel-ready.js panelHealth': 1,
   'packages/provisioners/server/src/tasks/gatekeeper.js gatekeeperTasks': 1,
-  'packages/provisioners/server/src/tasks/panel.js panelTasks': 1,
-  'packages/provisioners/server/src/tasks/redeploy.js panelHealth': 1,
   'packages/server/daemon/src/routes/onboarding/provision.js runProvisioning': 1,
   // The apt package, not a program run.
   'packages/provisioners/server/src/tasks/harden.js hardenTasks': 1,

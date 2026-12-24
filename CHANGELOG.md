@@ -24,6 +24,7 @@ A minor release for agent halves: Lamaste's own answers to the requests Fastify'
 
 ### Fixed
 
+- **The installer waits for the panel instead of sleeping three seconds.** Both the fresh install and the redeploy (the Panel Update, `create-lamaste` on a relay) started the panel, slept a fixed three seconds, then asked its health once: a panel that took longer to listen failed the install or the redeploy, although it was serving a few seconds later. On a small VM, with Authelia and Gatekeeper starting just before it, the panel took six seconds, and three-VM spec 14 caught it. Both now poll (`lib/panel-ready.js`): the unit's state each round, so a panel that fails at start is reported at once with its logs, and the health endpoint until it answers, for up to 90 seconds.
 - **`peerRouterMismatch` refuses a custom `onMaxParamLength`.** That router option, new in Fastify 5.12, answers before any hook runs, like `defaultRoute` and `onBadUrl`, so the peer surface's guard could not have refused a `/peer` target there. It is now compared with Fastify's own, as those two are.
 
 ## [5.1.1] - 2026-12-24
