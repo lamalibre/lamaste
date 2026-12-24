@@ -1,6 +1,6 @@
 {
   "name": "@lamalibre/lamaste-tls-linux-x64",
-  "version": "5.1.1",
+  "version": "5.2.0",
   "description": "The lamaste-tls helper binary for Linux x64, static (musl). Installed by @lamalibre/lamaste-tls; not meant to be used directly.",
   "license": "SEE LICENSE IN LICENSE.md",
   "repository": {
